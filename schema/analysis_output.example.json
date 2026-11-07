@@ -1,0 +1,267 @@
+{
+  "schema_version": "0.1.0",
+
+  "analysis": {
+    "analyzer_version": "0.1.0",
+    "created_at": "2026-11-07T16:30:00Z",
+    "processing_time_sec": 142.3,
+    "device": "cuda",
+    "pipeline": {
+      "vad": { "name": "silero-vad", "version": "5.1" },
+      "diarization": { "name": "pyannote/speaker-diarization", "version": "3.1" },
+      "stt": { "name": "faster-whisper", "model": "large-v3", "compute_type": "float16" },
+      "language_id": { "name": "speechbrain/lang-id-voxlingua107-ecapa" },
+      "accent_id": { "name": "speechbrain/accent-id-commonaccent_ecapa", "languages": ["en"] },
+      "prosody": { "name": "parselmouth", "version": "0.4.5" },
+      "emotion": { "name": "speechbrain/emotion-recognition-wav2vec2-IEMOCAP" }
+    },
+    "warnings": [
+      { "code": "LOW_SNR_SEGMENT", "message": "SNR below 10 dB between 412.0s and 430.5s", "start_sec": 412.0, "end_sec": 430.5 }
+    ]
+  },
+
+  "input": {
+    "file_name": "meeting_2026-11-07.mp3",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "format": "mp3",
+    "duration_sec": 1834.6,
+    "sample_rate_hz": 44100,
+    "channels": 2,
+    "bitrate_kbps": 128,
+    "tags": { "title": null, "artist": null, "date": null }
+  },
+
+  "audio_quality": {
+    "integrated_loudness_lufs": -21.4,
+    "loudness_range_lu": 9.8,
+    "true_peak_dbtp": -1.2,
+    "noise_floor_dbfs": -58.3,
+    "snr_db": 28.7,
+    "clipping_ratio": 0.0002,
+    "clipping_segments": [{ "start_sec": 901.2, "end_sec": 901.4 }],
+    "effective_bandwidth_hz": 15800,
+    "reverb_rt60_estimate_sec": 0.42,
+    "dropout_segments": [],
+    "hum_detected_hz": null,
+    "stereo_correlation": 0.97,
+    "is_effectively_mono": true
+  },
+
+  "language": {
+    "primary": "ko",
+    "primary_confidence": 0.94,
+    "code_switching_detected": true,
+    "distribution": { "ko": 0.86, "en": 0.14 },
+    "segments": [
+      { "start_sec": 0.0, "end_sec": 612.4, "language": "ko", "confidence": 0.96 },
+      { "start_sec": 612.4, "end_sec": 640.1, "language": "en", "confidence": 0.88 }
+    ]
+  },
+
+  "conversation": {
+    "speaker_count": 4,
+    "speaker_count_confidence": 0.81,
+    "total_speech_sec": 1602.1,
+    "speech_ratio": 0.873,
+    "silence_ratio": 0.109,
+    "overlap_sec": 33.4,
+    "overlap_ratio": 0.018,
+    "turn_count": 212,
+    "mean_turn_sec": 7.56,
+    "turn_transitions": [
+      { "from": "SPK_00", "to": "SPK_01", "count": 41 },
+      { "from": "SPK_01", "to": "SPK_00", "count": 38 }
+    ],
+    "response_latency": { "mean_sec": 0.62, "median_sec": 0.41, "p90_sec": 1.8 },
+    "interruption_matrix": {
+      "SPK_00": { "SPK_01": 3, "SPK_02": 1, "SPK_03": 0 },
+      "SPK_01": { "SPK_00": 6, "SPK_02": 0, "SPK_03": 2 }
+    },
+    "speech_share": { "SPK_00": 0.52, "SPK_01": 0.27, "SPK_02": 0.13, "SPK_03": 0.08 },
+    "gini_speech_share": 0.41,
+    "topic_boundaries_sec": [0.0, 310.2, 745.9, 1290.0],
+    "topic_boundary_method": "texttiling"
+  },
+
+  "main_speaker_candidates": [
+    {
+      "speaker_id": "SPK_00",
+      "rank": 1,
+      "score": 0.91,
+      "signals": {
+        "speech_share": 0.52,
+        "turn_share": 0.38,
+        "longest_monologue_sec": 184.2,
+        "question_ratio": 0.08,
+        "answer_ratio": 0.61,
+        "transition_centrality": 0.47,
+        "spoke_first": true,
+        "spoke_last": false,
+        "backchannel_ratio": 0.03
+      }
+    },
+    {
+      "speaker_id": "SPK_01",
+      "rank": 2,
+      "score": 0.58,
+      "signals": {
+        "speech_share": 0.27,
+        "turn_share": 0.34,
+        "longest_monologue_sec": 48.0,
+        "question_ratio": 0.41,
+        "answer_ratio": 0.12,
+        "transition_centrality": 0.38,
+        "spoke_first": false,
+        "spoke_last": true,
+        "backchannel_ratio": 0.19
+      }
+    }
+  ],
+
+  "speakers": [
+    {
+      "id": "SPK_00",
+      "label": null,
+      "total_speech_sec": 833.1,
+      "speech_share": 0.52,
+      "turn_count": 81,
+      "mean_turn_sec": 10.3,
+      "longest_turn_sec": 184.2,
+      "first_speech_sec": 2.1,
+      "last_speech_sec": 1790.4,
+      "active_segments": [{ "start_sec": 2.1, "end_sec": 46.8 }],
+
+      "language": { "primary": "ko", "distribution": { "ko": 0.92, "en": 0.08 } },
+
+      "accent": {
+        "language": "ko",
+        "label": null,
+        "confidence": null,
+        "alternatives": [],
+        "note": "accent model not available for ko"
+      },
+
+      "voice": {
+        "f0_mean_hz": 128.4,
+        "f0_median_hz": 125.1,
+        "f0_std_hz": 21.7,
+        "f0_range_semitones": 11.2,
+        "f0_p5_hz": 96.0,
+        "f0_p95_hz": 171.3,
+        "monotony_index": 0.34,
+        "intensity_mean_db": 68.2,
+        "intensity_std_db": 5.1,
+        "intensity_range_db": 22.0,
+        "jitter_local": 0.0121,
+        "shimmer_local": 0.0612,
+        "hnr_db": 18.4,
+        "voiced_ratio": 0.63,
+        "spectral_tilt_db": -9.8,
+        "formants_hz": { "f1_mean": 512, "f2_mean": 1480, "f3_mean": 2510 }
+      },
+
+      "delivery": {
+        "speaking_rate_wpm": 182.5,
+        "speaking_rate_syl_per_sec": 5.9,
+        "articulation_rate_syl_per_sec": 6.8,
+        "rate_variability_cv": 0.21,
+        "rate_curve_wpm": [{ "start_sec": 0.0, "end_sec": 60.0, "wpm": 171.0 }],
+        "pauses": {
+          "count": 214,
+          "per_minute": 15.4,
+          "mean_sec": 0.71,
+          "median_sec": 0.52,
+          "max_sec": 4.8,
+          "long_pause_count": 9,
+          "long_pause_threshold_sec": 2.0,
+          "pause_time_ratio": 0.18
+        },
+        "fillers": {
+          "count": 47,
+          "per_minute": 3.4,
+          "ratio_of_words": 0.019,
+          "by_token": { "음": 21, "어": 15, "그": 8, "um": 3 }
+        },
+        "disfluencies": {
+          "repetitions": 12,
+          "false_starts": 7,
+          "self_corrections": 5,
+          "prolongations": 3,
+          "total_per_minute": 1.9
+        },
+        "sentence_completion_ratio": 0.88,
+        "clarity": {
+          "mean_word_confidence": 0.91,
+          "low_confidence_word_ratio": 0.06,
+          "low_confidence_threshold": 0.5
+        }
+      },
+
+      "interaction": {
+        "interruptions_made": 4,
+        "interruptions_received": 9,
+        "overlap_sec": 18.2,
+        "overlap_ratio_of_own_speech": 0.022,
+        "backchannels_given": 11,
+        "backchannels_received": 63,
+        "questions_asked": 6,
+        "questions_received": 31,
+        "mean_response_latency_sec": 0.48,
+        "yielded_turn_count": 77,
+        "held_turn_through_overlap_count": 6
+      },
+
+      "content": {
+        "word_count": 2534,
+        "unique_word_count": 812,
+        "type_token_ratio": 0.32,
+        "mattr_window_100": 0.71,
+        "mean_sentence_length_words": 14.2,
+        "sentence_length_std": 7.9,
+        "long_word_ratio": 0.17,
+        "numeric_mention_count": 38,
+        "top_keywords": [
+          { "term": "배포", "tfidf": 0.41 },
+          { "term": "일정", "tfidf": 0.33 }
+        ],
+        "sentiment": { "positive": 0.52, "neutral": 0.41, "negative": 0.07 },
+        "emotion_distribution": { "neutral": 0.68, "happy": 0.18, "angry": 0.06, "sad": 0.08 },
+        "emotion_timeline": [{ "start_sec": 0.0, "end_sec": 10.0, "label": "neutral", "confidence": 0.77 }]
+      }
+    }
+  ],
+
+  "transcript": {
+    "full_text": "...",
+    "segments": [
+      {
+        "id": 0,
+        "speaker_id": "SPK_00",
+        "start_sec": 2.1,
+        "end_sec": 6.8,
+        "language": "ko",
+        "text": "네, 그럼 오늘 회의 시작하겠습니다.",
+        "avg_logprob": -0.21,
+        "no_speech_prob": 0.01,
+        "is_backchannel": false,
+        "is_question": false,
+        "overlaps_with": [],
+        "words": [
+          { "text": "네,", "start_sec": 2.1, "end_sec": 2.4, "confidence": 0.98 },
+          { "text": "그럼", "start_sec": 2.6, "end_sec": 2.9, "confidence": 0.95 }
+        ]
+      }
+    ]
+  },
+
+  "timeline": {
+    "resolution_sec": 1.0,
+    "speaker_activity": [
+      { "t_sec": 0, "active": [] },
+      { "t_sec": 1, "active": [] },
+      { "t_sec": 2, "active": ["SPK_00"] }
+    ],
+    "loudness_lufs_short_term": [-70.0, -70.0, -22.1],
+    "f0_hz_by_speaker": { "SPK_00": [null, null, 127.5] }
+  }
+}
