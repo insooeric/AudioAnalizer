@@ -1,0 +1,9 @@
+{
+  "ko": ["음", "어", "그", "저", "뭐", "이제", "약간", "막", "그니까", "그러니까", "아니", "에"],
+  "en": ["um", "uh", "er", "ah", "like", "you know", "I mean", "sort of", "kind of", "okay so", "right"],
+  "ja": ["えー", "あの", "その", "まあ", "なんか", "ええと"],
+  "zh": ["嗯", "那个", "这个", "就是", "然后"],
+  "es": ["eh", "este", "pues", "o sea", "bueno", "digamos"],
+  "fr": ["euh", "ben", "bah", "genre", "en fait", "du coup"],
+  "de": ["äh", "ähm", "also", "halt", "sozusagen", "quasi"]
+}

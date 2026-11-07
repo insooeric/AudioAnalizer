@@ -1,0 +1,9 @@
+{
+  "ko": ["네", "예", "응", "음", "아", "그렇죠", "맞아요", "그래요", "아하", "오"],
+  "en": ["yeah", "yes", "mm", "mhm", "uh-huh", "right", "okay", "ok", "sure", "I see", "got it", "wow"],
+  "ja": ["はい", "うん", "ええ", "そうですね", "なるほど", "へえ"],
+  "zh": ["嗯", "对", "是", "好", "哦", "明白"],
+  "es": ["sí", "claro", "ya", "ajá", "vale", "exacto"],
+  "fr": ["oui", "ouais", "d'accord", "hm", "exact", "voilà"],
+  "de": ["ja", "genau", "okay", "mhm", "stimmt", "achso"]
+}

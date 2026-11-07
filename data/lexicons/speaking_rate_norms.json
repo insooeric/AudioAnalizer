@@ -1,0 +1,10 @@
+{
+  "_note": "Typical conversational ranges. Used only to normalise, never to judge. syl_per_sec from Pellegrino et al. 2011 and follow-ups; wpm ranges are rough.",
+  "ko": { "syl_per_sec": { "slow": 4.5, "typical": 5.7, "fast": 7.0 }, "unit": "syllable" },
+  "en": { "syl_per_sec": { "slow": 4.8, "typical": 6.2, "fast": 7.5 }, "wpm": { "slow": 120, "typical": 160, "fast": 200 }, "unit": "word" },
+  "ja": { "syl_per_sec": { "slow": 6.5, "typical": 7.8, "fast": 9.0 }, "unit": "mora" },
+  "zh": { "syl_per_sec": { "slow": 4.2, "typical": 5.2, "fast": 6.3 }, "unit": "syllable" },
+  "es": { "syl_per_sec": { "slow": 6.3, "typical": 7.8, "fast": 9.0 }, "unit": "syllable" },
+  "fr": { "syl_per_sec": { "slow": 5.8, "typical": 7.2, "fast": 8.5 }, "unit": "syllable" },
+  "de": { "syl_per_sec": { "slow": 4.8, "typical": 5.9, "fast": 7.0 }, "unit": "syllable" }
+}

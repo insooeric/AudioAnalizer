@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "audioanalizer"
+version = "0.1.0"
+description = "Local-only speech analysis: one mp3 in, exhaustive per-speaker measurements out."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+  "pydantic>=2.7",
+  "numpy>=1.26",
+  "scipy>=1.12",
+  "typer>=0.12",
+  "rich>=13.7",
+  "mutagen>=1.47",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# Heavy inference stack. Installed separately so the schema/CLI can be used without it.
+ml = [
+  "torch>=2.3",
+  "torchaudio>=2.3",
+  "faster-whisper>=1.0",
+  "pyannote.audio>=3.1",
+  "speechbrain>=1.0",
+  "librosa>=0.10",
+  "pyloudnorm>=0.1",
+  "praat-parselmouth>=0.4.5",
+  "silero-vad>=5.1",
+]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.5",
+  "mypy>=1.10",
+]
+
+[project.scripts]
+audioanalizer = "audioanalizer.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/audioanalizer"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+ignore = ["B008"]  # typer.Option/Argument in defaults is the typer idiom
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
