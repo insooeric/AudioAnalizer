@@ -1,0 +1,888 @@
+"""STT stage: coverage of every speech region, chunk languages, code mapping, model
+loading and fallbacks; the Whisper wrapper's pure parts (decoding fallback, DTW word
+timings, word grouping).
+
+``stt_models.Whisper`` is replaced by a fake at its seam (load / transcribe /
+detect_language); torch and transformers are never imported. No weights, no network.
+"""
+
+from __future__ import annotations
+
+import string
+import sys
+import types
+from pathlib import Path
+from typing import ClassVar
+
+import numpy as np
+import pytest
+
+from audioanalizer.config import Config, SttTier
+from audioanalizer.pipeline.base import Context, SpeechRegion, SttWord
+from audioanalizer.pipeline.stages import stt as stt_mod
+from audioanalizer.pipeline.stages import stt_models as M
+from audioanalizer.pipeline.stages.language_id import build_language_info, undetermined_language
+from audioanalizer.pipeline.stages.stt import (
+    Stt,
+    carry_confidence,
+    plan_chunks,
+    snap_to_speech,
+    span_language,
+    split_long_region,
+    whisper_language,
+)
+from audioanalizer.schema import output as S
+
+SR = 16000
+WHISPER = "openai/whisper-large-v3"  # SttConfig.model
+
+VOXLINGUA107 = (  # speechbrain/lang-id-voxlingua107-ecapa labels
+    "ab", "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "ceb",
+    "cs", "cy", "da", "de", "el", "en", "eo", "es", "et", "eu", "fa", "fi", "fo", "fr", "gl",
+    "gn", "gu", "gv", "ha", "haw", "hi", "hr", "ht", "hu", "hy", "ia", "id", "is", "it", "iw",
+    "ja", "jw", "ka", "kk", "km", "kn", "ko", "la", "lb", "ln", "lo", "lt", "lv", "mg", "mi",
+    "mk", "ml", "mn", "mr", "ms", "mt", "my", "ne", "nl", "nn", "no", "oc", "pa", "pl", "ps",
+    "pt", "ro", "ru", "sa", "sco", "sd", "si", "sk", "sl", "sn", "so", "sq", "sr", "su", "sv",
+    "sw", "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz", "vi", "war", "yi",
+    "yo", "zh",
+)
+NOT_IN_WHISPER = {"ab", "ceb", "eo", "gn", "gv", "ia", "iw", "sco", "war"}
+_NO_MODELS_DIR = Path(__file__).parent / "no-such-models-dir"
+
+
+# ------------------------------------------------------------------ fakes
+
+
+class FakeWhisper:
+    """Stands in for ``stt_models.Whisper``: rejects language codes it has no token for,
+    like the real wrapper, and returns one transcript over the whole clip with two words
+    (the second running past the clip's end)."""
+
+    instances: ClassVar[list[FakeWhisper]] = []
+    fail_ids: ClassVar[dict[str, Exception]] = {}
+    detect: ClassVar[tuple[str, float]] = ("en", 0.97)
+    probs: ClassVar[list[tuple[str, float]] | None] = None  # detect_language's ranking
+    accepted: ClassVar[frozenset[str]] = stt_mod._WHISPER_LANGS
+
+    def __init__(self, repo: str, device: str, cache_dir: Path, offline: bool):
+        self.repo, self.device, self.cache_dir, self.offline = repo, device, cache_dir, offline
+        self.calls: list[tuple[float, str | None]] = []
+        self.options: list[tuple[int, list[str], bool]] = []
+        self.detected: list[float] = []
+
+    @classmethod
+    def load(cls, repo, *, device, cache_dir, offline) -> FakeWhisper:
+        if repo in cls.fail_ids:
+            raise cls.fail_ids[repo]
+        model = cls(repo, device, cache_dir, offline)
+        cls.instances.append(model)
+        return model
+
+    def transcribe(self, clip, sr, *, language, beam_size, keywords, word_timestamps):
+        if language is not None and language not in self.accepted:
+            raise ValueError(f"{language!r} is not a language token of this Whisper model")
+        dur = len(clip) / sr
+        self.calls.append((dur, language))
+        self.options.append((beam_size, list(keywords), word_timestamps))
+        lang, prob = (language, None) if language else self.detect
+        words = [M.WhisperWord(" Hello", 0.0, dur / 2, 0.9),
+                 M.WhisperWord(" world.", dur / 2, dur + 0.5, 0.8)] if word_timestamps else []
+        return M.WhisperTranscript(" Hello world.", lang, prob, -0.2, 0.01, words)
+
+    def detect_language(self, clip, sr):
+        self.detected.append(len(clip) / sr)
+        lang, prob = self.detect
+        return lang, prob, list(self.probs or [(lang, prob)])
+
+
+@pytest.fixture
+def fake_whisper(monkeypatch):
+    FakeWhisper.instances = []
+    FakeWhisper.fail_ids = {}
+    FakeWhisper.detect = ("en", 0.97)
+    FakeWhisper.probs = None
+    FakeWhisper.accepted = stt_mod._WHISPER_LANGS
+    monkeypatch.setattr(M, "Whisper", FakeWhisper)
+    monkeypatch.setattr(M, "QwenAligner", MissingAligner)  # Whisper keeps its DTW words
+    return FakeWhisper
+
+
+class MissingAligner:
+    @classmethod
+    def load(cls, repo, *, device, cache_dir, offline):
+        raise OSError("aligner weights missing")
+
+
+def _all_calls(fake) -> list[tuple[float, str | None]]:
+    return [c for m in fake.instances for c in m.calls]
+
+
+def _ctx(regions, duration=30.0, language=None, tmp_path: Path | None = None) -> Context:
+    cfg = Config()
+    cfg.stt.backend = "whisper"  # Whisper behaviour; the tiered router: test_stt_router
+    # never a real models dir: real weights there must not change what is tested
+    cfg.models_dir = tmp_path if tmp_path is not None else _NO_MODELS_DIR
+    ctx = Context(config=cfg, input_path=Path("x.wav"))
+    rng = np.random.default_rng(0)
+    ctx.audio = (0.1 * rng.standard_normal(int(duration * SR))).astype(np.float32)
+    ctx.sample_rate = SR
+    ctx.speech_regions = [SpeechRegion(s, e) for s, e in regions]
+    ctx.language = language if language is not None else undetermined_language()
+    return ctx
+
+
+def _lid(windows, min_confidence=0.8, min_dwell_sec=12.0) -> S.LanguageInfo:
+    return build_language_info(windows, min_confidence=min_confidence, min_dwell_sec=min_dwell_sec)
+
+
+def _codes(ctx) -> list[str]:
+    return [w.code for w in ctx.warnings]
+
+
+def _covered(ctx, start, end) -> bool:
+    return any(s.start_sec <= start + 1e-6 and s.end_sec >= end - 1e-6 for s in ctx.stt_segments)
+
+
+# --------------------------------------------------------------- coverage
+
+
+def test_every_speech_region_is_transcribed(fake_whisper, no_network):
+    """LID classifies only regions >= 3 s; the short ones must still be transcribed."""
+    regions = [(0.5, 2.5), (3.0, 9.0), (9.5, 11.0), (12.0, 18.0)]
+    lid = _lid([(3.0, 6.0, "en", 0.95), (6.0, 9.0, "en", 0.95),
+                (12.0, 15.0, "en", 0.95), (15.0, 18.0, "en", 0.95)])
+    ctx = _ctx(regions, language=lid)
+    ctx.config.stt.word_timestamps = False  # one segment per chunk (words move the edges)
+    Stt()(ctx)
+    for s, e in regions:
+        assert _covered(ctx, s, e), (s, e)
+    assert "STT_UNTRANSCRIBED" not in _codes(ctx)
+    # (0.5-2.5) lies outside every LID span: detected; the rest is one forced-en chunk
+    assert sorted(_all_calls(fake_whisper)) == [(2.0, None), (15.0, "en")]
+    assert len(fake_whisper.instances) == 1  # one model for every chunk
+
+
+def test_synthetic_conversation_fully_transcribed_after_lid(fake_whisper, monkeypatch):
+    """The reviewed failure: energy VAD + ECAPA LID on the synthetic conversation left
+    B's 1.5 s and 1.3 s turns (under min_segment_sec) out of the transcript."""
+    from audioanalizer.pipeline.stages.language_id import LanguageId
+    from audioanalizer.pipeline.stages.vad import energy_vad
+    from tests.synth import two_speaker_conversation
+
+    class English:
+        def classify_batch(self, wav):
+            return None, [float(np.log(0.95))], [0], ["en: English"]
+
+    torch = types.ModuleType("torch")
+    torch.from_numpy = lambda a: a
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    audio, _turns, dur = two_speaker_conversation()
+    ctx = _ctx([], duration=dur)
+    ctx.config.stt.word_timestamps = False  # one segment per chunk (words move the edges)
+    ctx.audio = audio
+    ctx.speech_regions = energy_vad(audio, SR, ctx.config.vad)
+    assert any(r.end_sec - r.start_sec < 3.0 for r in ctx.speech_regions)
+    lid = LanguageId()
+    monkeypatch.setattr(lid, "_load", lambda c, k: English())
+    lid(ctx)
+    Stt()(ctx)
+    for r in ctx.speech_regions:
+        assert _covered(ctx, r.start_sec, r.end_sec), (r.start_sec, r.end_sec)
+
+
+def test_whole_file_path_follows_vad(fake_whisper):
+    """Without LID segments, only speech is sent, starting at the first speech region."""
+    ctx = _ctx([(40.0, 52.0), (53.0, 60.0)], duration=70.0)
+    Stt()(ctx)
+    assert min(s.start_sec for s in ctx.stt_segments) == pytest.approx(40.0)
+    assert sorted(_all_calls(fake_whisper)) == [(20.0, None)]
+
+
+def test_chunks_respect_max_and_region_boundaries():
+    regions = [SpeechRegion(float(t), float(t) + 3.0) for t in range(0, 100, 4)]
+    audio = np.zeros(110 * SR, dtype=np.float32)
+    chunks = plan_chunks(regions, [], audio, SR, 30.0)
+    starts = {r.start_sec for r in regions}
+    ends = {r.end_sec for r in regions}
+    assert all(c.end_sec - c.start_sec <= 30.0 for c in chunks)
+    assert all(c.start_sec in starts and c.end_sec in ends for c in chunks)
+    assert sum(len(c.pieces) for c in chunks) == len(regions)
+
+
+def test_long_region_cut_at_quietest_points():
+    rng = np.random.default_rng(1)
+    audio = (0.3 * rng.standard_normal(70 * SR)).astype(np.float32)
+    for dip in (20.0, 47.0):
+        audio[int(dip * SR) : int((dip + 0.1) * SR)] *= 0.001
+    pieces = split_long_region(0.0, 70.0, audio, SR, 30.0)
+    assert len(pieces) == 3
+    assert pieces[0][1] == pytest.approx(20.05, abs=0.06)
+    assert pieces[1][1] == pytest.approx(47.05, abs=0.06)
+    assert all(e - s <= 30.0 for s, e in pieces)
+
+
+def test_chunk_never_spans_a_language_switch():
+    lid = _lid([(0.0, 5.0, "en", 0.95), (5.0, 10.0, "en", 0.95), (10.0, 15.0, "en", 0.95),
+                (16.0, 21.0, "ko", 0.95), (21.0, 26.0, "ko", 0.95), (26.0, 31.0, "ko", 0.95)])
+    regions = [SpeechRegion(0.0, 15.0), SpeechRegion(16.0, 31.0)]
+    chunks = plan_chunks(regions, lid.segments, np.zeros(40 * SR, np.float32), SR, 30.0)
+    assert [(c.start_sec, c.end_sec, c.language) for c in chunks] == [
+        (0.0, 15.0, "en"), (16.0, 31.0, "ko")
+    ]
+
+
+def test_low_confidence_window_does_not_force_a_language(fake_whisper):
+    lid = _lid([(2.0, 7.0, "en", 0.93), (7.0, 12.0, "hi", 0.34), (12.0, 17.0, "en", 0.91)])
+    ctx = _ctx([(2.0, 17.0)], language=lid)
+    Stt()(ctx)
+    assert _all_calls(fake_whisper) == [(15.0, "en")]  # one chunk, never forced to hi
+
+
+def test_span_language_needs_one_language_covering_half():
+    spans = [S.LanguageSpan(start_sec=0.0, end_sec=10.0, language="en", confidence=0.9)]
+    assert span_language(2.0, 8.0, spans) == "en"
+    assert span_language(8.0, 20.0, spans) is None  # covered 2 of 12 s
+    spans.append(S.LanguageSpan(start_sec=10.0, end_sec=20.0, language="ko", confidence=0.9))
+    assert span_language(8.0, 12.0, spans) is None  # two languages
+
+
+# ---------------------------------------------------------- language codes
+
+
+def test_voxlingua_codes_map_to_whisper_or_detection():
+    for code in VOXLINGUA107:
+        mapped = whisper_language(code)
+        if code in NOT_IN_WHISPER - {"iw"}:
+            assert mapped is None, code
+        else:
+            assert mapped in stt_mod._WHISPER_LANGS, code
+    assert len(stt_mod._WHISPER_LANGS) == 100
+    assert whisper_language("iw") == whisper_language("he") == "he"
+    assert whisper_language("jv") == "jw"
+    assert whisper_language("und") is None
+    assert whisper_language(None) is None
+
+
+def test_hebrew_reaches_whisper_as_he(fake_whisper):
+    lid = _lid([(1.0, 5.0, "iw", 0.97), (5.0, 9.0, "iw", 0.97)])  # VoxLingua107 label
+    ctx = _ctx([(1.0, 9.0)], language=lid)
+    Stt()(ctx)  # 'iw' is no Whisper language token: it would be rejected
+    assert _all_calls(fake_whisper) == [(8.0, "he")]
+    assert {s.language for s in ctx.stt_segments} == {"he"}
+
+
+def test_language_whisper_lacks_is_detected(fake_whisper):
+    lid = _lid([(1.0, 5.0, "sco", 0.95), (5.0, 9.0, "sco", 0.95)])
+    ctx = _ctx([(1.0, 9.0)], language=lid)
+    Stt()(ctx)
+    assert _all_calls(fake_whisper) == [(8.0, None)]
+    assert {s.language for s in ctx.stt_segments} == {"en"}  # what Whisper detected
+
+
+def test_rejected_language_is_retried_with_detection(fake_whisper):
+    fake_whisper.accepted = frozenset({"ko"})  # e.g. a fine-tune with a restricted vocabulary
+    lid = _lid([(1.0, 5.0, "en", 0.95), (5.0, 9.0, "en", 0.95)])
+    ctx = _ctx([(1.0, 9.0)], language=lid)
+    Stt()(ctx)
+    assert "STT_LANGUAGE_REJECTED" in _codes(ctx)
+    assert _all_calls(fake_whisper) == [(8.0, None)]
+    assert ctx.stt_segments
+
+
+def test_whisper_tier_without_force_language_detects(fake_whisper):
+    lid = _lid([(1.0, 5.0, "en", 0.95), (5.0, 9.0, "en", 0.95)])
+    ctx = _ctx([(1.0, 9.0)], language=lid)
+    ctx.config.stt.backend = "tiered"
+    ctx.config.stt.tiers = [SttTier(backend="whisper", force_language=False)]
+    Stt()(ctx)
+    assert _all_calls(fake_whisper) == [(8.0, None)]
+    assert len(fake_whisper.instances) == 1  # the tier and the last resort share the model
+
+
+def test_value_error_leaves_only_that_chunk_untranscribed(fake_whisper, monkeypatch):
+    real = FakeWhisper.transcribe
+
+    def picky(self, clip, sr, **kw):
+        if len(clip) / sr < 3.0:
+            raise ValueError("input rejected")
+        return real(self, clip, sr, **kw)
+
+    monkeypatch.setattr(FakeWhisper, "transcribe", picky)
+    lid = _lid([(5.0, 10.0, "en", 0.95), (10.0, 15.0, "en", 0.95), (15.0, 20.0, "en", 0.95)])
+    ctx = _ctx([(0.5, 2.5), (5.0, 20.0)], language=lid)
+    Stt()(ctx)
+    warn = [w for w in ctx.warnings if w.code == "STT_UNTRANSCRIBED"]
+    assert [(w.start_sec, w.end_sec) for w in warn] == [(0.5, 2.5)]
+    assert _covered(ctx, 5.0, 20.0)
+
+
+
+def test_whisper_text_still_looping_after_every_temperature_is_dropped(fake_whisper, monkeypatch):
+    """Whisper keeps its best failed attempt; a loop must not reach the transcript."""
+    real = FakeWhisper.transcribe
+
+    def looping(self, clip, sr, **kw):
+        out = real(self, clip, sr, **kw)
+        if len(clip) / sr < 3.0:
+            out.text, out.words = " thank you." * 40, []
+        return out
+
+    monkeypatch.setattr(FakeWhisper, "transcribe", looping)
+    lid = _lid([(5.0, 10.0, "en", 0.95), (10.0, 15.0, "en", 0.95), (15.0, 20.0, "en", 0.95)])
+    ctx = _ctx([(0.5, 2.5), (5.0, 20.0)], language=lid)
+    Stt()(ctx)
+    assert not any("thank you" in s.text for s in ctx.stt_segments)
+    warn = [w for w in ctx.warnings if w.code == "STT_UNTRANSCRIBED"]
+    assert [(w.start_sec, w.end_sec) for w in warn] == [(0.5, 2.5)]
+    assert "repeats itself" in warn[0].message
+    assert _covered(ctx, 5.0, 20.0)
+
+# -------------------------------------------------------------- words / text
+
+
+def test_raw_token_kept_with_its_space(fake_whisper):
+    ctx = _ctx([(1.0, 5.0)])
+    Stt()(ctx)
+    words = ctx.stt_segments[0].words
+    assert [w.text for w in words] == ["Hello", "world."]
+    assert [w.raw for w in words] == [" Hello", " world."]
+    assert [w.confidence for w in words] == [0.9, 0.8]  # Whisper's word probabilities
+    assert "".join(w.raw for w in words).strip() == ctx.stt_segments[0].text
+    # times are file times, clamped to the chunk
+    assert words[0].start_sec == pytest.approx(1.0)
+    assert ctx.stt_segments[0].end_sec == pytest.approx(5.0)
+    seg = ctx.stt_segments[0]
+    assert (seg.avg_logprob, seg.no_speech_prob, seg.model) == (-0.2, 0.01, WHISPER)
+
+
+class EvenAligner:
+    """Times the words of the text evenly over the clip, 0.1 s into each slot."""
+
+    calls: ClassVar[list[tuple[str, str]]] = []
+
+    @classmethod
+    def load(cls, repo, *, device, cache_dir, offline):
+        return cls()
+
+    def align(self, clip, sr, text, language):
+        EvenAligner.calls.append((text, language))
+        words = text.split()
+        step = len(clip) / sr / len(words)
+        return [{"text": w.strip(".,"), "start_time": i * step + 0.1,
+                 "end_time": (i + 1) * step} for i, w in enumerate(words)]
+
+
+def _word(text, start, end, conf=None, raw=None):
+    return SttWord(text=text.strip(), start_sec=start, end_sec=end, confidence=conf,
+                   raw=raw if raw is not None else text)
+
+
+def test_word_after_a_pause_is_pulled_into_the_speech_it_overlaps_most():
+    pieces = [(1.0, 3.0), (3.0, 4.0), (5.0, 8.0)]  # the first two touch: one stretch
+    words = [
+        _word(" one", 1.0, 3.6),
+        _word(" two", 3.6, 5.4),  # DTW: starts in the silence, 0.4 s of it in speech
+        _word(" three", 5.4, 7.0),
+        _word(" four", 7.0, 8.3),  # past the speech: its end is cut
+        _word(" hum", 8.3, 8.6),  # overlaps no speech: left alone
+    ]
+    snap_to_speech(words, pieces)
+    assert [(w.start_sec, w.end_sec) for w in words] == [
+        (1.0, 3.6), (5.0, 5.4), (5.4, 7.0), (7.0, 8.0), (8.3, 8.6)]
+    early = [_word(" two", 3.6, 5.4)]  # mostly in the stretch before: its end is cut
+    snap_to_speech(early, [(1.0, 5.0), (5.3, 8.0)])
+    assert (early[0].start_sec, early[0].end_sec) == (3.6, 5.0)
+
+
+def test_whisper_words_are_snapped_to_the_chunk_speech(fake_whisper):
+    ctx = _ctx([(1.0, 3.0), (4.0, 9.0)])
+    ctx.config.stt.align_whisper = False
+    Stt()(ctx)
+    # " Hello" 1.0-5.0 lies mostly in the first region, " world." 5.0-9.0 in the second
+    words = [w for s in ctx.stt_segments for w in s.words]
+    assert [(w.start_sec, w.end_sec) for w in words] == [(1.0, 3.0), (5.0, 9.0)]
+    assert [s.text for s in ctx.stt_segments] == ["Hello", "world."]  # split at the gap
+
+
+def test_whisper_text_is_retimed_by_the_aligner_keeping_its_probabilities(
+    fake_whisper, monkeypatch
+):
+    EvenAligner.calls = []
+    monkeypatch.setattr(M, "QwenAligner", EvenAligner)
+    ctx = _ctx([(1.0, 5.0)])
+    Stt()(ctx)
+    assert EvenAligner.calls == [("Hello world.", "en")]
+    (seg,) = ctx.stt_segments
+    assert [(w.text, w.start_sec, w.end_sec) for w in seg.words] == [
+        ("Hello", 1.1, 3.0), ("world.", 3.1, 5.0)]
+    assert [w.confidence for w in seg.words] == pytest.approx([0.9, 0.8])  # Whisper's, not the aligner's
+    assert "".join(w.raw for w in seg.words) == seg.text == "Hello world."
+    assert seg.model == WHISPER
+    assert "STT_NO_WORD_TIMINGS" not in _codes(ctx)
+
+
+def test_whisper_keeps_dtw_words_when_not_retimed(fake_whisper, monkeypatch):
+    EvenAligner.calls = []
+    monkeypatch.setattr(M, "QwenAligner", EvenAligner)
+    off = _ctx([(1.0, 5.0)])
+    off.config.stt.align_whisper = False
+    Stt()(off)
+    nl = _ctx([(1.0, 5.0)], language=_lid([(1.0, 5.0, "nl", 0.95)], min_dwell_sec=1.0))
+    Stt()(nl)  # Dutch: a language the aligner lacks
+    assert EvenAligner.calls == []
+    for ctx in (off, nl):
+        words = ctx.stt_segments[0].words
+        assert [(w.start_sec, w.end_sec) for w in words] == [(1.0, 3.0), (3.0, 5.0)]
+
+
+def test_missing_aligner_keeps_whisper_dtw_words_without_a_warning(fake_whisper):
+    ctx = _ctx([(1.0, 5.0)])  # the fixture's aligner cannot load
+    Stt()(ctx)
+    words = ctx.stt_segments[0].words
+    assert [(w.text, w.confidence) for w in words] == [("Hello", 0.9), ("world.", 0.8)]
+    assert "STT_NO_WORD_TIMINGS" not in _codes(ctx)
+
+
+def test_confidence_carries_over_by_shared_characters():
+    old = [_word(" Hello", 0, 1, 0.9), _word(",", 1, 1, 0.5, raw=","), _word(" world.", 1, 2, 0.6)]
+    new = [_word("Hello,", 0, 1), _word(" world.", 1, 2)]
+    carry_confidence(old, new)
+    assert new[0].confidence == pytest.approx((5 * 0.9 + 1 * 0.5) / 6)
+    assert new[1].confidence == pytest.approx(0.6)
+    # Chinese: Whisper's two-character word, the aligner's characters
+    old = [_word("你好", 0, 1, 0.8, raw="你好"), _word("世界。", 1, 2, 0.4, raw="世界。")]
+    new = [_word(c, 0, 1, raw=r) for c, r in (("你", "你"), ("好", "好"), ("世", "世"),
+                                               ("界。", "界。"))]
+    carry_confidence(old, new)
+    assert [w.confidence for w in new] == [0.8, 0.8, 0.4, 0.4]
+    other = [_word("Goodbye", 0, 1)]  # not the same text: nothing carried
+    carry_confidence([_word(" Hello", 0, 1, 0.9)], other)
+    assert other[0].confidence is None
+
+
+def test_decoding_options_reach_the_model(fake_whisper):
+    ctx = _ctx([(1.0, 5.0)])
+    ctx.config.stt.beam_size = 3
+    ctx.config.stt.keywords = ["Watsonx", "Kim Insoo"]
+    ctx.config.stt.word_timestamps = False
+    Stt()(ctx)
+    (model,) = fake_whisper.instances
+    assert model.options == [(3, ["Watsonx", "Kim Insoo"], False)]
+    (seg,) = ctx.stt_segments  # no word timings: one segment over the chunk
+    assert (seg.start_sec, seg.end_sec, seg.text, seg.words) == (1.0, 5.0, "Hello world.", [])
+
+
+def test_silent_chunk_gives_no_segment(fake_whisper, monkeypatch):
+    def silent(self, clip, sr, *, language, **kw):
+        return M.WhisperTranscript("", language or "en", None, -1.5, 0.9)
+
+    monkeypatch.setattr(FakeWhisper, "transcribe", silent)
+    ctx = _ctx([(1.0, 5.0)])
+    Stt()(ctx)
+    assert ctx.stt_segments == []
+    assert "STT_EMPTY" in _codes(ctx)
+
+
+# -------------------------------------------------------- model loading
+
+
+def test_whisper_loads_from_the_hub_cache_offline(fake_whisper, tmp_path):
+    ctx = _ctx([(1.0, 5.0), (8.0, 12.0)], tmp_path=tmp_path)
+    Stt()(ctx)
+    (model,) = fake_whisper.instances
+    assert (model.repo, model.device) == (WHISPER, "cpu")
+    assert model.cache_dir == tmp_path / "hub"
+    assert model.offline is True
+    assert not (tmp_path / "faster-whisper").exists()
+
+
+@pytest.mark.parametrize("device, dtype", [("cpu", "float32"), ("cuda", "float16")])
+def test_model_info_names_whisper_and_its_dtype(fake_whisper, device, dtype):
+    ctx = _ctx([(1.0, 5.0)])
+    ctx.device = device
+    Stt()(ctx)
+    info = ctx.pipeline_info.stt
+    assert (info.name, info.model, info.dtype, info.languages) == ("whisper", WHISPER, dtype,
+                                                                   ["en"])
+    assert ctx.pipeline_info.stt_models == [info]
+    assert ctx.stt_model_used == {"en": WHISPER}
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [OSError("LocalEntryNotFoundError"), RuntimeError("CUDA out of memory"),
+     ValueError("not a multilingual Whisper model (no language tokens)")],
+)
+def test_default_model_failure_skips_stt(fake_whisper, exc):
+    fake_whisper.fail_ids = {WHISPER: exc}
+    ctx = _ctx([(1.0, 5.0), (8.0, 12.0)])
+    Stt()(ctx)  # must not raise
+    assert ctx.stt_segments == []
+    assert ctx.pipeline_info.stt is None
+    assert _codes(ctx).count("STT_SKIPPED") == 1
+    assert "BACKEND_FALLBACK" not in _codes(ctx)  # the last resort has nothing to fall to
+
+
+def test_missing_transformers_skips_stt(monkeypatch, no_network):
+    """The real wrapper: without torch / transformers loading raises ImportError."""
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    ctx = _ctx([(1.0, 5.0)])
+    Stt()(ctx)
+    assert ctx.stt_segments == []
+    skipped = [w.message for w in ctx.warnings if w.code == "STT_SKIPPED"]
+    assert len(skipped) == 1 and "ModuleNotFoundError" in skipped[0] and WHISPER in skipped[0]
+
+
+def test_per_language_model_is_used_for_its_language(fake_whisper):
+    lid = _lid([(1.0, 5.0, "ko", 0.95), (5.0, 9.0, "ko", 0.95),
+                (12.0, 16.0, "en", 0.95), (16.0, 20.0, "en", 0.95)], min_dwell_sec=4.0)
+    ctx = _ctx([(1.0, 9.0), (12.0, 20.0)], language=lid)
+    ctx.config.stt.per_language_models = {"ko": "org/whisper-ko"}
+    Stt()(ctx)
+    assert [(m.repo, m.calls) for m in fake_whisper.instances] == [
+        ("org/whisper-ko", [(8.0, "ko")]), (WHISPER, [(8.0, "en")])]
+    assert ctx.stt_model_used == {"ko": "org/whisper-ko", "en": WHISPER}
+    assert [s.model for s in ctx.stt_segments] == ["org/whisper-ko", WHISPER]
+
+
+def test_per_language_model_failure_falls_back_to_default(fake_whisper):
+    fake_whisper.fail_ids = {"my-ko-finetune": OSError("missing")}
+    lid = _lid([(1.0, 5.0, "ko", 0.95), (5.0, 9.0, "ko", 0.95)])
+    ctx = _ctx([(1.0, 9.0)], language=lid)
+    ctx.config.stt.per_language_models = {"ko": "my-ko-finetune"}
+    Stt()(ctx)
+    fallback = [w.message for w in ctx.warnings if w.code == "BACKEND_FALLBACK"]
+    assert len(fallback) == 1
+    assert "whisper 'my-ko-finetune' unavailable (OSError: missing)" in fallback[0]
+    assert f"last resort whisper {WHISPER!r}" in fallback[0]
+    assert [m.repo for m in fake_whisper.instances] == [WHISPER]
+    assert ctx.stt_model_used == {"ko": WHISPER}
+
+
+# ------------------------------------------------- language from Whisper
+
+
+def test_language_filled_from_whisper_when_deferred(fake_whisper):
+    fake_whisper.detect = ("jw", 0.95)  # Whisper's Javanese token
+    ctx = _ctx([(1.0, 9.0), (10.0, 20.0)])
+    ctx.extras["language_from_stt"] = True
+    Stt()(ctx)
+    assert ctx.language.primary == "jv"
+    assert ctx.language.primary_confidence == pytest.approx(0.95)
+    assert ctx.language.distribution == {"jv": 1.0}
+    assert ctx.pipeline_info.language_id.name == "whisper-language-detection"
+    assert ctx.pipeline_info.language_id.model == WHISPER
+    assert {s.language for s in ctx.stt_segments} == {"jv"}
+
+
+def test_language_left_alone_when_lid_ran(fake_whisper):
+    lid = _lid([(1.0, 5.0, "en", 0.95), (5.0, 9.0, "en", 0.95)])
+    ctx = _ctx([(1.0, 9.0)], language=lid)
+    Stt()(ctx)
+    assert ctx.language is lid
+
+
+def test_no_speech_regions_transcribes_nothing(fake_whisper):
+    ctx = _ctx([])
+    Stt()(ctx)
+    assert ctx.stt_segments == []
+    assert _all_calls(fake_whisper) == []
+    assert "STT_EMPTY" in _codes(ctx)
+
+
+# ------------------------------------------------- the Whisper wrapper itself
+
+
+def _gen_config(**over):
+    gen = {
+        "lang_to_id": {"<|en|>": 50259, "<|ko|>": 50264, "<|ja|>": 50266},
+        "decoder_start_token_id": 50258, "no_timestamps_token_id": 50364,
+        "task_to_id": {"transcribe": 50360, "translate": 50359},
+        "alignment_heads": [[7, 0], [10, 17]],
+    }
+    return types.SimpleNamespace(**(gen | over))
+
+
+class _FakeProcessor:
+    def __init__(self):
+        self.tokenizer = types.SimpleNamespace(eos_token_id=50257)
+        self.prompts: list[str] = []
+
+    def get_prompt_ids(self, text, return_tensors=None):
+        self.prompts.append(text)
+        return np.array([50362] + list(range(1000, 1300)))  # <|startofprev|> + 300 tokens
+
+
+def _wrapper(**gen) -> M.Whisper:
+    model = types.SimpleNamespace(
+        generation_config=_gen_config(**gen),
+        config=types.SimpleNamespace(median_filter_width=7, max_target_positions=448),
+    )
+    return M.Whisper(_FakeProcessor(), model, "cpu")
+
+
+def test_wrapper_reads_the_special_tokens_from_the_generation_config():
+    w = _wrapper()
+    assert w.languages == {"en", "ko", "ja"}
+    assert (w._sot, w._eot, w._no_timestamps, w._no_speech, w._transcribe) == (
+        50258, 50257, 50364, 50363, 50360)
+    assert w._heads == [(7, 0), (10, 17)]
+    with pytest.raises(ValueError, match="language tokens"):
+        _wrapper(lang_to_id={})  # an English-only checkpoint: unusable for routing
+
+
+def test_wrapper_rejects_a_language_it_has_no_token_for():
+    with pytest.raises(ValueError, match="'sw'"):  # before any torch work
+        _wrapper().transcribe(np.zeros(SR, np.float32), SR, language="sw", beam_size=5,
+                              keywords=[], word_timestamps=True)
+
+
+def test_text_tokens_strip_start_tokens_prompt_and_end():
+    w = _wrapper()
+    assert w._text_tokens([50258, 50259, 50360, 50364, 11, 12, 13, 50257]) == [11, 12, 13]
+    assert w._text_tokens([11, 12, 50257, 14]) == [11, 12]  # generated part only
+    assert w._text_tokens([50362, 5, 6, 50258, 50259, 50360, 50364, 7, 8]) == [7, 8]
+    assert w._text_tokens([50257]) == []
+
+
+def test_keywords_become_a_prompt_capped_like_openai_whisper():
+    w = _wrapper()
+    assert w._prompt([]) == []
+    ids = w._prompt(["Watsonx", "Kim Insoo"])
+    assert w.processor.prompts == ["Watsonx, Kim Insoo"]
+    assert ids[0] == 50362 and len(ids) == 1 + 223
+    assert ids[1:] == list(range(1300 - 223, 1300))  # the last tokens are kept
+
+
+def test_load_uses_eager_attention_the_dtype_and_the_cache(monkeypatch, tmp_path):
+    seen: dict[str, dict] = {}
+
+    class Model(types.SimpleNamespace):
+        def to(self, device):
+            seen["to"] = {"device": device}
+            return self
+
+        def eval(self):
+            return self
+
+    class Processor:
+        @staticmethod
+        def from_pretrained(repo, **kw):
+            seen["processor"] = {"repo": repo, **kw}
+            return _FakeProcessor()
+
+    class WhisperForConditionalGeneration:
+        @staticmethod
+        def from_pretrained(repo, **kw):
+            seen["model"] = {"repo": repo, **kw}
+            return Model(generation_config=_gen_config(),
+                         config=types.SimpleNamespace(max_target_positions=448))
+
+    torch = types.ModuleType("torch")
+    torch.float16, torch.float32 = "f16", "f32"
+    transformers = types.ModuleType("transformers")
+    transformers.WhisperProcessor = Processor
+    transformers.WhisperForConditionalGeneration = WhisperForConditionalGeneration
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    w = M.Whisper.load(WHISPER, device="cuda", cache_dir=tmp_path / "hub", offline=True)
+    assert seen["processor"] == {"repo": WHISPER, "cache_dir": str(tmp_path / "hub"),
+                                 "local_files_only": True}
+    assert seen["model"] == {"repo": WHISPER, "dtype": "f16", "attn_implementation": "eager",
+                             "cache_dir": str(tmp_path / "hub"), "local_files_only": True}
+    assert seen["to"] == {"device": "cuda"}
+    assert w._medfilt == 7  # config without median_filter_width: openai-whisper's default
+    M.Whisper.load(WHISPER, device="cpu", cache_dir=tmp_path / "hub", offline=False)
+    assert seen["model"]["dtype"] == "f32" and seen["model"]["local_files_only"] is False
+
+
+# ---------------------------------------------- decoding fallback (openai-whisper)
+
+
+def _score(avg: float, no_speech: float = 0.01, token: int = 0) -> M.WhisperScore:
+    return M.WhisperScore([token], avg, no_speech, np.ones(1))
+
+
+def test_compression_ratio_flags_repetition():
+    assert M.compression_ratio("ha " * 60) > M.WHISPER_MAX_COMPRESSION
+    assert M.compression_ratio("The quick brown fox jumps over the lazy dog.") < 2.4
+    assert M.compression_ratio("") == 0.0
+
+
+def test_fallback_stops_at_the_first_good_temperature():
+    texts = {0: "ha " * 60, 1: "A normal sentence."}
+    temps: list[float] = []
+
+    def attempt(t):
+        temps.append(t)
+        return _score(-0.3, token=0 if t == 0.0 else 1)
+
+    best, silent = M.decode_with_fallback(attempt, lambda toks: texts[toks[0]])
+    assert (best.tokens, silent) == ([1], False)
+    assert temps == [0.0, 0.2]  # repetitive at 0: resampled once
+
+
+def test_fallback_recognises_silence_at_once():
+    temps: list[float] = []
+
+    def attempt(t):
+        temps.append(t)
+        return _score(-1.5, no_speech=0.9)
+
+    _best, silent = M.decode_with_fallback(attempt, lambda toks: "um")
+    assert silent and temps == [0.0]
+    # a confident decode is speech whatever no_speech_prob says
+    _best, silent = M.decode_with_fallback(lambda t: _score(-0.2, no_speech=0.9), lambda _: "Hi.")
+    assert not silent
+
+
+def test_fallback_keeps_the_most_probable_non_repetitive_attempt():
+    avgs = dict(zip(M.WHISPER_TEMPERATURES, (-1.6, -1.2, -1.4, -0.5, -1.8, -1.3)))
+    repetitive = {0.6}  # the most probable attempt is a repetition loop
+    texts = {i: ("ha " * 60 if t in repetitive else "fine words")
+             for i, t in enumerate(M.WHISPER_TEMPERATURES)}
+
+    def attempt(t):
+        avg = avgs[t] if t not in repetitive else -0.5
+        return _score(avg, token=M.WHISPER_TEMPERATURES.index(t))
+
+    best, silent = M.decode_with_fallback(attempt, lambda toks: texts[toks[0]])
+    assert not silent and best.avg_logprob == -1.2  # t = 0.2
+
+
+# ------------------------------------------------ word timings (openai-whisper)
+
+
+def _reference_dtw(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """openai-whisper's dtw_cpu + backtrace (whisper/timing.py, MIT), cell by cell."""
+    n, m = x.shape
+    cost = np.full((n + 1, m + 1), np.inf)
+    trace = -np.ones((n + 1, m + 1))
+    cost[0, 0] = 0
+    for j in range(1, m + 1):
+        for i in range(1, n + 1):
+            c0, c1, c2 = cost[i - 1, j - 1], cost[i - 1, j], cost[i, j - 1]
+            if c0 < c1 and c0 < c2:
+                c, t = c0, 0
+            elif c1 < c0 and c1 < c2:
+                c, t = c1, 1
+            else:
+                c, t = c2, 2
+            cost[i, j] = x[i - 1, j - 1] + c
+            trace[i, j] = t
+    i, j = n, m
+    trace[0, :] = 2
+    trace[:, 0] = 1
+    result = []
+    while i > 0 or j > 0:
+        result.append((i - 1, j - 1))
+        if trace[i, j] == 0:
+            i, j = i - 1, j - 1
+        elif trace[i, j] == 1:
+            i -= 1
+        else:
+            j -= 1
+    rows, cols = np.array(result[::-1]).T
+    return rows, cols
+
+
+@pytest.mark.parametrize("shape", [(1, 6), (3, 3), (5, 12), (8, 40), (12, 7)])
+def test_dtw_matches_openai_whisper(shape):
+    x = np.random.default_rng(sum(shape)).standard_normal(shape)
+    rows, cols = M.dtw(x)
+    ref_rows, ref_cols = _reference_dtw(x)
+    np.testing.assert_array_equal(rows, ref_rows)
+    np.testing.assert_array_equal(cols, ref_cols)
+    assert rows[0] == cols[0] == 0 and rows[-1] == shape[0] - 1 and cols[-1] == shape[1] - 1
+
+
+def test_median_filter_reflects_without_repeating_the_edge():
+    x = np.array([[5.0, 1.0, 9.0, 2.0, 8.0, 3.0]])
+    padded = np.pad(x, ((0, 0), (1, 1)), mode="reflect")  # torch's / openai-whisper's padding
+    expected = np.array([[np.median(padded[0, i : i + 3]) for i in range(6)]])
+    np.testing.assert_array_equal(M.median_filter(x, 3), expected)
+    assert M.median_filter(x, 1) is x
+    short = x[:, :3]
+    assert M.median_filter(short, 7) is short  # too short to filter: returned as is
+
+
+_VOCAB = {1: " Hello", 2: ",", 3: " wor", 4: "ld", 5: ".", 6: " big"}
+_EOT = 100
+
+
+def _decode(tokens: list[int]) -> str:
+    return "".join("<|endoftext|>" if t >= _EOT else _VOCAB[t] for t in tokens)
+
+
+def test_words_split_at_spaces_and_punctuation():
+    words, tokens = M.split_to_word_tokens([1, 2, 3, 4, 5, _EOT], _decode, "en", _EOT)
+    assert words == [" Hello", ",", " world", ".", "<|endoftext|>"]
+    assert tokens == [[1], [2], [3, 4], [5], [_EOT]]
+    assert "," in string.punctuation
+
+
+def test_unspaced_languages_split_at_whole_characters():
+    pieces = {1: "你".encode()[:2], 2: "你".encode()[2:], 3: "好".encode(), 4: "。".encode()}
+
+    def decode(tokens):
+        data = b"".join(b"<|endoftext|>" if t >= _EOT else pieces[t] for t in tokens)
+        return data.decode("utf-8", errors="replace")
+
+    words, tokens = M.split_to_word_tokens([1, 2, 3, 4, _EOT], decode, "zh", _EOT)
+    assert words == ["你", "好", "。", "<|endoftext|>"]
+    assert tokens == [[1, 2], [3], [4], [_EOT]]
+
+
+def _attention(blocks: list[tuple[int, int]], n_frames: int, n_init: int = 4) -> np.ndarray:
+    """(2 heads, rows, frames) cross-attention: the start tokens look everywhere, the row
+    predicting text token k (and the last one, <|endoftext|>) looks at frames blocks[k]."""
+    rows = n_init + len(blocks)  # start tokens, text tokens, <|endoftext|>
+    w = np.full((rows, n_frames), 1e-6)
+    w[: n_init - 1] = 1.0
+    for k, (a, b) in enumerate(blocks):
+        w[n_init - 1 + k, a:b] = 1.0
+    return np.stack([w, w])
+
+
+def test_align_words_times_words_from_the_attention_path():
+    # " Hello" 0-0.4 s, " big" 0.4-0.8 s, " wor"+"ld" 0.8-1.4 s, "." 1.4-1.5 s, then the end
+    tokens = [1, 6, 3, 4, 5]
+    blocks = [(0, 20), (20, 40), (40, 55), (55, 70), (70, 75), (75, 100)]
+    probs = np.array([0.9, 0.8, 0.6, 0.4, 0.95])
+    words = M.align_words(tokens, _attention(blocks, 100), n_init=4, token_probs=probs,
+                          decode=_decode, language="en", eot=_EOT)
+    assert [w.text for w in words] == [" Hello", " big", " world."]  # "." joins its word
+    assert [round(w.start, 2) for w in words] == [0.0, 0.4, 0.8]
+    assert [round(w.end, 2) for w in words] == [0.4, 0.8, 1.4]
+    assert [round(w.probability, 3) for w in words] == [0.9, 0.8, 0.5]
+    assert "".join(w.text for w in words) == _decode(tokens)
+
+
+def test_first_word_over_leading_silence_is_cut_to_twice_the_median():
+    tokens = [1, 6, 3, 4, 5]
+    blocks = [(0, 80), (80, 90), (90, 95), (95, 100), (100, 105), (105, 120)]
+    words = M.align_words(tokens, _attention(blocks, 120), n_init=4,
+                          token_probs=np.ones(5), decode=_decode, language="en", eot=_EOT)
+    hello = words[0]
+    # word lengths 1.6, 0.2, 0.2 (+ 0.1 for "."): median 0.2, so "Hello" keeps 0.4 s
+    assert (round(hello.start, 2), round(hello.end, 2)) == (1.2, 1.6)
+
+
+def test_align_words_gives_nothing_without_usable_attention():
+    kw = {"n_init": 4, "token_probs": np.ones(2), "decode": _decode, "language": "en",
+          "eot": _EOT}
+    assert M.align_words([1, 6], None, **kw) == []
+    assert M.align_words([], np.ones((2, 7, 10)), **kw) == []
+    assert M.align_words([1, 6], np.ones((2, 9, 10)), **kw) == []  # rows do not match
+
+
+def test_confidence_is_carried_across_whitespace_differences():
+    """Review C8: a double space in Whisper's text lost every probability."""
+    old = [SttWord("Hello", 0.0, 0.4, 0.9, raw=" Hello"), SttWord(" ", 0.4, 0.4, 0.1, raw="  "),
+           SttWord("world.", 0.5, 0.9, 0.5, raw=" world.")]
+    new = [SttWord("Hello", 0.0, 0.4, None, raw="Hello"), SttWord("world.", 0.5, 0.9, None, raw=" world.")]
+    carry_confidence(old, new)
+    assert [w.confidence for w in new] == [pytest.approx(0.9), pytest.approx(0.5)]
+

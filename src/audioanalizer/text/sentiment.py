@@ -1,0 +1,228 @@
+"""Text sentiment from the optional Laya typed-decision model (backend "laya").
+
+Definitions:
+- utterance question: one Laya "choice" question, "Overall sentiment of this utterance",
+  whose options are the labels negative / neutral / positive behind the neutral slot keys
+  A, B, C (the model shows label bias when the option keys are the class names).
+- option-order rotations: where an option sits changes Laya's answer, so every utterance
+  is asked `text.laya_option_rotations` times with the labels in different slots: first
+  the cyclic rotations of (negative, neutral, positive), then those of the reverse order.
+  With 3 (the default) or 6 rotations every label sits in every slot equally often, so
+  position favours no label; other counts only reduce the bias. The rotations go in as
+  separate questions of one request, so they share one forward pass.
+- utterance probabilities: per label, the mean over the rotations of the probability of
+  the slot that label was shown in. An utterance with any rotation unanswered is left out
+  (a partial set of rotations would bring the position bias back).
+- speaker sentiment: the word-count-weighted mean of the utterance probabilities (an
+  utterance weighs at least one word), rounded to 4 decimals.
+
+laya-multilingual ships without fitted temperatures, so these probabilities are
+uncalibrated (over-confident); text_metrics adds CALIBRATION_NOTE to the language's notes
+whenever sentiment was computed.
+
+The package is imported lazily and the model is loaded once per process. A missing package
+or missing weights give (None, reason with an install / download hint), never an
+exception; text_metrics records the reason in `language_support[].skipped_metrics`.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from audioanalizer.config import TextConfig
+
+# Added to language_support notes whenever sentiment was computed (text_metrics does it).
+CALIBRATION_NOTE = (
+    "sentiment: laya-multilingual probabilities are uncalibrated (no fitted temperature)"
+)
+
+_LABELS = ("negative", "neutral", "positive")
+_SLOT_KEYS = ("A", "B", "C")  # option keys in slot order: A is listed first
+_INSTRUCTIONS = "Overall sentiment of this utterance"
+_REASON_DETAIL_MAX_CHARS = 200  # exception text kept in a language_support note
+_INSTALL_HINT = "install it with `pip install laya` (Apache-2.0)"
+_DOWNLOAD_HINT = "download it once with `python scripts/download_models.py --only required`"
+
+_AGENTS: dict[str, Any] = {}  # model id -> loaded laya agent (one load per process)
+_LOAD_ERRORS: dict[str, str] = {}  # model id -> why loading failed (not retried)
+
+
+def availability(cfg: TextConfig) -> tuple[bool, str | None]:
+    """(True, None) when the laya backend is selected and its package imports, else
+    (False, reason). Imports the package only; never loads the model."""
+    if cfg.sentiment_backend != "laya":
+        return False, f"sentiment backend is '{cfg.sentiment_backend}'"
+    try:
+        import laya  # type: ignore[import-not-found]  # noqa: F401
+    except (ImportError, OSError, RuntimeError) as e:  # not installed, or a broken install
+        return False, _import_failure(e)
+    return True, None
+
+
+def analyze(
+    utterances: list[tuple[str, int]], cfg: TextConfig
+) -> tuple[dict[str, float] | None, str | None]:
+    """Word-count-weighted mean sentiment over (text, word_count) utterances.
+
+    Returns ({'negative', 'neutral', 'positive'} -> probability, None) or (None, reason).
+    Errors raised by Laya during inference propagate: only loading is guarded.
+    """
+    ok, reason = availability(cfg)
+    if not ok:
+        return None, reason
+    items = [(t.strip()[: cfg.laya_max_len], max(1, n)) for t, n in utterances if t.strip()]
+    if not items:
+        return None, "no text"
+    agent, reason = _agent(cfg.laya_model)
+    if agent is None:
+        return None, reason
+
+    questions = _questions(cfg.laya_option_rotations)
+    results = _predict(agent, [text for text, _ in items], questions)
+    if len(results) != len(items):
+        return None, f"laya returned {len(results)} results for {len(items)} utterances"
+    totals = dict.fromkeys(_LABELS, 0.0)
+    weight = 0
+    for (_, words), result in zip(items, results, strict=True):
+        probs = _utterance_probs(result, questions)
+        if probs is None:
+            continue
+        for label in _LABELS:
+            totals[label] += probs[label] * words
+        weight += words
+    if weight == 0:
+        return None, "laya returned no option probabilities"
+    return {label: round(total / weight, 4) for label, total in totals.items()}, None
+
+
+def _option_orders(rotations: int) -> list[tuple[int, ...]]:
+    """The first `rotations` option orders, each the label index shown in every slot: the
+    cyclic rotations of (0, 1, 2), then those of (2, 1, 0). The first three put every label
+    in every slot once; all six are the six permutations."""
+    n = len(_LABELS)
+    bases = (tuple(range(n)), tuple(reversed(range(n))))
+    orders = [
+        tuple(base[(slot + shift) % n] for slot in range(n))
+        for base in bases
+        for shift in range(n)
+    ]
+    return orders[:rotations]
+
+
+def _questions(rotations: int) -> dict[str, dict[str, Any]]:
+    """One Laya choice question per option order, keyed 'sentiment_r<i>'. The slot keys
+    stay A, B, C in that order and the labels move between them, so each question's
+    `criteria` maps a slot key back to the label it showed."""
+    return {
+        f"sentiment_r{r}": {
+            "type": "choice",
+            "instructions": _INSTRUCTIONS,
+            "criteria": {key: _LABELS[li] for key, li in zip(_SLOT_KEYS, order, strict=True)},
+        }
+        for r, order in enumerate(_option_orders(rotations))
+    }
+
+
+def _predict(agent: Any, states: list[str], questions: dict[str, dict[str, Any]]) -> list[Any]:
+    """One Laya result per state, in input order; every request carries all the rotation
+    questions. Agents with predict_batch get every state in one call (laya splits it into
+    its own bounded `batch_size` batches and returns results in input order); older agents
+    get one predict call per state."""
+    predict_batch = getattr(agent, "predict_batch", None)
+    if predict_batch is None:
+        return [agent.predict(state, questions) for state in states]
+    return list(predict_batch(states, questions))
+
+
+def _utterance_probs(
+    result: Any, questions: dict[str, dict[str, Any]]
+) -> dict[str, float] | None:
+    """Per-label mean over one utterance's rotations; None when any rotation came back
+    without usable probabilities."""
+    answers = result.get("answers") if isinstance(result, dict) else None
+    if not isinstance(answers, dict):
+        return None
+    per_rotation: list[dict[str, float]] = []
+    for qid, question in questions.items():
+        probs = _label_probs(answers.get(qid), question["criteria"])
+        if probs is None:
+            return None
+        per_rotation.append(probs)
+    return {
+        label: math.fsum(probs[label] for probs in per_rotation) / len(per_rotation)
+        for label in _LABELS
+    }
+
+
+def _label_probs(answer: Any, criteria: dict[str, str]) -> dict[str, float] | None:
+    """{label: probability} from one choice answer's `probabilities` (keyed by slot key),
+    renormalised to sum 1; None unless every slot has a finite, non-negative number."""
+    probs = answer.get("probabilities") if isinstance(answer, dict) else None
+    if not isinstance(probs, dict) or not all(key in probs for key in criteria):
+        return None
+    try:
+        values = {label: float(probs[key]) for key, label in criteria.items()}
+    except (TypeError, ValueError):  # a probability that is not a number
+        return None
+    if not all(math.isfinite(v) and v >= 0.0 for v in values.values()):
+        return None
+    total = math.fsum(values.values())
+    if total <= 0.0:
+        return None
+    return {label: v / total for label, v in values.items()}
+
+
+def _agent(model_id: str) -> tuple[Any, str | None]:
+    """(agent, None) for `model_id`, loaded once per process, or (None, reason).
+
+    Only loading is guarded, against exactly the failures of a missing or partial install:
+    ImportError (a dependency missing), OSError (weights not in the local cache, partial or
+    gated: huggingface_hub's LocalEntryNotFoundError and GatedRepoError are OSErrors) and
+    RuntimeError (a broken checkpoint or torch). A failure is remembered, so the next
+    speaker does not retry the load.
+    """
+    if model_id not in _AGENTS and model_id not in _LOAD_ERRORS:
+        try:
+            import laya  # type: ignore[import-not-found]
+
+            _AGENTS[model_id] = laya.load(model_id)
+        except ImportError as e:
+            _LOAD_ERRORS[model_id] = _import_failure(e)
+        except (OSError, RuntimeError) as e:
+            _LOAD_ERRORS[model_id] = _load_failure(model_id, e)
+    if model_id in _AGENTS:
+        return _AGENTS[model_id], None
+    return None, _LOAD_ERRORS[model_id]
+
+
+def _import_failure(exc: ImportError | OSError | RuntimeError) -> str:
+    """Why the laya package cannot be used: the missing package and how to install it."""
+    missing = exc.name if isinstance(exc, ModuleNotFoundError) else None
+    if missing == "laya":
+        return f"Python package 'laya' is not installed; {_INSTALL_HINT}"
+    if missing and "." not in missing:
+        return (
+            f"Python package 'laya' is installed but its dependency '{missing}' is missing; "
+            "`pip install laya` installs laya's declared dependencies"
+        )
+    return f"Python package 'laya' is installed but cannot be imported ({_brief(exc)})"
+
+
+def _load_failure(model_id: str, exc: OSError | RuntimeError) -> str:
+    """Why laya.load failed. An OSError means the weights are missing or incomplete in the
+    local cache (huggingface_hub's LocalEntryNotFoundError, transformers' offline "couldn't
+    find them in the cached files"), so it gets the download hint."""
+    if isinstance(exc, OSError):
+        return (
+            f"laya model '{model_id}' is missing or incomplete in the local model cache "
+            f"({_brief(exc)}); {_DOWNLOAD_HINT}"
+        )
+    return f"laya model '{model_id}' could not be loaded ({_brief(exc)})"
+
+
+def _brief(exc: BaseException) -> str:
+    """'<ExceptionType>: <first line of its message>', at most _REASON_DETAIL_MAX_CHARS."""
+    lines = str(exc).strip().splitlines()
+    text = f"{type(exc).__name__}: {lines[0]}" if lines else type(exc).__name__
+    return text[:_REASON_DETAIL_MAX_CHARS]

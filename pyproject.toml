@@ -9,28 +9,49 @@ description = "Local-only speech analysis: one mp3 in, exhaustive per-speaker me
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Proprietary" }
+# Every dependency, and everything it pulls in, is MIT / Apache-2.0 / BSD / ISC / PSF or
+# similar; the few exceptions (unmodified MPL-2.0 files, the CUDA / MKL runtimes inside
+# torch) are listed in LICENSES.md, and scripts/check_licenses.py enforces the policy.
+# Never add GPL / LGPL / non-commercial packages: mutagen (GPL), librosa (soxr, LGPL),
+# PyAV / faster-whisper (FFmpeg with x264), speechbrain (libsndfile, LGPL), pythainlp
+# (CC-BY-SA data) and nagisa were removed for that reason.
 dependencies = [
   "pydantic>=2.7",
   "numpy>=1.26",
   "scipy>=1.12",
   "typer>=0.12",
   "rich>=13.7",
-  "mutagen>=1.47",
   "pyyaml>=6.0",
+  # mp3 / wav / flac / Ogg Vorbis decoding (dr_libs + stb_vorbis: public domain / MIT-0;
+  # bindings MIT). mp4 / m4a and video use Windows Media Foundation through ctypes.
+  "miniaudio>=1.61",
 ]
 
 [project.optional-dependencies]
 # Heavy inference stack. Installed separately so the schema/CLI can be used without it.
 ml = [
   "torch>=2.3",
-  "torchaudio>=2.3",
-  "faster-whisper>=1.0",
-  "pyannote.audio>=3.1",
-  "speechbrain>=1.0",
-  "librosa>=0.10",
-  "pyloudnorm>=0.1",
-  "praat-parselmouth>=0.4.5",
+  # STT (IBM Granite Speech, Qwen3-ASR -hf checkpoints, Whisper large-v3) and the Qwen3
+  # forced aligner all run on transformers; 5.13 is the first with Qwen3-ASR. The qwen-asr
+  # package is not used (it pins transformers 4.57 and pulls soynlp, LGPL / GPL).
+  "transformers>=5.13",
+  # 4.x loads pyannote/speaker-diarization-community-1 (segmentation, embedding and PLDA
+  # in one gated repo; the weights are CC-BY-4.0, credited in NOTICE.md); 3.x cannot, and
+  # 5.x is untested.
+  "pyannote.audio>=4,<5",
   "silero-vad>=5.1",
+  # Laya typed-decision model (text sentiment), Apache-2.0. The weights are fetched by
+  # scripts/download_models.py, not by pip.
+  "laya>=0.4,<0.5",
+]
+# Word segmenters for Japanese and Chinese; without them ja / zh fall back to per-character
+# counts. Licenses: fugashi MIT + BSD-3-Clause (MeCab), unidic-lite MIT (UniDic data
+# BSD-3-Clause), jieba MIT. Thai needs no package: audioanalizer.text.thai segments over
+# PyThaiNLP's CC0 word list, which scripts/download_models.py fetches.
+cjk = [
+  "fugashi>=1.3",
+  "unidic-lite>=1.0.8",
+  "jieba>=0.42.1",
 ]
 dev = [
   "pytest>=8.0",
@@ -53,3 +74,4 @@ ignore = ["B008"]  # typer.Option/Argument in defaults is the typer idiom
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]

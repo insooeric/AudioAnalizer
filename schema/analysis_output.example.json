@@ -1,25 +1,82 @@
 {
-  "schema_version": "0.1.0",
-
+  "schema_version": "0.3.0",
   "analysis": {
     "analyzer_version": "0.1.0",
     "created_at": "2026-11-07T16:30:00Z",
     "processing_time_sec": 142.3,
+    "stage_times_sec": {
+      "ingest": 6.1, "vad": 2.4, "audio_quality": 3.9, "diarization": 21.7,
+      "language_id": 4.2, "stt": 88.5, "align": 0.1, "prosody": 11.8, "interaction": 0.2,
+      "text_metrics": 3.3, "main_speaker": 0.0
+    },
     "device": "cuda",
     "pipeline": {
-      "vad": { "name": "silero-vad", "version": "5.1" },
-      "diarization": { "name": "pyannote/speaker-diarization", "version": "3.1" },
-      "stt": { "name": "faster-whisper", "model": "large-v3", "compute_type": "float16" },
-      "language_id": { "name": "speechbrain/lang-id-voxlingua107-ecapa" },
-      "accent_id": { "name": "speechbrain/accent-id-commonaccent_ecapa", "languages": ["en"] },
-      "prosody": { "name": "parselmouth", "version": "0.4.5" },
+      "vad": {"name": "silero-vad", "version": "5.1"},
+      "diarization": {"name": "pyannote.audio", "version": "4.0.1", "model": "pyannote/speaker-diarization-community-1"},
+      "stt": {
+        "name": "qwen3-asr",
+        "model": "Qwen/Qwen3-ASR-1.7B-hf",
+        "dtype": "bfloat16",
+        "languages": ["ko"]
+      },
+      "stt_models": [
+        {
+          "name": "granite-speech",
+          "model": "ibm-granite/granite-speech-5.0-2b",
+          "dtype": "bfloat16",
+          "languages": ["en"]
+        },
+        {
+          "name": "qwen3-asr",
+          "model": "Qwen/Qwen3-ASR-1.7B-hf",
+          "dtype": "bfloat16",
+          "languages": ["ko"]
+        }
+      ],
+      "language_id": {"name": "ecapa", "model": "speechbrain/lang-id-voxlingua107-ecapa"},
+      "accent_id": {
+        "name": "ecapa",
+        "model": "Jzuluaga/accent-id-commonaccent_ecapa",
+        "languages": ["en"]
+      },
+      "prosody": {"name": "audioanalizer.dsp"},
       "emotion": null
     },
     "warnings": [
-      { "code": "LOW_SNR_SEGMENT", "message": "SNR below 10 dB between 412.0s and 430.5s", "start_sec": 412.0, "end_sec": 430.5 }
-    ]
+      {
+        "code": "CLIPPING_DETECTED",
+        "message": "audio_quality: 0.02 % of samples clipped in 1 span",
+        "start_sec": 901.2,
+        "end_sec": 901.4
+      }
+    ],
+    "thresholds": {
+      "long_pause_sec": 2.0,
+      "pause_min_sec": 0.25,
+      "low_word_confidence": 0.5,
+      "backchannel_max_sec": 1.5,
+      "backchannel_max_words": 3,
+      "backchannel_resume_within_sec": 1.0,
+      "answer_window_sec": 2.0,
+      "interruption_overlap_min_sec": 0.5,
+      "interruption_yield_within_sec": 2.0,
+      "turn_gap_merge_sec": 1.0,
+      "turn_lapse_sec": 10.0,
+      "timeline_resolution_sec": 1.0
+    },
+    "main_speaker_weights": {
+      "speech_share": 0.3,
+      "turn_share": 0.1,
+      "longest_monologue": 0.2,
+      "answer_ratio": 0.15,
+      "question_ratio": -0.1,
+      "transition_centrality": 0.15,
+      "backchannel_ratio": -0.1,
+      "spoke_first": 0.05,
+      "spoke_last": 0.05
+    },
+    "omitted": []
   },
-
   "input": {
     "file_name": "meeting_2026-11-07.mp3",
     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -28,36 +85,58 @@
     "sample_rate_hz": 44100,
     "channels": 2,
     "bitrate_kbps": 128,
-    "tags": { "title": null, "artist": null, "date": null }
+    "audio_codec": "mp3",
+    "has_video": false,
+    "video_codec": null,
+    "audio_extraction": null,
+    "tags": {"title": null, "artist": null, "date": null}
   },
-
   "audio_quality": {
     "integrated_loudness_lufs": -21.4,
     "loudness_range_lu": 9.8,
     "true_peak_dbtp": -1.2,
     "noise_floor_dbfs": -58.3,
     "snr_db": 28.7,
+    "noise_floor_is_upper_bound": false,
+    "digital_silence_ratio": 0.0,
     "clipping_ratio": 0.0002,
-    "clipping_segments": [{ "start_sec": 901.2, "end_sec": 901.4 }],
-    "effective_bandwidth_hz": 15800,
+    "clipping_segments": [
+      {"start_sec": 901.2, "end_sec": 901.4}
+    ],
+    "effective_bandwidth_hz": 7600,
+    "spectral_rolloff_99_hz": 5200.0,
     "reverb_rt60_estimate_sec": 0.42,
     "dropout_segments": [],
     "hum_detected_hz": null,
     "stereo_correlation": 0.97,
     "is_effectively_mono": true
   },
-
   "language": {
     "primary": "ko",
     "primary_confidence": 0.94,
     "code_switching_detected": true,
-    "distribution": { "ko": 0.86, "en": 0.14 },
+    "distribution": {"ko": 0.86, "en": 0.14},
     "segments": [
-      { "start_sec": 0.0, "end_sec": 612.4, "language": "ko", "confidence": 0.96 },
-      { "start_sec": 612.4, "end_sec": 640.1, "language": "en", "confidence": 0.88 }
+      {"start_sec": 0.0, "end_sec": 612.4, "language": "ko", "confidence": 0.96},
+      {"start_sec": 612.4, "end_sec": 640.1, "language": "en", "confidence": 0.88}
     ]
   },
-
+  "language_support": [
+    {
+      "language": "ko",
+      "tier_reached": "lexical",
+      "stt_model": "qwen3-asr:Qwen/Qwen3-ASR-1.7B-hf",
+      "skipped_metrics": ["speakers[].accent"],
+      "notes": ["no accent classifier for ko", "sentiment: laya-multilingual probabilities are uncalibrated (no fitted temperature)"]
+    },
+    {
+      "language": "en",
+      "tier_reached": "lexical",
+      "stt_model": "granite:ibm-granite/granite-speech-5.0-2b",
+      "skipped_metrics": [],
+      "notes": ["sentiment: laya-multilingual probabilities are uncalibrated (no fitted temperature)"]
+    }
+  ],
   "conversation": {
     "speaker_count": 4,
     "speaker_count_confidence": 0.81,
@@ -69,25 +148,25 @@
     "turn_count": 212,
     "mean_turn_sec": 7.56,
     "turn_transitions": [
-      { "from": "SPK_00", "to": "SPK_01", "count": 41 },
-      { "from": "SPK_01", "to": "SPK_00", "count": 38 }
+      {"from": "SPK_00", "to": "SPK_01", "count": 41},
+      {"from": "SPK_01", "to": "SPK_00", "count": 38}
     ],
-    "response_latency": { "mean_sec": 0.62, "median_sec": 0.41, "p90_sec": 1.8 },
+    "response_latency": {"mean_sec": 0.62, "median_sec": 0.41, "p90_sec": 1.8, "count": 212},
     "interruption_matrix": {
-      "SPK_00": { "SPK_01": 3, "SPK_02": 1, "SPK_03": 0 },
-      "SPK_01": { "SPK_00": 6, "SPK_02": 0, "SPK_03": 2 }
+      "SPK_00": {"SPK_01": 3, "SPK_02": 1, "SPK_03": 0},
+      "SPK_01": {"SPK_00": 6, "SPK_02": 0, "SPK_03": 2}
     },
-    "speech_share": { "SPK_00": 0.52, "SPK_01": 0.27, "SPK_02": 0.13, "SPK_03": 0.08 },
+    "speech_share": {"SPK_00": 0.52, "SPK_01": 0.27, "SPK_02": 0.13, "SPK_03": 0.08},
     "gini_speech_share": 0.41,
     "topic_boundaries_sec": [0.0, 310.2, 745.9, 1290.0],
     "topic_boundary_method": "texttiling"
   },
-
   "main_speaker_candidates": [
     {
       "speaker_id": "SPK_00",
       "rank": 1,
       "score": 0.91,
+      "raw_score": 0.91,
       "signals": {
         "speech_share": 0.52,
         "turn_share": 0.38,
@@ -98,12 +177,14 @@
         "spoke_first": true,
         "spoke_last": false,
         "backchannel_ratio": 0.03
-      }
+      },
+      "signals_missing": []
     },
     {
       "speaker_id": "SPK_01",
       "rank": 2,
       "score": 0.58,
+      "raw_score": 0.58,
       "signals": {
         "speech_share": 0.27,
         "turn_share": 0.34,
@@ -114,10 +195,10 @@
         "spoke_first": false,
         "spoke_last": true,
         "backchannel_ratio": 0.19
-      }
+      },
+      "signals_missing": []
     }
   ],
-
   "speakers": [
     {
       "id": "SPK_00",
@@ -129,10 +210,13 @@
       "longest_turn_sec": 184.2,
       "first_speech_sec": 2.1,
       "last_speech_sec": 1790.4,
-      "active_segments": [{ "start_sec": 2.1, "end_sec": 46.8 }],
-
-      "language": { "primary": "ko", "distribution": { "ko": 0.92, "en": 0.08 } },
-
+      "active_segments": [
+        {"start_sec": 2.1, "end_sec": 46.8}
+      ],
+      "language": {
+        "primary": "ko",
+        "distribution": {"ko": 0.92, "en": 0.08}
+      },
       "accent": {
         "language": "ko",
         "label": null,
@@ -140,7 +224,6 @@
         "alternatives": [],
         "note": "accent model not available for ko"
       },
-
       "voice": {
         "f0_mean_hz": 128.4,
         "f0_median_hz": 125.1,
@@ -149,7 +232,7 @@
         "f0_p5_hz": 96.0,
         "f0_p95_hz": 171.3,
         "monotony_index": 0.34,
-        "intensity_mean_db": 68.2,
+        "intensity_mean_db": -24.3,
         "intensity_std_db": 5.1,
         "intensity_range_db": 22.0,
         "jitter_local": 0.0121,
@@ -157,15 +240,16 @@
         "hnr_db": 18.4,
         "voiced_ratio": 0.63,
         "spectral_tilt_db": -9.8,
-        "formants_hz": { "f1_mean": 512, "f2_mean": 1480, "f3_mean": 2510 }
+        "formants_hz": {"f1_mean": 512, "f2_mean": 1480, "f3_mean": 2510}
       },
-
       "delivery": {
         "speaking_rate_wpm": 182.5,
         "speaking_rate_syl_per_sec": 5.9,
         "articulation_rate_syl_per_sec": 6.8,
         "rate_variability_cv": 0.21,
-        "rate_curve_wpm": [{ "start_sec": 0.0, "end_sec": 60.0, "wpm": 171.0 }],
+        "rate_curve_wpm": [
+          {"start_sec": 0.0, "end_sec": 60.0, "wpm": 171.0}
+        ],
         "pauses": {
           "count": 214,
           "per_minute": 15.4,
@@ -180,7 +264,7 @@
           "count": 47,
           "per_minute": 3.4,
           "ratio_of_words": 0.019,
-          "by_token": { "음": 21, "어": 15, "그": 8, "um": 3 }
+          "by_token": {"음": 21, "어": 15, "그": 8, "um": 3}
         },
         "disfluencies": {
           "repetitions": 12,
@@ -196,7 +280,6 @@
           "low_confidence_threshold": 0.5
         }
       },
-
       "interaction": {
         "interruptions_made": 4,
         "interruptions_received": 9,
@@ -210,30 +293,29 @@
         "yielded_turn_count": 77,
         "held_turn_through_overlap_count": 6
       },
-
       "content": {
         "word_count": 2534,
         "unique_word_count": 812,
         "type_token_ratio": 0.32,
+        "character_count": null,
         "mattr_window_100": 0.71,
         "mean_sentence_length_words": 14.2,
         "sentence_length_std": 7.9,
         "long_word_ratio": 0.17,
         "numeric_mention_count": 38,
         "top_keywords": [
-          { "term": "배포", "tfidf": 0.41 },
-          { "term": "일정", "tfidf": 0.33 }
+          {"term": "배포", "tfidf": 0.41},
+          {"term": "일정", "tfidf": 0.33}
         ],
-        "sentiment": { "positive": 0.52, "neutral": 0.41, "negative": 0.07 }
+        "sentiment": {"positive": 0.52, "neutral": 0.41, "negative": 0.07}
       },
-
       "affect": {
         "method": "speaker-relative prosodic arousal (no trained emotion model)",
         "baseline": {
-          "f0_median_semitones": 44.1,
+          "f0_median_semitones": 26.23,
           "f0_mad_semitones": 1.8,
-          "intensity_median_db": 67.9,
-          "intensity_mad_db": 3.2,
+          "intensity_median_db": -21.6,
+          "intensity_mad_db": 2.4,
           "rate_median_syl_per_sec": 5.8,
           "rate_mad_syl_per_sec": 0.7
         },
@@ -243,17 +325,37 @@
         "high_arousal_threshold": 1.5,
         "high_arousal_ratio": 0.06,
         "high_arousal_segments": [
-          { "start_sec": 1412.0, "end_sec": 1431.5, "peak_index": 2.4, "f0_z_global": 2.1, "intensity_z_global": 2.6, "rate_z_global": 1.3 }
+          {
+            "start_sec": 1412.0,
+            "end_sec": 1431.5,
+            "peak_index": 2.4,
+            "f0_z_global": 2.1,
+            "intensity_z_global": 2.6,
+            "rate_z_global": 1.3
+          }
         ],
         "arousal_timeline": [
-          { "t_sec": 0.0, "f0_z_global": null, "f0_z_ema": null, "intensity_z_global": null, "rate_z_global": null, "arousal_index": null },
-          { "t_sec": 5.0, "f0_z_global": 0.2, "f0_z_ema": 0.1, "intensity_z_global": -0.3, "rate_z_global": 0.4, "arousal_index": 0.1 }
+          {
+            "t_sec": 0.0,
+            "f0_z_global": null,
+            "f0_z_ema": null,
+            "intensity_z_global": null,
+            "rate_z_global": null,
+            "arousal_index": null
+          },
+          {
+            "t_sec": 5.0,
+            "f0_z_global": 0.2,
+            "f0_z_ema": 0.1,
+            "intensity_z_global": -0.3,
+            "rate_z_global": 0.4,
+            "arousal_index": 0.1
+          }
         ],
         "model_emotion": null
       }
     }
   ],
-
   "transcript": {
     "full_text": "...",
     "segments": [
@@ -265,26 +367,37 @@
         "language": "ko",
         "text": "네, 그럼 오늘 회의 시작하겠습니다.",
         "avg_logprob": -0.21,
-        "no_speech_prob": 0.01,
+        "no_speech_prob": null,
+        "stt_model": "qwen3-asr:Qwen/Qwen3-ASR-1.7B-hf",
         "is_backchannel": false,
         "is_question": false,
         "overlaps_with": [],
         "words": [
-          { "text": "네,", "start_sec": 2.1, "end_sec": 2.4, "confidence": 0.98 },
-          { "text": "그럼", "start_sec": 2.6, "end_sec": 2.9, "confidence": 0.95 }
+          {"text": "네,", "start_sec": 2.1, "end_sec": 2.4, "confidence": null},
+          {"text": "그럼", "start_sec": 2.6, "end_sec": 2.9, "confidence": null}
         ]
       }
     ]
   },
-
   "timeline": {
     "resolution_sec": 1.0,
     "speaker_activity": [
-      { "t_sec": 0, "active": [] },
-      { "t_sec": 1, "active": [] },
-      { "t_sec": 2, "active": ["SPK_00"] }
+      {
+        "t_sec": 0,
+        "active": []
+      },
+      {
+        "t_sec": 1,
+        "active": []
+      },
+      {
+        "t_sec": 2,
+        "active": ["SPK_00"]
+      }
     ],
     "loudness_lufs_short_term": [-70.0, -70.0, -22.1],
-    "f0_hz_by_speaker": { "SPK_00": [null, null, 127.5] }
+    "f0_hz_by_speaker": {
+      "SPK_00": [null, null, 127.5]
+    }
   }
 }

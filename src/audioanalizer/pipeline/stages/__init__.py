@@ -17,15 +17,15 @@ from audioanalizer.pipeline.stages import (
 
 DEFAULT_STAGES = (
     ingest.Ingest(),
-    audio_quality.AudioQualityStage(),
     vad.Vad(),
+    audio_quality.AudioQualityStage(),  # needs speech regions for SNR / noise floor
     diarization.Diarization(),
     language_id.LanguageId(),
     stt.Stt(),
     align.Align(),
     prosody.Prosody(),
+    interaction.InteractionStage(),  # flags questions/backchannels used by text_metrics
     text_metrics.TextMetrics(),
-    interaction.InteractionStage(),
     main_speaker.MainSpeaker(),
 )
 

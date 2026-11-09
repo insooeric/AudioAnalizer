@@ -3,7 +3,7 @@
 Mirrors schema/analysis_output.example.json. Rules:
 - measurements and model probabilities only, no judgements
 - units in field names (_sec, _hz, _db, _lufs, _wpm, _ratio)
-- None means "not computed / not applicable", never zero
+- None means "not computed / not applicable", never zero (a 0 is always a measured 0)
 - every model output carries a confidence or probability
 """
 
@@ -14,14 +14,16 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-SCHEMA_VERSION = "0.1.0"
+SCHEMA_VERSION = "0.3.0"
 
 SpeakerId = str  # opaque, e.g. "SPK_00"
 LangCode = str  # ISO 639-1, e.g. "ko"
 
 
 class _Model(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    # serialize_by_alias: model_dump()/model_dump_json() emit "from" (the published name)
+    # without callers having to remember by_alias=True.
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, serialize_by_alias=True)
 
 
 # --------------------------------------------------------------------------- common
@@ -60,14 +62,18 @@ class ModelInfo(_Model):
     name: str
     version: str | None = None
     model: str | None = None
-    compute_type: str | None = None
+    # torch dtype of the weights as run ("float16", "bfloat16", "float32"); None when unknown
+    dtype: str | None = None
     languages: list[LangCode] | None = None
 
 
 class PipelineInfo(_Model):
     vad: ModelInfo | None = None
     diarization: ModelInfo | None = None
-    stt: ModelInfo | None = None
+    stt: ModelInfo | None = None  # the model that transcribed the most speech
+    # Every STT model that transcribed something, in router order, each with the languages
+    # it transcribed (the tiered router may use several in one file).
+    stt_models: list[ModelInfo] = Field(default_factory=list)
     language_id: ModelInfo | None = None
     accent_id: ModelInfo | None = None
     prosody: ModelInfo | None = None
@@ -78,9 +84,17 @@ class AnalysisInfo(_Model):
     analyzer_version: str
     created_at: datetime
     processing_time_sec: float
+    # Wall-clock seconds per pipeline stage, in run order (where the processing time went).
+    stage_times_sec: dict[str, float] = Field(default_factory=dict)
     device: Literal["cpu", "cuda", "mps"]
     pipeline: PipelineInfo
     warnings: list[Warning] = Field(default_factory=list)
+    # Effective settings that shaped the numbers, echoed so a JSON file is self-describing.
+    thresholds: dict[str, float | int] = Field(default_factory=dict)
+    main_speaker_weights: dict[str, float] = Field(default_factory=dict)
+    # Blocks left out on request (--no-timeline / --no-words): an empty `timeline` or empty
+    # `words` lists then mean "not written", not "not measurable".
+    omitted: list[Literal["timeline", "words"]] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- input
@@ -92,14 +106,33 @@ class Tags(_Model):
     date: str | None = None
 
 
+class AudioExtraction(_Model):
+    """How the audio of a video input was turned into the mp3 that was analyzed."""
+
+    source_stream_index: int  # container stream index of the audio track used
+    audio_stream_count: int  # audio tracks in the source; > 1 means one was chosen
+    codec: str = "mp3"
+    bitrate_kbps: int | None = None  # as read back from the written mp3
+    sample_rate_hz: int | None = None
+    channels: int | None = None
+    kept_path: str | None = None  # where the mp3 was saved; None means it was deleted
+
+
 class InputInfo(_Model):
+    """Facts about the file the user gave. For a video file these describe its audio
+    track; `audio_extraction` then says how that track became the analyzed mp3."""
+
     file_name: str
-    sha256: str
+    sha256: str  # of the file as given, before any conversion
     format: str
-    duration_sec: float
+    duration_sec: float  # of the decoded audio that every timestamp refers to
     sample_rate_hz: int
     channels: int
     bitrate_kbps: int | None = None
+    audio_codec: str | None = None
+    has_video: bool = False  # cover art does not count as video
+    video_codec: str | None = None
+    audio_extraction: AudioExtraction | None = None  # None: the audio was decoded directly
     tags: Tags = Field(default_factory=Tags)
 
 
@@ -112,9 +145,15 @@ class AudioQuality(_Model):
     true_peak_dbtp: float | None = None
     noise_floor_dbfs: float | None = None
     snr_db: float | None = None
+    # True when the gaps between speech held too little real background (noise gate,
+    # edited / padded audio); the floor then comes from the quietest frames inside speech
+    # and is an upper bound (so snr_db is a lower bound).
+    noise_floor_is_upper_bound: bool | None = None
+    digital_silence_ratio: float | None = None  # share of non-speech frames at digital silence
     clipping_ratio: float | None = None
     clipping_segments: list[TimeSpan] = Field(default_factory=list)
-    effective_bandwidth_hz: float | None = None
+    effective_bandwidth_hz: float | None = None  # highest frequency the speech clearly carries
+    spectral_rolloff_99_hz: float | None = None  # 99 % of the speech energy lies below; not a bandwidth
     reverb_rt60_estimate_sec: float | None = None
     dropout_segments: list[TimeSpan] = Field(default_factory=list)
     hum_detected_hz: float | None = None
@@ -127,7 +166,7 @@ class AudioQuality(_Model):
 
 class LanguageInfo(_Model):
     primary: LangCode
-    primary_confidence: float
+    primary_confidence: float | None = None  # None when language ID did not run
     code_switching_detected: bool
     distribution: dict[LangCode, float]
     segments: list[LanguageSpan] = Field(default_factory=list)
@@ -136,6 +175,19 @@ class LanguageInfo(_Model):
 class SpeakerLanguage(_Model):
     primary: LangCode
     distribution: dict[LangCode, float]
+
+
+Tier = Literal["acoustic", "transcript", "lexical"]
+
+
+class LanguageSupport(_Model):
+    """Per detected language: how far the pipeline could go and what it skipped."""
+
+    language: LangCode
+    tier_reached: Tier
+    stt_model: str | None = None
+    skipped_metrics: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- conversation
@@ -148,24 +200,30 @@ class TurnTransition(_Model):
 
 
 class LatencyStats(_Model):
-    mean_sec: float
-    median_sec: float
-    p90_sec: float
+    """Gaps between one speaker's turn end and the next speaker's turn start.
+    None when no transition could be measured."""
+
+    mean_sec: float | None = None
+    median_sec: float | None = None
+    p90_sec: float | None = None
+    count: int = 0  # transitions measured
 
 
 class Conversation(_Model):
     speaker_count: int
-    speaker_count_confidence: float
+    speaker_count_confidence: float | None = None  # None when the backend does not expose one
     total_speech_sec: float
     speech_ratio: float
     silence_ratio: float
-    overlap_sec: float
-    overlap_ratio: float
-    turn_count: int
-    mean_turn_sec: float
+    # None when the diarization backend cannot represent overlapping speech
+    overlap_sec: float | None
+    overlap_ratio: float | None
+    turn_count: int | None  # None when the turns were not built (no interaction stage)
+    mean_turn_sec: float | None  # None when there are no turns
     turn_transitions: list[TurnTransition] = Field(default_factory=list)
-    response_latency: LatencyStats
-    interruption_matrix: dict[SpeakerId, dict[SpeakerId, int]] = Field(default_factory=dict)
+    response_latency: LatencyStats = Field(default_factory=LatencyStats)
+    # interrupter -> interrupted -> count; None when overlap cannot be measured
+    interruption_matrix: dict[SpeakerId, dict[SpeakerId, int]] | None = Field(default_factory=dict)
     speech_share: dict[SpeakerId, float]
     gini_speech_share: float
     topic_boundaries_sec: list[float] = Field(default_factory=list)
@@ -179,19 +237,22 @@ class MainSpeakerSignals(_Model):
     speech_share: float
     turn_share: float
     longest_monologue_sec: float
-    question_ratio: float
-    answer_ratio: float
+    question_ratio: float | None  # None without a transcript for this speaker
+    answer_ratio: float | None
     transition_centrality: float
     spoke_first: bool
     spoke_last: bool
-    backchannel_ratio: float
+    backchannel_ratio: float | None
 
 
 class MainSpeakerCandidate(_Model):
     speaker_id: SpeakerId
     rank: int
-    score: float
+    score: float  # raw_score clipped to [0, 1] for display
+    raw_score: float | None = None  # unclipped weighted sum; rank follows it
     signals: MainSpeakerSignals
+    # signals that were not computed; their weights were left out and the rest renormalised
+    signals_missing: list[str] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- per speaker
@@ -219,6 +280,8 @@ class Voice(_Model):
     f0_p5_hz: float | None = None
     f0_p95_hz: float | None = None
     monotony_index: float | None = None
+    # 30 ms frame level in dBFS (relative to digital full scale, not dB SPL: the
+    # recording gain is unknown); the std and the p5-p95 range are in dB.
     intensity_mean_db: float | None = None
     intensity_std_db: float | None = None
     intensity_range_db: float | None = None
@@ -226,34 +289,41 @@ class Voice(_Model):
     shimmer_local: float | None = None
     hnr_db: float | None = None
     voiced_ratio: float | None = None
+    # Slope of the long-term spectrum, 100-4000 Hz, in dB per octave (negative: the
+    # energy falls with frequency; flatter = brighter / more pressed voice).
     spectral_tilt_db: float | None = None
     formants_hz: Formants = Field(default_factory=Formants)
 
 
 class Pauses(_Model):
-    count: int
-    per_minute: float
-    mean_sec: float
-    median_sec: float
-    max_sec: float
-    long_pause_count: int
+    """Silent gaps inside the speaker's own turns. Counts are None without word timings."""
+
+    count: int | None
+    per_minute: float | None
+    mean_sec: float | None = None  # None when count == 0 (undefined, not zero)
+    median_sec: float | None = None
+    max_sec: float | None = None
+    long_pause_count: int | None
     long_pause_threshold_sec: float
-    pause_time_ratio: float
+    pause_time_ratio: float | None
 
 
 class Fillers(_Model):
     count: int
     per_minute: float
-    ratio_of_words: float
+    ratio_of_words: float | None  # None when the speaker has no countable words
     by_token: dict[str, int] = Field(default_factory=dict)
 
 
 class Disfluencies(_Model):
-    repetitions: int
-    false_starts: int
-    self_corrections: int
-    prolongations: int
-    total_per_minute: float
+    """Each component is None when it could not be computed (no word timings for
+    false_starts / prolongations, no correction-marker lexicon for self_corrections)."""
+
+    repetitions: int | None
+    false_starts: int | None
+    self_corrections: int | None = None
+    prolongations: int | None
+    total_per_minute: float | None  # over the components that were computed
 
 
 class Clarity(_Model):
@@ -269,24 +339,28 @@ class Delivery(_Model):
     rate_variability_cv: float | None = None
     rate_curve_wpm: list[RatePoint] = Field(default_factory=list)
     pauses: Pauses
-    fillers: Fillers
+    fillers: Fillers | None = None  # None when no filler lexicon for the language
     disfluencies: Disfluencies
     sentence_completion_ratio: float | None = None
-    clarity: Clarity
+    clarity: Clarity | None = None  # None when the STT gives no word or segment confidences
 
 
 class Interaction(_Model):
-    interruptions_made: int
-    interruptions_received: int
-    overlap_sec: float
-    overlap_ratio_of_own_speech: float
-    backchannels_given: int
-    backchannels_received: int
-    questions_asked: int
-    questions_received: int
+    """Overlap / interruption fields are None when the diarization backend cannot
+    represent overlapping speech; question / backchannel fields are None when the
+    speaker has no transcript."""
+
+    interruptions_made: int | None
+    interruptions_received: int | None
+    overlap_sec: float | None
+    overlap_ratio_of_own_speech: float | None
+    backchannels_given: int | None
+    backchannels_received: int | None
+    questions_asked: int | None
+    questions_received: int | None
     mean_response_latency_sec: float | None = None
-    yielded_turn_count: int
-    held_turn_through_overlap_count: int
+    yielded_turn_count: int | None
+    held_turn_through_overlap_count: int | None
 
 
 class Keyword(_Model):
@@ -295,9 +369,13 @@ class Keyword(_Model):
 
 
 class Content(_Model):
-    word_count: int
-    unique_word_count: int
-    type_token_ratio: float
+    """Word-based fields are None when words cannot be delimited (zh / ja / th ... with
+    no word segmenter installed); character_count is given instead."""
+
+    word_count: int | None
+    unique_word_count: int | None
+    type_token_ratio: float | None
+    character_count: int | None = None
     mattr_window_100: float | None = None
     mean_sentence_length_words: float | None = None
     sentence_length_std: float | None = None
@@ -362,18 +440,19 @@ class Speaker(_Model):
     label: str | None = None
     total_speech_sec: float
     speech_share: float
-    turn_count: int
-    mean_turn_sec: float
-    longest_turn_sec: float
+    # conversation turns (listener contributions are not turns); None when not built
+    turn_count: int | None
+    mean_turn_sec: float | None  # None when the speaker holds no turn
+    longest_turn_sec: float | None
     first_speech_sec: float
     last_speech_sec: float
     active_segments: list[TimeSpan] = Field(default_factory=list)
     language: SpeakerLanguage
     accent: Accent
     voice: Voice
-    delivery: Delivery
+    delivery: Delivery | None = None  # None without a transcript (acoustic tier)
     interaction: Interaction
-    content: Content
+    content: Content | None = None  # None without a transcript (acoustic tier)
     affect: Affect
 
 
@@ -384,7 +463,9 @@ class Word(_Model):
     text: str
     start_sec: float
     end_sec: float
-    confidence: float
+    # null: the STT model gives no per-word score (Granite / Qwen3-ASR words timed by the
+    # forced aligner; Whisper words keep Whisper's probability whoever timed them)
+    confidence: float | None
 
 
 class Segment(_Model):
@@ -394,8 +475,12 @@ class Segment(_Model):
     end_sec: float
     language: LangCode
     text: str
-    avg_logprob: float
-    no_speech_prob: float
+    avg_logprob: float | None = None  # None for STT backends that do not expose it
+    no_speech_prob: float | None = None
+    # The STT model that transcribed this segment ("granite:<repo>", "qwen3-asr:<repo>", or
+    # a Whisper repo id / folder such as "openai/whisper-large-v3"): shows where the router
+    # switched models.
+    stt_model: str | None = None
     is_backchannel: bool = False
     is_question: bool = False
     overlaps_with: list[int] = Field(default_factory=list)
@@ -431,6 +516,7 @@ class AnalysisOutput(_Model):
     input: InputInfo
     audio_quality: AudioQuality
     language: LanguageInfo
+    language_support: list[LanguageSupport] = Field(default_factory=list)
     conversation: Conversation
     main_speaker_candidates: list[MainSpeakerCandidate]
     speakers: list[Speaker]

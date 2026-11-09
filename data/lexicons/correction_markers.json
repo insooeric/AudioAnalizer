@@ -1,0 +1,47 @@
+{
+  "_note": "Phrases that introduce a self-correction (repair), counted as speakers[].delivery.disfluencies.self_corrections. Matched as token n-grams, longest first, then filtered by context rules (vocabulary in audioanalizer/text/lexicons.py): '_default_rule' applies to every entry without its own rule in '_rules'. A repair needs words before it in the same turn (at the start of a turn the phrase is an answer or an apology) and a pause / cut-off before it or the corrected words repeated after it. Contrastive negation (X가 아니라 Y, 不是, じゃなくて) is ordinary grammar without a break, so it needs the pause; apologies need the pause and the repeated words. Hits within 2 tokens or 1 s of each other are one repair. A phrase lives in one lexicon only (I mean and 아니 are repair markers, not fillers).",
+  "_default_rule": {"none_of": ["turn_initial"], "any_of": ["pause_before", "repair_echo"]},
+  "ko": ["아니", "아니라", "그게 아니라", "아니고", "다시 말해서", "다시 말하면", "정정하면", "제 말은"],
+  "en": ["I mean", "I meant", "sorry", "no wait", "wait no", "or rather", "actually no", "let me rephrase", "scratch that", "correction"],
+  "ja": ["じゃなくて", "ではなくて", "いや", "違う", "違った", "というか", "訂正", "言い直すと"],
+  "zh": ["不对", "不對", "不是", "我是说", "我是說", "应该说", "應該說", "更正", "纠正一下", "糾正一下", "换句话说", "換句話說"],
+  "es": ["digo", "perdón", "quiero decir", "mejor dicho", "no espera", "o mejor", "corrijo"],
+  "fr": ["je veux dire", "pardon", "non attends", "enfin non", "plutôt", "ou plutôt", "c'est-à-dire", "je me corrige"],
+  "de": ["ich meine", "also nein", "beziehungsweise", "nein warte", "Entschuldigung", "das heißt", "oder besser", "ich korrigiere"],
+  "pt": ["quer dizer", "desculpa", "ou melhor", "não espera", "corrigindo", "digo"],
+  "it": ["cioè", "voglio dire", "scusa", "anzi", "o meglio", "no aspetta", "mi correggo"],
+  "_rules": {
+    "ko": {
+      "아니라": {"none_of": ["turn_initial"], "all_of": ["pause_before"]},
+      "그게 아니라": {"none_of": ["turn_initial"], "all_of": ["pause_before"]},
+      "아니고": {"none_of": ["turn_initial"], "all_of": ["pause_before"]}
+    },
+    "en": {
+      "I mean": {"none_of": ["turn_initial"], "any_of": ["pause_before", "repair_echo"], "not_before": ["it", "that", "to", "this", "what", "well"]},
+      "sorry": {"none_of": ["turn_initial"], "all_of": ["pause_before", "repair_echo"]}
+    },
+    "ja": {
+      "じゃなくて": {"none_of": ["turn_initial"], "all_of": ["pause_before"]},
+      "ではなくて": {"none_of": ["turn_initial"], "all_of": ["pause_before"]}
+    },
+    "zh": {
+      "不是": {"none_of": ["turn_initial"], "all_of": ["pause_before"]}
+    },
+    "es": {
+      "perdón": {"none_of": ["turn_initial"], "all_of": ["pause_before", "repair_echo"]}
+    },
+    "fr": {
+      "pardon": {"none_of": ["turn_initial"], "all_of": ["pause_before", "repair_echo"]}
+    },
+    "de": {
+      "ich meine": {"none_of": ["turn_initial"], "any_of": ["pause_before", "repair_echo"], "not_before": ["es", "das", "dass", "dich", "ihn", "sie"]},
+      "Entschuldigung": {"none_of": ["turn_initial"], "all_of": ["pause_before", "repair_echo"]}
+    },
+    "pt": {
+      "desculpa": {"none_of": ["turn_initial"], "all_of": ["pause_before", "repair_echo"]}
+    },
+    "it": {
+      "scusa": {"none_of": ["turn_initial"], "all_of": ["pause_before", "repair_echo"]}
+    }
+  }
+}

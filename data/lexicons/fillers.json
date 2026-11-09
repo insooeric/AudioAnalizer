@@ -1,9 +1,74 @@
 {
-  "ko": ["음", "어", "그", "저", "뭐", "이제", "약간", "막", "그니까", "그러니까", "아니", "에"],
-  "en": ["um", "uh", "er", "ah", "like", "you know", "I mean", "sort of", "kind of", "okay so", "right"],
-  "ja": ["えー", "あの", "その", "まあ", "なんか", "ええと"],
-  "zh": ["嗯", "那个", "这个", "就是", "然后"],
+  "_note": "Filler words per language. A language key holds the flat list of entries; '_rules' maps an entry to a context rule (vocabulary documented in audioanalizer/text/lexicons.py) that a lexical hit must pass to count. Entries without a rule always count. zh / ja are matched on word-segmenter tokens only (POS rules use UniDic / jieba tags). A phrase lives in one lexicon only; the hesitation sounds that are also backchannels (ko 음, zh 嗯) never count when they are the whole utterance.",
+  "ko": ["음", "어", "그", "저", "뭐", "이제", "약간", "막", "그니까", "그러니까", "에"],
+  "en": ["um", "uh", "er", "ah", "like", "you know", "sort of", "kind of", "okay so"],
+  "ja": ["えー", "ええと", "えっと", "えーと", "えーっと", "あのー", "うーん", "あの", "その", "まあ", "なんか"],
+  "zh": ["嗯", "呃", "那个", "那個", "这个", "這個", "就是", "然后", "然後"],
   "es": ["eh", "este", "pues", "o sea", "bueno", "digamos"],
   "fr": ["euh", "ben", "bah", "genre", "en fait", "du coup"],
-  "de": ["äh", "ähm", "also", "halt", "sozusagen", "quasi"]
+  "de": ["äh", "ähm", "also", "halt", "sozusagen", "quasi"],
+  "_rules": {
+    "ko": {
+      "음": {"none_of": ["standalone"]},
+      "어": {"none_of": ["standalone", "answer_initial"]},
+      "에": {"none_of": ["standalone"]},
+      "그": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"]},
+      "저": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"]},
+      "뭐": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"], "none_of": ["question", "standalone"]},
+      "이제": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"], "none_of": ["utterance_final"]},
+      "약간": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"], "none_of": ["utterance_final"]},
+      "막": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"], "none_of": ["utterance_final"]},
+      "그니까": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"]},
+      "그러니까": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"]}
+    },
+    "en": {
+      "like": {
+        "any_of": ["pause_after"],
+        "not_after": ["i", "you", "we", "they", "he", "she", "it", "i'd", "you'd", "we'd", "they'd", "he'd", "she'd", "would", "wouldn't", "do", "does", "did", "don't", "doesn't", "didn't", "it's", "that's", "he's", "she's", "i'm", "you're", "we're", "they're", "am", "is", "are", "was", "were", "be", "been", "look", "looks", "looked", "looking", "sound", "sounds", "sounded", "seem", "seems", "seemed", "feel", "feels", "felt", "something", "anything", "nothing", "really"]
+      },
+      "you know": {
+        "any_of": ["pause_after"],
+        "not_after": ["do", "does", "did", "don't", "doesn't", "didn't", "if", "as", "whether", "what", "how", "who", "where", "when", "why"]
+      },
+      "kind of": {"not_after": ["a", "an", "the", "this", "that", "these", "those", "what", "which", "any", "some", "every", "each", "no", "same", "one", "another", "my", "your", "his", "her", "its", "our", "their", "whatever"]},
+      "sort of": {"not_after": ["a", "an", "the", "this", "that", "these", "those", "what", "which", "any", "some", "every", "each", "no", "same", "one", "another", "my", "your", "his", "her", "its", "our", "their", "whatever"]},
+      "okay so": {"all_of": ["clause_initial"]}
+    },
+    "ja": {
+      "えー": {"none_of": ["standalone"]},
+      "あの": {"pos_required": ["感動詞-フィラー", "フィラー"]},
+      "その": {"pos_required": ["感動詞-フィラー", "フィラー"]},
+      "まあ": {"pos_required": ["感動詞-フィラー", "フィラー"]},
+      "なんか": {"pos_required": ["感動詞-フィラー", "フィラー"]}
+    },
+    "zh": {
+      "嗯": {"none_of": ["standalone"]},
+      "那个": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"], "next_pos_excluded": ["n"]},
+      "那個": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"], "next_pos_excluded": ["n"]},
+      "这个": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"], "next_pos_excluded": ["n"]},
+      "這個": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"], "next_pos_excluded": ["n"]},
+      "就是": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"], "next_pos_excluded": ["n", "r"]},
+      "然后": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"]},
+      "然後": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"]}
+    },
+    "es": {
+      "eh": {"none_of": ["standalone"]},
+      "este": {"any_of": ["pause_after", "prolonged", "repeated", "before_filler"]},
+      "pues": {"all_of": ["clause_initial", "pause_after"], "none_of": ["standalone"]},
+      "bueno": {"all_of": ["clause_initial", "pause_after"], "none_of": ["standalone"]},
+      "digamos": {"all_of": ["clause_initial", "pause_after"], "none_of": ["standalone"]}
+    },
+    "fr": {
+      "genre": {
+        "not_after": ["ce", "cet", "cette", "le", "la", "les", "un", "une", "des", "du", "de", "quel", "quelle", "quels", "mon", "ton", "son", "notre", "votre", "leur", "ces", "même", "autre", "nouveau", "seul"],
+        "none_of": ["standalone"]
+      },
+      "en fait": {"all_of": ["clause_initial", "pause_after"], "none_of": ["standalone"]}
+    },
+    "de": {
+      "also": {"all_of": ["clause_initial", "pause_after"], "none_of": ["standalone"]},
+      "halt": {"none_of": ["clause_initial", "standalone"]},
+      "quasi": {"any_of": ["pause_after"], "none_of": ["standalone"]}
+    }
+  }
 }

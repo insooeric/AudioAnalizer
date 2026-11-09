@@ -271,6 +271,13 @@
           "title": "Processing Time Sec",
           "type": "number"
         },
+        "stage_times_sec": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "title": "Stage Times Sec",
+          "type": "object"
+        },
         "device": {
           "enum": [
             "cpu",
@@ -288,6 +295,38 @@
             "$ref": "#/$defs/Warning"
           },
           "title": "Warnings",
+          "type": "array"
+        },
+        "thresholds": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "title": "Thresholds",
+          "type": "object"
+        },
+        "main_speaker_weights": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "title": "Main Speaker Weights",
+          "type": "object"
+        },
+        "omitted": {
+          "items": {
+            "enum": [
+              "timeline",
+              "words"
+            ],
+            "type": "string"
+          },
+          "title": "Omitted",
           "type": "array"
         }
       },
@@ -375,6 +414,79 @@
       "title": "ArousalFrame",
       "type": "object"
     },
+    "AudioExtraction": {
+      "additionalProperties": false,
+      "description": "How the audio of a video input was turned into the mp3 that was analyzed.",
+      "properties": {
+        "source_stream_index": {
+          "title": "Source Stream Index",
+          "type": "integer"
+        },
+        "audio_stream_count": {
+          "title": "Audio Stream Count",
+          "type": "integer"
+        },
+        "codec": {
+          "default": "mp3",
+          "title": "Codec",
+          "type": "string"
+        },
+        "bitrate_kbps": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bitrate Kbps"
+        },
+        "sample_rate_hz": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sample Rate Hz"
+        },
+        "channels": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Channels"
+        },
+        "kept_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kept Path"
+        }
+      },
+      "required": [
+        "source_stream_index",
+        "audio_stream_count"
+      ],
+      "title": "AudioExtraction",
+      "type": "object"
+    },
     "AudioQuality": {
       "additionalProperties": false,
       "properties": {
@@ -438,6 +550,30 @@
           "default": null,
           "title": "Snr Db"
         },
+        "noise_floor_is_upper_bound": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Noise Floor Is Upper Bound"
+        },
+        "digital_silence_ratio": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Digital Silence Ratio"
+        },
         "clipping_ratio": {
           "anyOf": [
             {
@@ -468,6 +604,18 @@
           ],
           "default": null,
           "title": "Effective Bandwidth Hz"
+        },
+        "spectral_rolloff_99_hz": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Spectral Rolloff 99 Hz"
         },
         "reverb_rt60_estimate_sec": {
           "anyOf": [
@@ -554,18 +702,52 @@
     },
     "Content": {
       "additionalProperties": false,
+      "description": "Word-based fields are None when words cannot be delimited (zh / ja / th ... with\nno word segmenter installed); character_count is given instead.",
       "properties": {
         "word_count": {
-          "title": "Word Count",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Word Count"
         },
         "unique_word_count": {
-          "title": "Unique Word Count",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Unique Word Count"
         },
         "type_token_ratio": {
-          "title": "Type Token Ratio",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Type Token Ratio"
+        },
+        "character_count": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Character Count"
         },
         "mattr_window_100": {
           "anyOf": [
@@ -659,8 +841,16 @@
           "type": "integer"
         },
         "speaker_count_confidence": {
-          "title": "Speaker Count Confidence",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Speaker Count Confidence"
         },
         "total_speech_sec": {
           "title": "Total Speech Sec",
@@ -675,20 +865,48 @@
           "type": "number"
         },
         "overlap_sec": {
-          "title": "Overlap Sec",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Overlap Sec"
         },
         "overlap_ratio": {
-          "title": "Overlap Ratio",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Overlap Ratio"
         },
         "turn_count": {
-          "title": "Turn Count",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Turn Count"
         },
         "mean_turn_sec": {
-          "title": "Mean Turn Sec",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Mean Turn Sec"
         },
         "turn_transitions": {
           "items": {
@@ -701,14 +919,21 @@
           "$ref": "#/$defs/LatencyStats"
         },
         "interruption_matrix": {
-          "additionalProperties": {
-            "additionalProperties": {
-              "type": "integer"
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "type": "object"
             },
-            "type": "object"
-          },
-          "title": "Interruption Matrix",
-          "type": "object"
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Interruption Matrix"
         },
         "speech_share": {
           "additionalProperties": {
@@ -743,7 +968,6 @@
       },
       "required": [
         "speaker_count",
-        "speaker_count_confidence",
         "total_speech_sec",
         "speech_ratio",
         "silence_ratio",
@@ -751,7 +975,6 @@
         "overlap_ratio",
         "turn_count",
         "mean_turn_sec",
-        "response_latency",
         "speech_share",
         "gini_speech_share"
       ],
@@ -820,7 +1043,15 @@
           "$ref": "#/$defs/Pauses"
         },
         "fillers": {
-          "$ref": "#/$defs/Fillers"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Fillers"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "disfluencies": {
           "$ref": "#/$defs/Disfluencies"
@@ -838,46 +1069,88 @@
           "title": "Sentence Completion Ratio"
         },
         "clarity": {
-          "$ref": "#/$defs/Clarity"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Clarity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
         "pauses",
-        "fillers",
-        "disfluencies",
-        "clarity"
+        "disfluencies"
       ],
       "title": "Delivery",
       "type": "object"
     },
     "Disfluencies": {
       "additionalProperties": false,
+      "description": "Each component is None when it could not be computed (no word timings for\nfalse_starts / prolongations, no correction-marker lexicon for self_corrections).",
       "properties": {
         "repetitions": {
-          "title": "Repetitions",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Repetitions"
         },
         "false_starts": {
-          "title": "False Starts",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "False Starts"
         },
         "self_corrections": {
-          "title": "Self Corrections",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Self Corrections"
         },
         "prolongations": {
-          "title": "Prolongations",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Prolongations"
         },
         "total_per_minute": {
-          "title": "Total Per Minute",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Total Per Minute"
         }
       },
       "required": [
         "repetitions",
         "false_starts",
-        "self_corrections",
         "prolongations",
         "total_per_minute"
       ],
@@ -896,8 +1169,15 @@
           "type": "number"
         },
         "ratio_of_words": {
-          "title": "Ratio Of Words",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ratio Of Words"
         },
         "by_token": {
           "additionalProperties": {
@@ -1020,6 +1300,7 @@
     },
     "InputInfo": {
       "additionalProperties": false,
+      "description": "Facts about the file the user gave. For a video file these describe its audio\ntrack; `audio_extraction` then says how that track became the analyzed mp3.",
       "properties": {
         "file_name": {
           "title": "File Name",
@@ -1057,6 +1338,46 @@
           "default": null,
           "title": "Bitrate Kbps"
         },
+        "audio_codec": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio Codec"
+        },
+        "has_video": {
+          "default": false,
+          "title": "Has Video",
+          "type": "boolean"
+        },
+        "video_codec": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Video Codec"
+        },
+        "audio_extraction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AudioExtraction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "tags": {
           "$ref": "#/$defs/Tags"
         }
@@ -1074,38 +1395,95 @@
     },
     "Interaction": {
       "additionalProperties": false,
+      "description": "Overlap / interruption fields are None when the diarization backend cannot\nrepresent overlapping speech; question / backchannel fields are None when the\nspeaker has no transcript.",
       "properties": {
         "interruptions_made": {
-          "title": "Interruptions Made",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Interruptions Made"
         },
         "interruptions_received": {
-          "title": "Interruptions Received",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Interruptions Received"
         },
         "overlap_sec": {
-          "title": "Overlap Sec",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Overlap Sec"
         },
         "overlap_ratio_of_own_speech": {
-          "title": "Overlap Ratio Of Own Speech",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Overlap Ratio Of Own Speech"
         },
         "backchannels_given": {
-          "title": "Backchannels Given",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Backchannels Given"
         },
         "backchannels_received": {
-          "title": "Backchannels Received",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Backchannels Received"
         },
         "questions_asked": {
-          "title": "Questions Asked",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Questions Asked"
         },
         "questions_received": {
-          "title": "Questions Received",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Questions Received"
         },
         "mean_response_latency_sec": {
           "anyOf": [
@@ -1120,12 +1498,26 @@
           "title": "Mean Response Latency Sec"
         },
         "yielded_turn_count": {
-          "title": "Yielded Turn Count",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Yielded Turn Count"
         },
         "held_turn_through_overlap_count": {
-          "title": "Held Turn Through Overlap Count",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Held Turn Through Overlap Count"
         }
       },
       "required": [
@@ -1206,8 +1598,16 @@
           "type": "string"
         },
         "primary_confidence": {
-          "title": "Primary Confidence",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Primary Confidence"
         },
         "code_switching_detected": {
           "title": "Code Switching Detected",
@@ -1230,7 +1630,6 @@
       },
       "required": [
         "primary",
-        "primary_confidence",
         "code_switching_detected",
         "distribution"
       ],
@@ -1266,27 +1665,103 @@
       "title": "LanguageSpan",
       "type": "object"
     },
-    "LatencyStats": {
+    "LanguageSupport": {
       "additionalProperties": false,
+      "description": "Per detected language: how far the pipeline could go and what it skipped.",
       "properties": {
-        "mean_sec": {
-          "title": "Mean Sec",
-          "type": "number"
+        "language": {
+          "title": "Language",
+          "type": "string"
         },
-        "median_sec": {
-          "title": "Median Sec",
-          "type": "number"
+        "tier_reached": {
+          "enum": [
+            "acoustic",
+            "transcript",
+            "lexical"
+          ],
+          "title": "Tier Reached",
+          "type": "string"
         },
-        "p90_sec": {
-          "title": "P90 Sec",
-          "type": "number"
+        "stt_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stt Model"
+        },
+        "skipped_metrics": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Skipped Metrics",
+          "type": "array"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Notes",
+          "type": "array"
         }
       },
       "required": [
-        "mean_sec",
-        "median_sec",
-        "p90_sec"
+        "language",
+        "tier_reached"
       ],
+      "title": "LanguageSupport",
+      "type": "object"
+    },
+    "LatencyStats": {
+      "additionalProperties": false,
+      "description": "Gaps between one speaker's turn end and the next speaker's turn start.\nNone when no transition could be measured.",
+      "properties": {
+        "mean_sec": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mean Sec"
+        },
+        "median_sec": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Median Sec"
+        },
+        "p90_sec": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "P90 Sec"
+        },
+        "count": {
+          "default": 0,
+          "title": "Count",
+          "type": "integer"
+        }
+      },
       "title": "LatencyStats",
       "type": "object"
     },
@@ -1305,8 +1780,27 @@
           "title": "Score",
           "type": "number"
         },
+        "raw_score": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Raw Score"
+        },
         "signals": {
           "$ref": "#/$defs/MainSpeakerSignals"
+        },
+        "signals_missing": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Signals Missing",
+          "type": "array"
         }
       },
       "required": [
@@ -1334,12 +1828,26 @@
           "type": "number"
         },
         "question_ratio": {
-          "title": "Question Ratio",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Question Ratio"
         },
         "answer_ratio": {
-          "title": "Answer Ratio",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Answer Ratio"
         },
         "transition_centrality": {
           "title": "Transition Centrality",
@@ -1354,8 +1862,15 @@
           "type": "boolean"
         },
         "backchannel_ratio": {
-          "title": "Backchannel Ratio",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Backchannel Ratio"
         }
       },
       "required": [
@@ -1403,7 +1918,7 @@
           "default": null,
           "title": "Model"
         },
-        "compute_type": {
+        "dtype": {
           "anyOf": [
             {
               "type": "string"
@@ -1413,7 +1928,7 @@
             }
           ],
           "default": null,
-          "title": "Compute Type"
+          "title": "Dtype"
         },
         "languages": {
           "anyOf": [
@@ -1439,46 +1954,96 @@
     },
     "Pauses": {
       "additionalProperties": false,
+      "description": "Silent gaps inside the speaker's own turns. Counts are None without word timings.",
       "properties": {
         "count": {
-          "title": "Count",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Count"
         },
         "per_minute": {
-          "title": "Per Minute",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Per Minute"
         },
         "mean_sec": {
-          "title": "Mean Sec",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mean Sec"
         },
         "median_sec": {
-          "title": "Median Sec",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Median Sec"
         },
         "max_sec": {
-          "title": "Max Sec",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Sec"
         },
         "long_pause_count": {
-          "title": "Long Pause Count",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Long Pause Count"
         },
         "long_pause_threshold_sec": {
           "title": "Long Pause Threshold Sec",
           "type": "number"
         },
         "pause_time_ratio": {
-          "title": "Pause Time Ratio",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Pause Time Ratio"
         }
       },
       "required": [
         "count",
         "per_minute",
-        "mean_sec",
-        "median_sec",
-        "max_sec",
         "long_pause_count",
         "long_pause_threshold_sec",
         "pause_time_ratio"
@@ -1521,6 +2086,13 @@
             }
           ],
           "default": null
+        },
+        "stt_models": {
+          "items": {
+            "$ref": "#/$defs/ModelInfo"
+          },
+          "title": "Stt Models",
+          "type": "array"
         },
         "language_id": {
           "anyOf": [
@@ -1622,12 +2194,40 @@
           "type": "string"
         },
         "avg_logprob": {
-          "title": "Avg Logprob",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Avg Logprob"
         },
         "no_speech_prob": {
-          "title": "No Speech Prob",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "No Speech Prob"
+        },
+        "stt_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stt Model"
         },
         "is_backchannel": {
           "default": false,
@@ -1660,9 +2260,7 @@
         "start_sec",
         "end_sec",
         "language",
-        "text",
-        "avg_logprob",
-        "no_speech_prob"
+        "text"
       ],
       "title": "Segment",
       "type": "object"
@@ -1695,16 +2293,37 @@
           "type": "number"
         },
         "turn_count": {
-          "title": "Turn Count",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Turn Count"
         },
         "mean_turn_sec": {
-          "title": "Mean Turn Sec",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Mean Turn Sec"
         },
         "longest_turn_sec": {
-          "title": "Longest Turn Sec",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Longest Turn Sec"
         },
         "first_speech_sec": {
           "title": "First Speech Sec",
@@ -1731,13 +2350,29 @@
           "$ref": "#/$defs/Voice"
         },
         "delivery": {
-          "$ref": "#/$defs/Delivery"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Delivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "interaction": {
           "$ref": "#/$defs/Interaction"
         },
         "content": {
-          "$ref": "#/$defs/Content"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Content"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "affect": {
           "$ref": "#/$defs/Affect"
@@ -1755,9 +2390,7 @@
         "language",
         "accent",
         "voice",
-        "delivery",
         "interaction",
-        "content",
         "affect"
       ],
       "title": "Speaker",
@@ -2191,8 +2824,15 @@
           "type": "number"
         },
         "confidence": {
-          "title": "Confidence",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Confidence"
         }
       },
       "required": [
@@ -2208,7 +2848,7 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "default": "0.1.0",
+      "default": "0.3.0",
       "title": "Schema Version",
       "type": "string"
     },
@@ -2223,6 +2863,13 @@
     },
     "language": {
       "$ref": "#/$defs/LanguageInfo"
+    },
+    "language_support": {
+      "items": {
+        "$ref": "#/$defs/LanguageSupport"
+      },
+      "title": "Language Support",
+      "type": "array"
     },
     "conversation": {
       "$ref": "#/$defs/Conversation"

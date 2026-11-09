@@ -1,8 +1,10 @@
-"""CLI: audioanalizer analyze input.mp3 -o out.json"""
+"""CLI: audioanalizer analyze input.mp3 -o out.json  (mp4 and other video files work too)"""
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+from typing import NoReturn
 
 import typer
 
@@ -11,28 +13,97 @@ app = typer.Typer(no_args_is_help=True, add_completion=False)
 
 @app.command()
 def analyze(
-    input: Path = typer.Argument(..., exists=True, readable=True, help="Input mp3"),
+    input: Path = typer.Argument(
+        ..., exists=True, dir_okay=False, readable=True,
+        help="Input audio (mp3, wav, m4a, ...) or video (mp4, mkv, webm, mov). "
+        "A video's audio track is converted to mp3 first; its frames are not analyzed.",
+    ),
     output: Path = typer.Option(None, "-o", "--output", help="Output JSON (default: stdout)"),
     config: Path = typer.Option(None, "-c", "--config", help="YAML config"),
     no_timeline: bool = typer.Option(False, help="Omit the timeline block"),
     no_words: bool = typer.Option(False, help="Omit word-level transcript"),
+    keep_mp3: Path = typer.Option(
+        None, "--keep-mp3",
+        help="Video input only: save the extracted mp3 here (a *.mp3 file, else a folder)",
+    ),
 ):
+    _quiet_libraries()
     from audioanalizer.config import Config
+    from audioanalizer.media import MediaError
     from audioanalizer.pipeline import run
 
-    cfg = Config.load(config)
+    if config is not None and not config.is_file():
+        _fail(f"config file not found: {config}")
+    try:
+        cfg = Config.load(config)
+    except Exception as exc:  # noqa: BLE001 - YAML syntax, pydantic validation, unreadable file
+        _fail(f"bad config {config}: {exc}")
     if no_timeline:
         cfg.include_timeline = False
     if no_words:
         cfg.include_words = False
+    if keep_mp3 is not None:
+        cfg.keep_mp3 = keep_mp3
+    if output is not None:  # checked before the analysis, not after it
+        if output.is_dir():
+            _fail(f"-o {output} is a folder; give a file name such as {output / 'out.json'}")
+        output.parent.mkdir(parents=True, exist_ok=True)
 
-    result = run(input, cfg)
+    try:
+        result = run(input, cfg)
+    except MediaError as exc:
+        _fail(str(exc))
     text = result.model_dump_json(indent=2, by_alias=True)
     if output:
-        output.write_text(text, encoding="utf-8")
+        try:
+            output.write_text(text, encoding="utf-8")
+        except OSError as exc:  # the analysis is not thrown away for a locked file
+            fallback = input.with_name(input.stem + ".analysis.json")
+            fallback.write_text(text, encoding="utf-8")
+            _fail(f"could not write {output} ({exc}); the result is in {fallback}")
         typer.echo(f"wrote {output}")
     else:
-        typer.echo(text)
+        # UTF-8 whatever the console code page: Korean text in a redirected stdout
+        sys.stdout.buffer.write(text.encode("utf-8") + b"\n")
+        sys.stdout.flush()
+
+
+def _quiet_libraries() -> None:
+    """Keep the console to this run: the libraries' deprecation and reproducibility notices
+    (torch.jit, pyannote's TF32 note, transformers' generation_config) and weight-loading
+    progress bars say nothing about the result; the analyzer's own findings are the
+    JSON's warnings. -W / PYTHONWARNINGS still take precedence."""
+    import logging
+    import os
+    import warnings
+
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")  # read when hub loads
+    os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+    logging.getLogger("torch.utils.flop_counter").setLevel(logging.ERROR)  # "triton not found"
+    if sys.warnoptions:
+        return
+    for category in (FutureWarning, DeprecationWarning):
+        warnings.filterwarnings("ignore", category=category)
+    warnings.filterwarnings("ignore", module=r"pyannote(\.|$)")
+    warnings.filterwarnings("ignore", message=r".*TensorFloat-32")
+
+
+def _fail(message: str) -> NoReturn:
+    typer.echo(f"error: {message}", err=True)
+    raise typer.Exit(2)
+
+
+@app.command()
+def models(check: bool = typer.Option(False, "--check", help="Report which weights are cached")):
+    """List the models the pipeline uses (sizes) or check which are already downloaded."""
+    import runpy
+    import sys
+
+    from audioanalizer.config import PROJECT_ROOT
+
+    script = PROJECT_ROOT / "scripts" / "download_models.py"
+    sys.argv = [str(script), "--check" if check else "--list"]
+    runpy.run_path(str(script), run_name="__main__")
 
 
 @app.command()

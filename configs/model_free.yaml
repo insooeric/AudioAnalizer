@@ -1,0 +1,15 @@
+# Acoustic tier only. Runs with zero downloaded weights (tests, smoke runs, CPU-only boxes).
+device: cpu
+offline: true
+
+stt:
+  backend: none
+diarization:
+  backend: simple
+vad:
+  backend: energy
+language_id:
+  backend: none
+text:
+  sentiment_backend: none
+  accent_backend: none

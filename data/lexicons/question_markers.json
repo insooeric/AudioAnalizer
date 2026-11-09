@@ -1,0 +1,43 @@
+{
+  "_note": "Question cues for text whose final sentence has no terminal punctuation (explicit punctuation always decides first: ? ？ ؟ mean question, . 。 ! … । ۔ mean statement). A language key holds sentence-final endings, matched on the final word (ko and space-delimited languages) or on the final sentence with spaces removed (ja / zh / th); '_rules' narrows an ending to its unambiguous contexts (vocabulary in audioanalizer/text/lexicons.py). Endings that also close common statements are left out (ko bare 까 / 니 / 가요 / 는지, ja bare か on nouns, zh 嘛 / 么): telling those apart needs a rising final F0. '_initial' holds utterance-initial interrogatives (wh-words / inverted auxiliaries, multi-word entries allowed); ko / ja / zh keep only the ones without a common indefinite or exclamative reading.",
+  "ko": ["니까", "까", "까요", "나요", "나나요", "니", "냐", "가요", "가"],
+  "ja": ["か", "かな", "かい", "っけ"],
+  "zh": ["吗", "嗎", "呢"],
+  "en": [],
+  "es": [],
+  "fr": [],
+  "de": [],
+  "pt": [],
+  "it": [],
+  "_rules": {
+    "ko": {
+      "니까": {"prev_final": ["ㅂ"]},
+      "까": {"prev_final": ["ㄹ"]},
+      "까요": {"prev_final": ["ㄹ"]},
+      "나요": {"prev_final": ["ㅆ", "ㅄ"]},
+      "나나요": {"min_prefix_chars": 1},
+      "니": {"prev_final": ["ㅆ", "ㅄ"]},
+      "가요": {"prev_final": ["ㄴ"]},
+      "가": {"prev_final": ["ㄴ"], "not_suffix": ["뭔가", "누군가", "언젠가", "어딘가"]}
+    },
+    "ja": {
+      "か": {"prev": ["です", "ます", "た", "の", "でしょう", "ましょう", "だろう", "ない"]},
+      "かな": {"prev": ["う", "く", "す", "つ", "ぬ", "ふ", "む", "ゆ", "る", "ぐ", "ぶ", "た", "の", "い"]},
+      "かい": {"prev": ["う", "く", "す", "つ", "ぬ", "ふ", "む", "ゆ", "る", "ぐ", "ぶ", "た", "の"]}
+    },
+    "zh": {
+      "呢": {"with_any": ["什么", "什麼", "怎么", "怎麼", "哪", "谁", "誰", "为什么", "為什麼", "多少", "几", "幾"]}
+    }
+  },
+  "_initial": {
+    "ko": ["왜", "어떻게", "무엇"],
+    "ja": [],
+    "zh": ["为什么", "為什麼", "怎么", "怎麼"],
+    "en": ["who", "what", "when", "where", "why", "how", "which", "whose", "whom", "do", "does", "did", "is", "are", "was", "were", "can", "could", "will", "would", "should", "shall", "have", "has", "had", "may", "might"],
+    "es": ["qué", "quién", "quiénes", "cuándo", "dónde", "por qué", "cómo", "cuál", "cuáles", "cuánto", "cuánta", "cuántos", "cuántas"],
+    "fr": ["qui", "que", "quoi", "quand", "où", "pourquoi", "comment", "quel", "quelle", "quels", "quelles", "combien", "est-ce"],
+    "de": ["wer", "was", "wann", "wo", "warum", "wieso", "weshalb", "wie", "welche", "welcher", "welches", "wohin", "woher"],
+    "pt": ["quem", "que", "quando", "onde", "por que", "como", "qual", "quais", "quanto", "quanta", "quantos", "quantas"],
+    "it": ["chi", "che", "cosa", "quando", "dove", "perché", "come", "quale", "quali", "quanto", "quanta", "quanti", "quante"]
+  }
+}

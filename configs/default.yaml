@@ -1,0 +1,26 @@
+# Full pipeline. Requires the "required" models from scripts/download_models.py.
+# Every model and package it loads is MIT / Apache-2.0 / BSD (CC-BY-4.0 for the pyannote
+# diarization weights, attribution in NOTICE.md); see LICENSES.md.
+device: auto
+offline: true
+
+stt:
+  backend: tiered                # Granite (en fr de es pt ja) -> Qwen3-ASR -> Whisper
+  model: openai/whisper-large-v3 # the Whisper tier (transformers)
+  keywords: []                   # names / jargon to bias recognition towards
+  per_language_models: {}        # e.g. { "sw": "<a Whisper fine-tune repo or folder>" }
+
+diarization:
+  backend: pyannote
+  model: pyannote/speaker-diarization-community-1
+
+vad:
+  backend: silero
+
+language_id:
+  backend: ecapa
+
+text:
+  sentiment_backend: laya
+  accent_backend: ecapa
+  accent_languages: [en]

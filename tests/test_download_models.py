@@ -1,0 +1,437 @@
+"""scripts/download_models.py without network: every download library is faked."""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import importlib.util
+import json
+import os
+import runpy
+import sys
+import types
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from audioanalizer.config import Config, SttTier
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "download_models.py"
+# openai/whisper-large-v3 on the Hub (the API's file list): the weights four times over
+WHISPER_LARGE_V3_FILES = (
+    ".gitattributes", "README.md", "added_tokens.json", "config.json", "flax_model.msgpack",
+    "generation_config.json", "merges.txt", "model.fp32-00001-of-00002.safetensors",
+    "model.fp32-00002-of-00002.safetensors", "model.safetensors",
+    "model.safetensors.index.fp32.json", "normalizer.json", "preprocessor_config.json",
+    "pytorch_model.bin", "pytorch_model.bin.index.fp32.json",
+    "pytorch_model.fp32-00001-of-00002.bin", "pytorch_model.fp32-00002-of-00002.bin",
+    "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json", "vocab.json",
+)
+
+pytestmark = pytest.mark.usefixtures("no_network")
+
+
+@pytest.fixture(scope="module")
+def dm():
+    """The script imported as a module (dataclasses need it in sys.modules meanwhile)."""
+    spec = importlib.util.spec_from_file_location("download_models_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        sys.modules.pop(spec.name, None)
+
+
+@pytest.fixture(autouse=True)
+def _restore_environ():
+    """prepare_env writes os.environ directly; put it back after each test."""
+    with patch.dict(os.environ):
+        yield
+
+
+def _cfg(tmp_path: Path, **stt) -> Config:
+    cfg = Config(models_dir=tmp_path / "models")
+    for key, value in stt.items():
+        setattr(cfg.stt, key, value)
+    return cfg
+
+
+def _specs(dm, cfg: Config) -> dict:
+    return {s.key: s for s in dm.model_specs(cfg)}
+
+
+def _fake_hf_hub(monkeypatch, *, fail_for=(), token=None, log=None, files=None):
+    """Fake huggingface_hub whose snapshot_download lays out a complete cache entry with
+    the repo's files (`files`: repo -> names; default one file) that pass allow_patterns."""
+    calls = [] if log is None else log
+    files = files or {}
+
+    def snapshot_download(repo_id, *, cache_dir, token=None, allow_patterns=None):
+        calls.append({"repo": repo_id, "cache_dir": cache_dir, "token": token,
+                      "offline": os.environ.get("HF_HUB_OFFLINE"),
+                      "allow_patterns": allow_patterns})
+        if repo_id in fail_for:
+            raise OSError(f"connection reset while fetching {repo_id}")
+        repo_dir = Path(cache_dir) / ("models--" + repo_id.replace("/", "--"))
+        snapshot = repo_dir / "snapshots" / "c0ffee"
+        snapshot.mkdir(parents=True)
+        for name in files.get(repo_id, ("hyperparams.yaml",)):
+            if allow_patterns is None or any(fnmatch.fnmatchcase(name, p) for p in allow_patterns):
+                (snapshot / name).write_text("x", encoding="utf-8")
+        (repo_dir / "refs").mkdir()
+        (repo_dir / "refs" / "main").write_text("c0ffee", encoding="utf-8")
+        return str(snapshot)
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.snapshot_download = snapshot_download
+    hub.get_token = lambda: token
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    return calls
+
+
+def _fake_urlopen(monkeypatch, dm, body: bytes, log: list):
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return body
+
+    def urlopen(url, timeout=None):
+        log.append(url)
+        return Response()
+
+    monkeypatch.setattr(dm.urllib.request, "urlopen", urlopen)
+
+
+# ---------------------------------------------------------------------- specs and config
+
+
+def test_specs_follow_the_config_defaults(dm, tmp_path):
+    cfg = _cfg(tmp_path)
+    specs = _specs(dm, cfg)
+    diar = specs["diarization"]
+    assert diar.repo == cfg.diarization.model == "pyannote/speaker-diarization-community-1"
+    assert (diar.kind, diar.group, diar.gated) == ("hf", "required", True)
+    # the pyannote 3.x repos are not fetched any more: community-1 bundles all three parts
+    assert not [s for s in specs.values() if "3.1" in s.repo or "segmentation-3.0" in s.repo]
+    assert specs["lang-id"].repo == cfg.language_id.model
+    assert specs["lang-id"].allow_patterns is None  # plain snapshot
+    whisper = specs["whisper"]
+    assert (whisper.kind, whisper.repo, whisper.group) == (
+        "hf", "openai/whisper-large-v3", "required")
+    assert whisper.allow_patterns == dm.WHISPER_ALLOW_PATTERNS
+    assert specs["laya"].repo == cfg.text.laya_model and specs["laya"].group == "required"
+    assert specs["accent"].repo == cfg.text.accent_model and specs["accent"].group == "optional"
+    assert (specs["thai-words"].kind, specs["thai-words"].group) == ("file", "optional")
+    assert {s.kind for s in specs.values()} == {"bundled", "hf", "file", "external"}
+    for spec in specs.values():
+        if spec.kind != "external":
+            assert spec.approx_mb is not None, spec.key  # every default has a known size
+        assert "SpeechBrain" not in spec.note
+
+
+def test_specs_include_the_models_the_config_routes_to(dm, tmp_path):
+    cfg = _cfg(tmp_path, per_language_models={
+        "ko": "org/whisper-ko",
+        "ja": str(tmp_path),  # a local folder: nothing to download
+        "en": "openai/whisper-large-v3",  # the default model again: fetched once
+    })
+    cfg.stt.tiers = [SttTier(backend="granite"),
+                     SttTier(backend="whisper", model="openai/whisper-large-v3-turbo"),
+                     SttTier(backend="whisper")]  # None: stt.model
+    specs = _specs(dm, cfg)
+    whisper = {k: s.repo for k, s in specs.items() if s.allow_patterns is not None}
+    assert whisper == {"whisper": "openai/whisper-large-v3",
+                       "stt-whisper-2": "openai/whisper-large-v3-turbo",
+                       "whisper-ko": "org/whisper-ko"}
+    assert specs["whisper-ko"].approx_mb is None
+    assert specs["stt-whisper-2"].note.endswith("MIT")
+
+
+def test_specs_include_the_stt_tiers_and_the_aligner(dm, tmp_path):
+    specs = _specs(dm, _cfg(tmp_path))
+    hf = {k: (s.repo, s.group) for k, s in specs.items() if k.startswith("stt-")}
+    assert hf == {
+        "stt-granite": ("ibm-granite/granite-speech-5.0-2b", "required"),
+        "stt-qwen3-asr": ("Qwen/Qwen3-ASR-1.7B-hf", "required"),
+        "stt-aligner": ("Qwen/Qwen3-ForcedAligner-0.6B-hf", "required"),
+    }
+    whisper_only = _specs(dm, _cfg(tmp_path, backend="whisper"))
+    assert not [k for k in whisper_only if k.startswith("stt-")]
+    assert whisper_only["whisper"].repo == "openai/whisper-large-v3"
+
+
+def test_whisper_allow_list_fetches_one_copy_of_the_weights(dm, tmp_path):
+    spec = _specs(dm, _cfg(tmp_path))["whisper"]
+    fetched = {name for name in WHISPER_LARGE_V3_FILES if dm.allowed(spec, name)}
+    assert fetched == {
+        "added_tokens.json", "config.json", "generation_config.json", "merges.txt",
+        "model.safetensors", "normalizer.json", "preprocessor_config.json",
+        "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json", "vocab.json",
+        # two small index files of the fp32 variant: unused, a few KB
+        "model.safetensors.index.fp32.json", "pytorch_model.bin.index.fp32.json",
+    }
+    # sharded safetensors checkpoints (fine-tunes) are fetched whole
+    assert dm.allowed(spec, "model-00001-of-00002.safetensors")
+    assert dm.allowed(spec, "model.safetensors.index.json")
+    for name in ("model.onnx", "tf_model.h5", "flax_model.msgpack", "pytorch_model.bin"):
+        assert not dm.allowed(spec, name)
+    lang_id = _specs(dm, _cfg(tmp_path))["lang-id"]
+    assert dm.allowed(lang_id, "embedding_model.ckpt")  # no allow-list: everything
+
+
+def test_old_faster_whisper_folder_is_documented_not_deleted(dm):
+    assert "<models_dir>/faster-whisper/" in dm.__doc__
+    assert "deletes nothing" in dm.__doc__
+    assert not hasattr(dm, "whisper_dir")
+
+
+def test_models_dir_comes_from_config_or_override(dm, tmp_path):
+    assert dm.resolve_config().models_dir == Config().models_dir
+    yaml_path = tmp_path / "cfg.yaml"
+    yaml_path.write_text(f"models_dir: {(tmp_path / 'm').as_posix()}\n", encoding="utf-8")
+    assert dm.resolve_config(yaml_path).models_dir == tmp_path / "m"
+    assert dm.resolve_config(yaml_path, tmp_path / "o").models_dir == tmp_path / "o"
+
+    dm.prepare_env(dm.resolve_config(yaml_path), offline=False)
+    assert os.environ["HF_HUB_CACHE"] == str(tmp_path / "m" / "hub")
+
+
+# ---------------------------------------------------------------------- Whisper
+
+
+def test_whisper_downloads_into_the_hub_cache_through_the_allow_list(dm, tmp_path,
+                                                                     monkeypatch):
+    repo = "openai/whisper-large-v3"
+    calls = _fake_hf_hub(monkeypatch, files={repo: WHISPER_LARGE_V3_FILES})
+    cfg = _cfg(tmp_path)
+    spec = _specs(dm, cfg)["whisper"]
+
+    assert dm.download_models([spec], cfg, token=None) == 0
+    assert calls == [{"repo": repo, "cache_dir": str(cfg.models_dir / "hub"), "token": None,
+                      "offline": None, "allow_patterns": list(dm.WHISPER_ALLOW_PATTERNS)}]
+    snapshot = dm.hf_repo_dir(cfg.models_dir, repo) / "snapshots" / "c0ffee"
+    assert (snapshot / "model.safetensors").is_file()
+    assert not (snapshot / "pytorch_model.bin").exists()
+    assert dm.is_cached(spec, cfg.models_dir)
+    assert not (cfg.models_dir / "faster-whisper").exists()
+
+
+def test_whisper_repo_without_safetensors_fails_and_is_not_recorded(dm, tmp_path, monkeypatch,
+                                                                    capsys):
+    _fake_hf_hub(monkeypatch, files={"org/whisper-ko": ("config.json", "pytorch_model.bin")})
+    cfg = _cfg(tmp_path, per_language_models={"ko": "org/whisper-ko"})
+    spec = _specs(dm, cfg)["whisper-ko"]
+
+    assert dm.download_models([spec], cfg, token=None) == 1
+    out = capsys.readouterr().out
+    assert "FAILED       whisper-ko: RuntimeError: org/whisper-ko has no safetensors" in out
+    assert dm.model_status(spec, cfg.models_dir) == dm.INCOMPLETE
+
+
+# ---------------------------------------------------------------------- Hugging Face repos
+
+
+def test_hf_interrupted_download_is_not_cached(dm, tmp_path):
+    cfg = _cfg(tmp_path)
+    spec = _specs(dm, cfg)["lang-id"]
+    repo_dir = dm.hf_repo_dir(cfg.models_dir, spec.repo)
+    assert dm.model_status(spec, cfg.models_dir) == dm.MISSING
+
+    # snapshot_download writes refs/main before it fetches the files
+    (repo_dir / "refs").mkdir(parents=True)
+    (repo_dir / "refs" / "main").write_text("abc", encoding="utf-8")
+    (repo_dir / "snapshots" / "abc").mkdir(parents=True)
+    (repo_dir / "blobs").mkdir()
+    (repo_dir / "blobs" / "f00d.incomplete").write_text("", encoding="utf-8")
+    assert dm.model_status(spec, cfg.models_dir) == dm.INCOMPLETE  # no completion record
+
+    dm.record_complete(cfg.models_dir, spec, revision="abc")
+    assert dm.model_status(spec, cfg.models_dir) == dm.INCOMPLETE  # a partial blob is left
+    (repo_dir / "blobs" / "f00d.incomplete").unlink()
+    assert dm.model_status(spec, cfg.models_dir) == dm.CACHED
+
+    (repo_dir / "refs" / "main").write_text("def", encoding="utf-8")  # a newer, partial pull
+    assert dm.model_status(spec, cfg.models_dir) == dm.INCOMPLETE
+
+
+def test_hf_download_goes_to_the_hub_cache_and_is_recorded(dm, tmp_path, monkeypatch):
+    calls = _fake_hf_hub(monkeypatch)
+    cfg = _cfg(tmp_path)
+    spec = _specs(dm, cfg)["lang-id"]
+
+    assert dm.download_models([spec], cfg, token="hf_test") == 0
+    assert calls == [{"repo": spec.repo, "cache_dir": str(cfg.models_dir / "hub"),
+                      "token": "hf_test", "offline": None, "allow_patterns": None}]
+    manifest = json.loads((cfg.models_dir / dm.MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest == {f"hf:{spec.repo}": {"revision": "c0ffee"}}
+    assert dm.is_cached(spec, cfg.models_dir)
+
+    assert dm.download_models([spec], cfg, token=None) == 0
+    assert len(calls) == 1  # already complete: not fetched again
+
+
+def test_gated_model_without_token_is_skipped_and_fails_the_run(dm, tmp_path, monkeypatch,
+                                                                capsys):
+    calls = _fake_hf_hub(monkeypatch)
+    cfg = _cfg(tmp_path)
+    specs = _specs(dm, cfg)
+    monkeypatch.delenv(cfg.hf_token_env, raising=False)
+    token = dm.hf_token(cfg)  # no env token, none saved by `hf auth login`
+    assert token is None
+
+    assert dm.download_models([specs["diarization"], specs["lang-id"]], cfg, token=token) == 1
+    assert [c["repo"] for c in calls] == [specs["lang-id"].repo]
+    out = capsys.readouterr().out
+    assert "SKIPPED      diarization: gated" in out
+    assert "NOT READY: diarization (skipped)" in out
+
+
+def test_failed_download_fails_the_run_and_the_rest_still_downloads(dm, tmp_path, monkeypatch,
+                                                                    capsys):
+    cfg = _cfg(tmp_path)
+    specs = _specs(dm, cfg)
+    _fake_hf_hub(monkeypatch, fail_for={cfg.language_id.model})
+
+    assert dm.download_models([specs["lang-id"], specs["laya"]], cfg, token=None) == 1
+    assert not dm.is_cached(specs["lang-id"], cfg.models_dir)
+    assert dm.is_cached(specs["laya"], cfg.models_dir)
+    assert "NOT READY: lang-id (failed)" in capsys.readouterr().out
+
+
+def test_main_downloads_online_into_the_models_dir(dm, tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")  # left over from an analyzer run
+    monkeypatch.delenv(Config().hf_token_env, raising=False)
+    calls = _fake_hf_hub(monkeypatch)
+    urls: list[str] = []
+    monkeypatch.setattr(dm.thai, "WORDS_BYTES", 3)
+    monkeypatch.setattr(dm.thai, "WORDS_SHA256", hashlib.sha256(b"abc").hexdigest())
+    _fake_urlopen(monkeypatch, dm, b"abc", urls)
+
+    assert dm.main(["--only", "optional", "--models-dir", str(tmp_path)]) == 0
+    assert calls == [{"repo": Config().text.accent_model, "cache_dir": str(tmp_path / "hub"),
+                      "token": None, "offline": None, "allow_patterns": None}]
+    assert urls == [dm.thai.WORDS_URL]
+
+
+# ---------------------------------------------------------------------- Thai word list
+
+
+def test_thai_word_list_downloads_to_where_the_segmenter_reads_it(dm, tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    spec = _specs(dm, cfg)["thai-words"]
+    path = dm.thai.words_path(cfg.models_dir)
+    assert spec.repo == dm.thai.WORDS_URL and "/v5.4.0/" in spec.repo  # a pinned tag
+    assert dm.model_status(spec, cfg.models_dir) == dm.MISSING
+    monkeypatch.setattr(dm.thai, "WORDS_BYTES", 6)
+    monkeypatch.setattr(dm.thai, "WORDS_SHA256", hashlib.sha256(b"a\nbc\nd").hexdigest())
+
+    urls: list[str] = []
+    _fake_urlopen(monkeypatch, dm, b"a\nbc\n", urls)  # 5 bytes: a short read
+    assert dm.download_models([spec], cfg, token=None) == 1
+    assert not path.exists() and not path.with_name(path.name + ".part").exists()
+    _fake_urlopen(monkeypatch, dm, b"a\nbc\nX", urls)  # right size, wrong content
+    assert dm.download_models([spec], cfg, token=None) == 1
+    assert not path.exists()
+
+    _fake_urlopen(monkeypatch, dm, b"a\nbc\nd", urls)
+    assert dm.download_models([spec], cfg, token=None) == 0
+    assert path == cfg.models_dir / "lexicons" / "words_th.txt"
+    assert path.read_bytes() == b"a\nbc\nd"
+    assert dm.is_cached(spec, cfg.models_dir)
+
+    path.write_bytes(b"a\n")  # truncated by hand: not the released size
+    assert dm.model_status(spec, cfg.models_dir) == dm.INCOMPLETE
+
+
+# ---------------------------------------------------------------------- --check and --list
+
+
+def test_check_reports_packages_and_models(dm, tmp_path, capsys):
+    cfg = _cfg(tmp_path)
+    dm.prepare_env(cfg, offline=True)
+    seen_env = {}
+
+    def importer(name):
+        if name == "pyannote.audio":
+            seen_env.update(metrics=os.environ.get("PYANNOTE_METRICS_ENABLED"),
+                            offline=os.environ.get("HF_HUB_OFFLINE"))
+        if name in ("laya", "jieba"):
+            raise ModuleNotFoundError(f"No module named '{name}'")
+        if name == "torch":
+            raise OSError("[WinError 126] error loading c10.dll")
+        return types.ModuleType(name)
+
+    assert dm.check(dm.model_specs(cfg), cfg.models_dir, importer) == 1  # nothing cached
+    model_part, package_part = capsys.readouterr().out.split("\npackages:\n")
+    assert seen_env == {"metrics": "0", "offline": "1"}  # telemetry off before pyannote loads
+
+    def line_for(word, part):
+        return next(ln for ln in part.splitlines() if f" {word} " in ln)
+
+    assert line_for("diarization", model_part).startswith("missing")
+    laya = line_for("laya", package_part)
+    assert "not importable (ModuleNotFoundError" in laya and "[ml]" in laya
+    jieba = line_for("jieba", package_part)
+    assert "not importable" in jieba and "[cjk]" in jieba
+    assert "OSError" in line_for("torch", package_part)
+    miniaudio = line_for("miniaudio", package_part)
+    assert "(core)" in miniaudio and miniaudio.endswith(" importable")
+    for gone in ("speechbrain", "faster-whisper", "faster_whisper", "omnilingual", "nagisa",
+                 "pythainlp"):
+        assert gone not in package_part
+
+
+def test_main_check_runs_offline_with_telemetry_off(dm, tmp_path, monkeypatch):
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    seen = {}
+
+    def fake_check(specs, models_dir):
+        seen.update(models_dir=models_dir, offline=os.environ.get("HF_HUB_OFFLINE"),
+                    metrics=os.environ.get("PYANNOTE_METRICS_ENABLED"),
+                    hub=os.environ.get("HF_HUB_CACHE"))
+        return 0
+
+    monkeypatch.setattr(dm, "check", fake_check)
+    assert dm.main(["--check", "--models-dir", str(tmp_path)]) == 0
+    assert seen == {"models_dir": tmp_path, "offline": "1", "metrics": "0",
+                    "hub": str(tmp_path / "hub")}
+
+
+def test_script_runs_as_a_script(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--list", "--models-dir", str(tmp_path)])
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+    assert exit_info.value.code == 0
+    out = capsys.readouterr().out
+    assert "pyannote/speaker-diarization-community-1 (gated)" in out
+    assert "openai/whisper-large-v3" in out
+    for gone in ("omniASR", "faster-whisper", "Systran"):
+        assert gone not in out
+
+
+def test_token_saved_by_hf_auth_login_is_still_found(tmp_path, monkeypatch):
+    """apply_env moves HF_HOME to the models dir; `hf auth login` saved the token under
+    the default home, so the token path must keep pointing there."""
+    for var in ("HF_HOME", "HF_TOKEN_PATH", "HF_HUB_CACHE", "PYANNOTE_CACHE",
+                "PYANNOTE_METRICS_ENABLED", "AUDIOANALIZER_MODELS_DIR", "HF_HUB_OFFLINE",
+                "TRANSFORMERS_OFFLINE", "USE_TF"):
+        monkeypatch.setenv(var, "")  # recorded, so what apply_env sets is undone afterwards
+        monkeypatch.delenv(var)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    Config(models_dir=tmp_path / "models").apply_env()
+    assert os.environ["HF_HOME"] == str(tmp_path / "models")
+    assert os.environ["HF_TOKEN_PATH"] == str(tmp_path / "cache" / "huggingface" / "token")
+    # a home the user chose is left alone, token and all
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "mine"))
+    monkeypatch.delenv("HF_TOKEN_PATH")
+    Config(models_dir=tmp_path / "models").apply_env()
+    assert os.environ["HF_HOME"] == str(tmp_path / "mine")
+    assert "HF_TOKEN_PATH" not in os.environ
