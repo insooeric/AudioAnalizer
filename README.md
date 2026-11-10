@@ -26,7 +26,10 @@ src/audioanalizer/
   pipeline/base.py      Stage interface + shared context
   pipeline/runner.py    Runs stages in order, assembles the result
   pipeline/stages/      One module per stage
+  evaluation/           WER / CER / cpWER / DER and text normalisers (used by bench/)
+  separation.py         overlapped-speech separation, NMF + pitch, numpy / scipy only (bench/ only, not in the pipeline)
   cli.py                `audioanalizer analyze file.mp3 -o out.json`
+bench/                  benchmarks against public test sets and published systems (RESULTS.md)
 data/lexicons/          Per-language fillers, backchannels, corrections, questions, stopwords
 tests/                  offline tests on synthetic audio (no model, no network)
 ```
@@ -198,21 +201,59 @@ and the full inventory are in `LICENSES.md`, the attributions in `NOTICE.md`.
 
 The STT + diarization layer inside this pipeline (the part that plays the role
 ElevenLabs Scribe plays, without using Scribe) must beat Scribe on WER and DER.
-The analysis layers above it have no Scribe equivalent. A benchmark harness
-against public sets (FLEURS, Common Voice, AMI) is planned under `bench/`.
+The analysis layers above it have no Scribe equivalent. The benchmark harness is
+`bench/` (method: [bench/README.md](bench/README.md), all numbers and caveats:
+[bench/RESULTS.md](bench/RESULTS.md)).
 
-First numbers (2026-11-09, default config on the MSI; AMI Mix-Headset against the manual
-annotations; WER after Whisper's English normaliser; cpWER with the best speaker
+Where it stands (2026-11-09, default config on the MSI's 6 GB GPU; samples of the Open
+ASR Leaderboard test sets joined into 10-minute sessions; WER %):
+
+| Set | This pipeline | Whisper large-v3, same harness | Qwen3-ASR 1.7B, leaderboard | Scribe v2, third party |
+|---|---|---|---|---|
+| LibriSpeech clean | 1.14 | | 1.63 | |
+| LibriSpeech other | 3.26 (session) | 3.90 | 3.40 | 2.5 |
+| AMI (utterances) | 12.70 | 21.76 | 10.56 | 11.0 |
+| Earnings-22 | 11.55 | 12.89 | 10.25 | 8.0 |
+| VoxPopuli | 8.42 | | 6.35 | |
+
+Ahead of Whisper large-v3 on every set measured in the same harness. Against Qwen3-ASR
+(which the leaderboard puts level with Scribe v2 on average, 5.76 against 5.83): ahead on
+LibriSpeech, about level on AMI and Earnings-22 once this harness's extra strictness is
+allowed for (it scores Whisper 36 % worse than the leaderboard on AMI, 14 % on
+Earnings-22), behind on VoxPopuli (8.42 against 6.35; Whisper large-v3's leaderboard
+number is 9.54). Behind Scribe's third-party numbers on
+Earnings-22 and LibriSpeech other. Not proven better than Scribe. No published Scribe number is
+on the same sample; `bench/run_scribe.py` runs Scribe on exactly these sessions for
+whoever holds an ElevenLabs key.
+
+Other languages (FLEURS, 30 utterances each, so wide intervals): CER Korean 3.4, Chinese
+9.6, Japanese 9.7; WER German 7.8, French 5.9, Spanish 10.1, Portuguese 12.7, Italian 11.6.
+Whisper large-v3 alone does better than the Granite tier on Spanish (6.2) and German
+(4.1), both with paired intervals clear of zero: routing those languages to Granite is
+a choice to revisit on more data. Scribe v2's published averages for these languages are
+2.3-3.3 % (over FLEURS, Common Voice and MLS), well below either.
+
+A quiet voice right after a loud one used to be dropped by the VAD (Silero's recurrent
+state); a second VAD pass over the long silences, now on by default, fixed it (FLEURS
+Japanese CER 14.4 -> 9.7, a few seconds added on AMI meetings, almost no false alarms).
+Routing Japanese to Qwen3-ASR instead of Granite would take it to 6.4 (paired interval
+clear of zero); the default is unchanged, pending the owner's decision.
+
+Whole AMI meetings (Mix-Headset, diarization included; cpWER with the best speaker
 mapping; DER on 10 ms frames against the reference words, overlap scored):
 
 | Input | WER | cpWER | DER (collar 0 / 0.25 s) | Run time |
 |---|---|---|---|---|
-| AMI ES2004a, 17.5 min | 0.202 | 0.239 | 0.188 / 0.114 | 14.7 min |
-| AMI IS1009a, 14.0 min | 0.212 | 0.268 | 0.197 / 0.116 | 12.4 min |
-| IS1009a as a YouTube-like mp4 (AAC 128 kbps) | 0.216 | 0.271 | 0.197 / 0.121 | 12.0 min |
+| AMI ES2004a, 17.5 min | 0.182 | 0.218 | 0.188 / 0.113 | 14.0 min |
+| AMI IS1009a, 14.0 min | 0.225 | 0.272 | 0.196 / 0.116 | 9.8 min |
+| IS1009a as a YouTube-like mp4 (AAC 128 kbps), earlier routing | 0.216 | 0.271 | 0.197 / 0.121 | 12.0 min |
 
-60-70 % of the deleted words are overlapped speech: one mixed channel is transcribed
-once, so the quieter of two simultaneous talkers is mostly lost. Word starts are within
-26-28 ms (median) of the reference.
+70-76 % of the deleted words are overlapped speech: one mixed channel is transcribed
+once, so the quieter of two simultaneous talkers is mostly lost. Separating overlaps by
+signal analysis (`audioanalizer.separation`, NMF on each speaker's solo speech) gains
+about 3 dB but does not yet lower the WER on a real meeting (bench/RESULTS.md). The
+same weakness shows on single utterances: steady pink noise at 10 dB SNR changes nothing
+(LibriSpeech clean 1.01 -> 0.86 %), five background talkers at 5 dB cost eight points
+(-> 8.92 %). Word starts are within 24-28 ms (median) of the reference.
 Fine-tuning and training runs never run on the laptop: they go to the second PC (MSI,
 reachable over Tailscale as `ssh msi`). This repo holds the data specs and recipes.

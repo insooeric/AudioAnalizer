@@ -105,6 +105,8 @@ def _windows(spec: list[tuple[float, float, dict[str, float]]]) -> list[Language
 def _ctx(regions, windows, duration=40.0, diar=()) -> Context:
     cfg = Config()
     cfg.models_dir = _NO_MODELS_DIR
+    cfg.stt.min_forced_language_prob = 0.0  # the fakes detect 'en'; the check: test_stt
+    cfg.stt.rescore_language_mass = 0.0  # likewise; the rescoring: test_*_more_probable_*
     ctx = Context(config=cfg, input_path=Path("x.wav"))
     ctx.audio = (0.05 * np.random.default_rng(0).standard_normal(int(duration * SR))).astype(
         np.float32
@@ -193,6 +195,181 @@ def test_language_no_tier_has_goes_to_whisper(llms, fake_whisper):  # noqa: F811
     assert llms.calls == []
     assert [c for m in fake_whisper.instances for c in m.calls] == [(6.0, "sw")]
     assert {s.model for s in ctx.stt_segments} == {"openai/whisper-large-v3"}
+
+
+# English as VoxLingua107 sometimes hears it: a different stray language in every window
+SCATTERED_EN = [(0, 3, {"en": 0.7, "cy": 0.25}), (3, 6, {"en": 0.75, "la": 0.2}),
+                (6, 9, {"en": 0.7, "sw": 0.25})]
+
+
+def test_geometric_pooling_damps_languages_one_window_gives():
+    w = _windows(SCATTERED_EN)
+    mean = stt_mod.piece_posterior(0.0, 9.0, w)
+    geo = stt_mod.piece_posterior(0.0, 9.0, w, pooling="geometric")
+    assert sum(v for k, v in mean.items() if k != "en") == pytest.approx(0.7 / 3)
+    assert geo["en"] > 0.99 and sum(geo.values()) == pytest.approx(1.0)
+    # one window: nothing to pool, the same as the mean
+    assert stt_mod.piece_posterior(0.0, 3.0, w, pooling="geometric") == pytest.approx(
+        {"en": 0.7 / 0.95, "cy": 0.25 / 0.95})
+    # languages every window gives keep their share
+    both = _windows([(0, 3, {"ko": 0.55, "en": 0.44}), (3, 6, {"en": 0.7, "ko": 0.29})])
+    assert 0.3 < stt_mod.piece_posterior(0.0, 6.0, both, pooling="geometric")["ko"] < 0.5
+
+
+@pytest.mark.parametrize(("pooling", "model"), [("mean", "whisper"), ("geometric", "granite")])
+def test_scattered_english_reaches_granite_only_with_geometric_pooling(llms, fake_whisper,  # noqa: F811
+                                                                         pooling, model):
+    ctx = _ctx([(0.0, 9.0)], _windows(SCATTERED_EN))
+    ctx.config.stt.window_pooling = pooling
+    ctx.config.stt.whisper_route_check = False  # the classifier's posterior alone
+    Stt()(ctx)
+    got = {s.model for s in ctx.stt_segments}
+    assert got == ({"openai/whisper-large-v3"} if model == "whisper"
+                   else {"granite:ibm-granite/granite-speech-5.0-2b"})
+
+
+def test_korean_between_english_still_switches_with_geometric_pooling(llms):
+    regions = [(0.0, 6.0), (7.0, 13.0), (14.0, 20.0)]
+    ctx = _ctx(regions, _windows([(0, 3, EN), (3, 6, EN), (7, 10, KO), (10, 13, KO),
+                                  (14, 17, EN), (17, 20, EN)]))
+    ctx.config.stt.window_pooling = "geometric"
+    Stt()(ctx)
+    assert [k for k, _d, _l in llms.calls] == ["granite", "granite", "qwen"]
+
+
+def test_file_prior_keeps_unknown_mass_and_favours_the_files_languages():
+    prior = {"en": 0.9, "ko": 0.08, "cy": 0.02}
+    out = stt_mod.with_prior({"en": 0.6, "cy": 0.3}, prior, 0.5)
+    assert sum(out.values()) == pytest.approx(0.9)  # the unknown 0.1 stays unknown
+    assert out["cy"] < 0.3 * 0.5 and out["en"] > 0.6
+    assert stt_mod.with_prior({"en": 0.6, "cy": 0.3}, prior, 0.0) == pytest.approx(
+        {"en": 0.6, "cy": 0.3})
+    w = _windows([(0, 3, {"en": 1.0}), (3, 9, {"ko": 0.5, "en": 0.5})])
+    assert stt_mod.file_posterior(w) == pytest.approx({"en": (3 + 6 * 0.5) / 9, "ko": 3 / 9})
+
+
+def test_file_prior_sends_a_stray_guess_back_to_the_files_language(llms):
+    """An English file: one piece that the classifier gives 30 % Welsh stays on Granite."""
+    windows = [(t, t + 3, EN) for t in range(0, 30, 3)] + [(31, 34, {"en": 0.68, "cy": 0.3})]
+    regions = [(0.0, 30.0), (31.0, 34.0)]
+    for prior, want in ((0.0, {"granite", "whisper"}), (0.5, {"granite"})):
+        ctx = _ctx(regions, _windows(windows))
+        ctx.config.stt.file_language_prior = prior
+        ctx.config.stt.whisper_route_check = False  # the classifier's posterior alone
+        llms.calls.clear()
+        Stt()(ctx)
+        kinds = {"whisper" if s.model == "openai/whisper-large-v3" else s.model.split(":")[0]
+                 for s in ctx.stt_segments}
+        assert {"granite" if k == "granite" else k for k in kinds} == want, prior
+
+
+def test_file_prior_keeps_a_korean_reply_in_an_english_file_on_qwen(llms):
+    windows = [(t, t + 3, EN) for t in range(0, 30, 3)] + [(31, 34, KO)]
+    ctx = _ctx([(0.0, 30.0), (31.0, 34.0)], _windows(windows))
+    ctx.config.stt.file_language_prior = 0.5
+    Stt()(ctx)
+    assert [k for k, _d, _l in llms.calls].count("qwen") == 1
+
+
+WELSH_HEARD = [(0, 3, {"en": 0.6, "cy": 0.38}), (3, 6, {"en": 0.55, "cy": 0.43})]
+
+
+@pytest.mark.parametrize(
+    ("heard", "check", "want"),
+    [
+        ([("en", 0.97), ("cy", 0.01)], True, "granite"),  # English the classifier took for Welsh
+        ([("en", 0.97), ("cy", 0.01)], False, "whisper"),
+        ([("cy", 0.8), ("en", 0.15)], True, "whisper"),  # Whisper hears Welsh too: stays
+    ],
+)
+def test_whisper_second_opinion_reroutes_catch_all_chunks(llms, fake_whisper, heard, check,  # noqa: F811
+                                                          want):
+    fake_whisper.detect, fake_whisper.probs = heard[0], heard
+    ctx = _ctx([(0.0, 6.0)], _windows(WELSH_HEARD))
+    ctx.config.stt.whisper_route_check = check
+    Stt()(ctx)
+    models = {s.model for s in ctx.stt_segments}
+    assert models == ({"granite:ibm-granite/granite-speech-5.0-2b"} if want == "granite"
+                      else {"openai/whisper-large-v3"})
+    detected = [d for m in fake_whisper.instances for d in m.detected]
+    assert detected == ([6.0] if check else [])
+
+
+def test_whisper_second_opinion_skips_chunks_a_tier_already_takes(llms, fake_whisper):  # noqa: F811
+    ctx = _ctx([(0.0, 6.0), (7.0, 13.0)], _windows([(0, 3, EN), (3, 6, EN), (7, 10, KO), (10, 13, KO)]))
+    Stt()(ctx)
+    assert fake_whisper.instances == []  # nothing for the catch-all: Whisper never loaded
+
+
+def test_whisper_second_opinion_failure_keeps_the_route(llms, fake_whisper, monkeypatch):  # noqa: F811
+    def broken(self, clip, sr):
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(FakeWhisper, "detect_language", broken)
+    ctx = _ctx([(0.0, 6.0)], _windows(WELSH_HEARD))
+    Stt()(ctx)
+    assert {s.model for s in ctx.stt_segments} == {"openai/whisper-large-v3"}
+
+
+@pytest.mark.parametrize(
+    ("logprobs", "want"),
+    [
+        ({"cy": -0.7, "en": -0.25}, "en"),  # Welsh-accented English: the English decoding
+        ({"cy": -0.2, "en": -0.6}, "cy"),  # Welsh: its Welsh decoding (no translation)
+    ],
+)
+def test_ambiguous_whisper_chunk_keeps_the_more_probable_language(llms, fake_whisper,  # noqa: F811
+                                                                   logprobs, want):
+    """Both detectors hear Welsh: the chunk stays on Whisper, is decoded as Welsh (what
+    Whisper detects) and as English (the posterior's second language), and the decoding
+    Whisper finds more probable is kept."""
+    fake_whisper.detect, fake_whisper.probs = ("cy", 0.8), [("cy", 0.8), ("en", 0.15)]
+    fake_whisper.logprobs = logprobs
+    ctx = _ctx([(0.0, 6.0)], _windows(WELSH_HEARD))
+    ctx.config.stt.rescore_language_mass = 0.1
+    Stt()(ctx)
+    assert [lang for m in fake_whisper.instances for _, lang in m.calls] == [None, "en"]
+    assert {s.language for s in ctx.stt_segments} == {want}
+    assert ("STT_LANGUAGE_OVERRIDDEN" in [w.code for w in ctx.warnings]) == (want == "en")
+
+
+def test_rescoring_also_tries_the_second_language_whisper_alone_hears(llms, fake_whisper):  # noqa: F811
+    """The classifier is sure of Welsh, Whisper leans Welsh but gives English 24 %: their
+    product leaves English under 3 %, Whisper's own detection still makes it worth a try."""
+    welsh = [(0, 3, {"cy": 0.92, "en": 0.075}), (3, 6, {"cy": 0.93, "en": 0.065})]
+    fake_whisper.detect, fake_whisper.probs = ("cy", 0.68), [("cy", 0.68), ("en", 0.24)]
+    fake_whisper.logprobs = {"cy": -0.31, "en": -0.09}
+    ctx = _ctx([(0.0, 6.0)], _windows(welsh))
+    ctx.config.stt.rescore_language_mass = 0.1
+    Stt()(ctx)
+    assert [lang for m in fake_whisper.instances for _, lang in m.calls] == ["cy", "en"]
+    assert {s.language for s in ctx.stt_segments} == {"en"}
+
+
+def test_rescoring_off_decodes_once(llms, fake_whisper):  # noqa: F811
+    fake_whisper.detect, fake_whisper.probs = ("cy", 0.8), [("cy", 0.8), ("en", 0.15)]
+    fake_whisper.logprobs = {"cy": -0.7, "en": -0.25}
+    ctx = _ctx([(0.0, 6.0)], _windows(WELSH_HEARD))
+    Stt()(ctx)
+    assert [lang for m in fake_whisper.instances for _, lang in m.calls] == [None]
+    assert {s.language for s in ctx.stt_segments} == {"cy"}
+
+
+def test_alternative_language_is_the_runner_up_whisper_can_decode():
+    alt = stt_mod.alternative_language
+    assert alt({"cy": 0.79, "en": 0.21}, "cy", 0.1) == "en"
+    assert alt({"cy": 0.79, "en": 0.21}, "en", 0.1) == "cy"
+    assert alt({"cy": 0.95, "en": 0.05}, "cy", 0.1) is None  # too little of it
+    assert alt({"cy": 0.79, "en": 0.21}, "cy", 0.0) is None  # off
+    assert alt(None, "cy", 0.1) is None
+    assert alt({"en": 1.0}, "en", 0.1) is None
+    assert alt({"sw": 0.6, "ceb": 0.4}, "sw", 0.1) is None  # no Whisper token for Cebuano
+
+
+def test_combine_opinions_is_a_normalised_product():
+    out = stt_mod.combine_opinions({"en": 0.6, "cy": 0.4}, {"en": 0.9, "cy": 0.1})
+    assert out["en"] == pytest.approx(0.54 / 0.58) and out["cy"] == pytest.approx(0.04 / 0.58)
+    assert stt_mod.combine_opinions({"en": 1.0}, {"ko": 1.0}) == pytest.approx({"en": 0.5, "ko": 0.5})
 
 
 def test_tier_that_cannot_load_hands_its_speech_to_the_next_that_covers_it(llms):

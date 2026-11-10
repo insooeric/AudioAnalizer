@@ -71,6 +71,18 @@ class SttConfig(_Cfg):
     # posterior lies on languages the tier lacks. The error is asymmetric: Korean sent to a
     # model without Korean is lost, English sent to the next tier costs a little accuracy.
     max_unsupported_mass: float = Field(0.2, ge=0, le=1)
+    # How the language-ID windows over a piece of speech are pooled into its posterior:
+    # mean, or geometric (normalised geometric mean: a language only one window gives is
+    # damped, so the classifier's scattered guesses on English do not add up).
+    window_pooling: Literal["mean", "geometric"] = "mean"
+    # Each piece's posterior times the file's mean language-ID posterior to this power
+    # (0: off): languages the file speaks keep their weight, a stray guess on one piece
+    # loses it. Measured with bench/route_sim.py.
+    file_language_prior: float = Field(0.0, ge=0, le=2)
+    # A chunk only the catch-all Whisper route takes gets a second opinion first: Whisper's
+    # language detection on it, multiplied with the classifier's posterior, routes it again
+    # (the classifier hears much far-field and accented English as Welsh, Latin, Swahili).
+    whisper_route_check: bool = True
     # Unload a tier's model before the next tier loads (8 GB VRAM holds one at a time).
     unload_between_tiers: bool = True
     # Word timings for tiers that return plain text (granite, qwen3-asr): forced alignment.
@@ -89,6 +101,18 @@ class SttConfig(_Cfg):
     # float16 on CUDA, float32 on CPU.
     model: str = "openai/whisper-large-v3"
     beam_size: int = Field(5, ge=1)
+    # A language that language ID trusts is forced on Whisper only when Whisper's own
+    # detection on the chunk gives it at least this probability; otherwise the chunk is
+    # decoded in the language Whisper detects (STT_LANGUAGE_OVERRIDDEN). A wrongly forced
+    # language makes Whisper translate: English that the classifier heard as Welsh comes
+    # out in Welsh. 0 forces the language-ID language always.
+    min_forced_language_prob: float = Field(0.1, ge=0, le=1)
+    # A Whisper chunk whose language posterior (or Whisper's own detection on it) gives a
+    # second language at least this share is decoded in that language too, and the decoding Whisper finds more probable (mean
+    # token log-probability) is kept (STT_LANGUAGE_OVERRIDDEN when it is the second). Both
+    # the classifier and Whisper's detection can hear Welsh-accented English as Welsh, and
+    # Whisper decoding English in Welsh translates it. 0: off.
+    rescore_language_mass: float = Field(0.1, ge=0, le=1)
     word_timestamps: bool = True
     # Whisper text in a language the aligner covers is retimed by it, keeping Whisper's
     # word probabilities: Whisper's own (DTW) word starts run ~0.1 s early. False keeps DTW.
@@ -124,6 +148,11 @@ class VadConfig(_Cfg):
     min_speech_ms: int = Field(250, ge=0)
     min_silence_ms: int = Field(100, ge=0)
     speech_pad_ms: int = Field(30, ge=0)
+    # Silero only: stretches the first pass calls silence, at least this long, are run
+    # through the model again on their own (fresh recurrent state). After loud speech it
+    # can miss a voice 40 dB quieter, such as a participant far from the microphone
+    # (bench/RESULTS.md: FLEURS Japanese CER 14.4 -> 9.7). 0 turns the second pass off.
+    rescan_gap_sec: float = Field(2.0, ge=0)
 
 
 class LanguageIdConfig(_Cfg):

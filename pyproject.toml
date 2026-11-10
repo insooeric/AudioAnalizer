@@ -53,6 +53,10 @@ cjk = [
   "unidic-lite>=1.0.8",
   "jieba>=0.42.1",
 ]
+# bench/ only (reading the Open ASR Leaderboard's parquet test sets); not used by the analyzer.
+bench = [
+  "pyarrow>=15",
+]
 dev = [
   "pytest>=8.0",
   "ruff>=0.5",

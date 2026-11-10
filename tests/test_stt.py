@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from audioanalizer.config import Config, SttTier
-from audioanalizer.pipeline.base import Context, SpeechRegion, SttWord
+from audioanalizer.pipeline.base import Context, SpeechRegion, SttSegment, SttWord
 from audioanalizer.pipeline.stages import stt as stt_mod
 from audioanalizer.pipeline.stages import stt_models as M
 from audioanalizer.pipeline.stages.language_id import build_language_info, undetermined_language
@@ -63,6 +63,7 @@ class FakeWhisper:
     detect: ClassVar[tuple[str, float]] = ("en", 0.97)
     probs: ClassVar[list[tuple[str, float]] | None] = None  # detect_language's ranking
     accepted: ClassVar[frozenset[str]] = stt_mod._WHISPER_LANGS
+    logprobs: ClassVar[dict[str, float]] = {}  # avg_logprob per decoded language (else -0.2)
 
     def __init__(self, repo: str, device: str, cache_dir: Path, offline: bool):
         self.repo, self.device, self.cache_dir, self.offline = repo, device, cache_dir, offline
@@ -87,7 +88,8 @@ class FakeWhisper:
         lang, prob = (language, None) if language else self.detect
         words = [M.WhisperWord(" Hello", 0.0, dur / 2, 0.9),
                  M.WhisperWord(" world.", dur / 2, dur + 0.5, 0.8)] if word_timestamps else []
-        return M.WhisperTranscript(" Hello world.", lang, prob, -0.2, 0.01, words)
+        return M.WhisperTranscript(" Hello world.", lang, prob, self.logprobs.get(lang, -0.2),
+                                   0.01, words)
 
     def detect_language(self, clip, sr):
         self.detected.append(len(clip) / sr)
@@ -102,6 +104,7 @@ def fake_whisper(monkeypatch):
     FakeWhisper.detect = ("en", 0.97)
     FakeWhisper.probs = None
     FakeWhisper.accepted = stt_mod._WHISPER_LANGS
+    FakeWhisper.logprobs = {}
     monkeypatch.setattr(M, "Whisper", FakeWhisper)
     monkeypatch.setattr(M, "QwenAligner", MissingAligner)  # Whisper keeps its DTW words
     return FakeWhisper
@@ -120,6 +123,9 @@ def _all_calls(fake) -> list[tuple[float, str | None]]:
 def _ctx(regions, duration=30.0, language=None, tmp_path: Path | None = None) -> Context:
     cfg = Config()
     cfg.stt.backend = "whisper"  # Whisper behaviour; the tiered router: test_stt_router
+    # the fake detects 'en' for everything; the check itself: test_forced_language_*
+    cfg.stt.min_forced_language_prob = 0.0
+    cfg.stt.rescore_language_mass = 0.0  # likewise; the rescoring: test_stt_router
     # never a real models dir: real weights there must not change what is tested
     cfg.models_dir = tmp_path if tmp_path is not None else _NO_MODELS_DIR
     ctx = Context(config=cfg, input_path=Path("x.wav"))
@@ -289,6 +295,70 @@ def test_rejected_language_is_retried_with_detection(fake_whisper):
     assert ctx.stt_segments
 
 
+def _check_on(ctx, min_prob=0.1):
+    ctx.config.stt.min_forced_language_prob = min_prob
+    return ctx
+
+
+def test_forced_language_whisper_does_not_hear_is_overridden(fake_whisper):
+    """English that language ID took for Welsh: forcing 'cy' would make Whisper translate."""
+    fake_whisper.detect = ("en", 0.98)
+    fake_whisper.probs = [("en", 0.98), ("cy", 0.004)]
+    lid = _lid([(1.0, 5.0, "cy", 0.9), (5.0, 9.0, "cy", 0.9)])
+    ctx = _check_on(_ctx([(1.0, 9.0)], language=lid))
+    Stt()(ctx)
+    assert _all_calls(fake_whisper) == [(8.0, "en")]
+    assert {s.language for s in ctx.stt_segments} == {"en"}
+    warn = [w for w in ctx.warnings if w.code == "STT_LANGUAGE_OVERRIDDEN"]
+    assert len(warn) == 1 and "'cy'" in warn[0].message and "'en'" in warn[0].message
+
+
+def test_forced_language_whisper_also_hears_is_kept(fake_whisper):
+    fake_whisper.detect = ("en", 0.7)
+    fake_whisper.probs = [("en", 0.7), ("cy", 0.25)]
+    lid = _lid([(1.0, 5.0, "cy", 0.9), (5.0, 9.0, "cy", 0.9)])
+    ctx = _check_on(_ctx([(1.0, 9.0)], language=lid))
+    Stt()(ctx)
+    assert _all_calls(fake_whisper) == [(8.0, "cy")]
+    assert "STT_LANGUAGE_OVERRIDDEN" not in _codes(ctx)
+
+
+def test_forced_language_check_off_always_forces(fake_whisper):
+    fake_whisper.probs = [("en", 0.98), ("cy", 0.004)]
+    lid = _lid([(1.0, 5.0, "cy", 0.9), (5.0, 9.0, "cy", 0.9)])
+    ctx = _check_on(_ctx([(1.0, 9.0)], language=lid), min_prob=0.0)
+    Stt()(ctx)
+    assert _all_calls(fake_whisper) == [(8.0, "cy")]
+    assert fake_whisper.instances[0].detected == []  # no detection pass at all
+
+
+def test_forced_language_kept_when_detection_fails(fake_whisper, monkeypatch):
+    def broken(self, clip, sr):
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(FakeWhisper, "detect_language", broken)
+    lid = _lid([(1.0, 5.0, "cy", 0.9), (5.0, 9.0, "cy", 0.9)])
+    ctx = _check_on(_ctx([(1.0, 9.0)], language=lid))
+    Stt()(ctx)
+    assert _all_calls(fake_whisper) == [(8.0, "cy")]
+
+
+def test_forced_language_veto_helper():
+    class Det:
+        def __init__(self, ranked):
+            self.ranked = ranked
+
+        def detect_language(self, clip, sr):
+            return (*self.ranked[0], self.ranked)
+
+    clip = np.zeros(SR, np.float32)
+    assert stt_mod.forced_language_veto(Det([("en", 0.9), ("cy", 0.01)]), clip, "cy", 0.1) == (
+        "en", 0.9, 0.01)
+    assert stt_mod.forced_language_veto(Det([("en", 0.9), ("cy", 0.1)]), clip, "cy", 0.1) is None
+    assert stt_mod.forced_language_veto(Det([("cy", 0.05)]), clip, "cy", 0.1) is None  # top
+    assert stt_mod.forced_language_veto(Det([("en", 0.9)]), clip, "sw", 0.1) == ("en", 0.9, 0.0)
+
+
 def test_whisper_tier_without_force_language_detects(fake_whisper):
     lid = _lid([(1.0, 5.0, "en", 0.95), (5.0, 9.0, "en", 0.95)])
     ctx = _ctx([(1.0, 9.0)], language=lid)
@@ -433,6 +503,74 @@ def test_whisper_keeps_dtw_words_when_not_retimed(fake_whisper, monkeypatch):
     for ctx in (off, nl):
         words = ctx.stt_segments[0].words
         assert [(w.start_sec, w.end_sec) for w in words] == [(1.0, 3.0), (3.0, 5.0)]
+
+
+class FlakyAligner(EvenAligner):
+    """EvenAligner that raises the first `fail_first` calls, and every call on `fail_on`."""
+
+    loaded: ClassVar[list[str]] = []
+    fail_first: ClassVar[int] = 0
+    fail_on: ClassVar[str | None] = None
+    tries: ClassVar[int] = 0
+
+    def __init__(self, device="cpu"):
+        self.device = device
+
+    @classmethod
+    def load(cls, repo, *, device, cache_dir, offline):
+        cls.loaded.append(device)
+        return cls(device)
+
+    def align(self, clip, sr, text, language):
+        FlakyAligner.tries += 1
+        if FlakyAligner.tries <= FlakyAligner.fail_first or self.device == FlakyAligner.fail_on:
+            raise RuntimeError("CUDA out of memory")
+        return super().align(clip, sr, text, language)
+
+
+@pytest.fixture
+def flaky_aligner(monkeypatch):
+    FlakyAligner.loaded, FlakyAligner.tries = [], 0
+    FlakyAligner.fail_first, FlakyAligner.fail_on = 0, None
+    monkeypatch.setattr(M, "QwenAligner", FlakyAligner)
+    return FlakyAligner
+
+
+def _timed_words(ctx):
+    return [(w.text, w.start_sec, w.end_sec) for s in ctx.stt_segments for w in s.words]
+
+
+def test_aligner_that_fails_once_is_retried(fake_whisper, flaky_aligner):
+    flaky_aligner.fail_first = 1
+    ctx = _ctx([(1.0, 5.0)])
+    Stt()(ctx)
+    assert _timed_words(ctx) == [("Hello", 1.1, 3.0), ("world.", 3.1, 5.0)]  # the aligner's
+    assert flaky_aligner.loaded == ["cpu"]
+
+
+def test_aligner_failing_on_the_gpu_falls_back_to_a_cpu_copy(fake_whisper, flaky_aligner):
+    flaky_aligner.fail_on = "cuda"
+    ctx = _ctx([(1.0, 5.0)])
+    ctx.device = "cuda"
+    Stt()(ctx)
+    assert _timed_words(ctx) == [("Hello", 1.1, 3.0), ("world.", 3.1, 5.0)]
+    assert flaky_aligner.loaded == ["cuda", "cpu"]
+
+
+def test_aligner_failing_everywhere_names_what_it_raised(monkeypatch, flaky_aligner):
+    """Speech-LLM text the aligner cannot time stays whole, the warning says why."""
+    flaky_aligner.fail_first = 99
+    ctx = _ctx([(1.0, 5.0)])
+    st = Stt()
+    seg = SttSegment(start_sec=1.0, end_sec=5.0, text="Hello world.", language="en",
+                     avg_logprob=None, no_speech_prob=None, words=[])
+    state = stt_mod._Pass()
+    state.untimed.append(seg)
+    out = st._align_untimed(ctx, ctx.config.stt, ctx.audio, state)
+    assert [s.words for s in out] == [[]]
+    (w,) = [w for w in ctx.warnings if w.code == "STT_NO_WORD_TIMINGS"]
+    assert "RuntimeError on 1" in w.message
+    assert flaky_aligner.tries == 2  # on the CPU: once more after emptying the cache, no copy
 
 
 def test_missing_aligner_keeps_whisper_dtw_words_without_a_warning(fake_whisper):

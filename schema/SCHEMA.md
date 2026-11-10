@@ -368,9 +368,17 @@ picks its STT model by language; there is no file-level language and no sticky f
   Granite Speech 5.0 2B for en fr de es pt ja -> Qwen3-ASR 1.7B for 30 languages incl. ko zh
   -> Whisper large-v3 for anything), then the default Whisper model.
 - A piece's evidence is the overlap-weighted mean posterior of the language-ID windows
-  over it. A route takes the piece when its languages hold at least
+  over it (`stt.window_pooling` "geometric": their normalised geometric mean instead;
+  `stt.file_language_prior` > 0: multiplied by the file's mean posterior to that power). A
+  route takes the piece when its languages hold at least
   1 - `stt.max_unsupported_mass` (0.2) of that posterior; the piece goes to the first route
-  that takes it. The rule is deliberately asymmetric: Korean sent to a model without Korean
+  that takes it.
+- A chunk that only the catch-all Whisper takes gets a second opinion first
+  (`stt.whisper_route_check`, on): Whisper's language detection on it, multiplied with the
+  classifier's posterior and normalised, routes it again. The VoxLingua107 classifier
+  hears much far-field, telephone and accented English as Welsh, Latin or Swahili; Whisper
+  does not, so that speech goes back to the English tier, while speech both hear as
+  Swahili stays with Whisper. The rule is deliberately asymmetric: Korean sent to a model without Korean
   is lost, English sent to the next tier costs a little accuracy. Mixed Korean / English
   speech therefore goes to Qwen3-ASR, which has both.
 - A piece too short to classify takes the posterior of the same speaker's nearest
@@ -385,7 +393,16 @@ picks its STT model by language; there is no file-level language and no sticky f
   route that takes them (`BACKEND_FALLBACK`). Output order is by time.
 - The language is passed to the model only by routes with `force_language` (Whisper by
   default). Granite and Qwen3-ASR detect it themselves, which keeps code-switched speech
-  intact; Qwen3-ASR's reported language becomes the segment language.
+  intact; Qwen3-ASR's reported language becomes the segment language. Before a language
+  is forced on Whisper, Whisper's own detection on the chunk must give it at least
+  `stt.min_forced_language_prob` (0.1); otherwise the chunk is decoded in the language
+  Whisper detects (`STT_LANGUAGE_OVERRIDDEN`). The VoxLingua107 classifier sometimes hears
+  English as Welsh, Latin or Swahili, and Whisper forced to such a language translates.
+  When a Whisper chunk's posterior, or Whisper's own detection on it, gives a second
+  language at least `stt.rescore_language_mass` (0.1), the chunk is decoded in that language too and the
+  decoding with the higher mean token log-probability is kept (`STT_LANGUAGE_OVERRIDDEN`
+  when that is the second): Whisper's own detection also hears Welsh-accented English as
+  Welsh, and the English decoding of English is the more probable one.
 - Granite / Qwen3-ASR return text and token scores (`avg_logprob`), not timings. The Qwen3
   forced aligner (11 languages: zh en yue fr de it ja ko pt ru es) times the words; the text
   is then split into segments after sentence ends and at gaps of 1 s or more, like
@@ -499,7 +516,8 @@ interview).
 | `STT_EMPTY` | STT ran but produced no text |
 | `STT_UNTRANSCRIBED` | some speech regions got no transcript (spans given) |
 | `STT_LANGUAGE_REJECTED` | Whisper does not support the detected language; re-run with its own detection |
-| `STT_NO_WORD_TIMINGS` | text the forced aligner could not time and that has no timings of its own (Granite / Qwen3-ASR text, or Whisper's without alignment heads; aligner missing, or a language it lacks): those segments have no words |
+| `STT_LANGUAGE_OVERRIDDEN` | language ID's language for a chunk got less than `stt.min_forced_language_prob` in Whisper's own detection, so the chunk was decoded in the language Whisper detected; or the chunk was decoded in two candidate languages (`stt.rescore_language_mass`) and the second was the more probable (forcing a wrong language makes Whisper translate) |
+| `STT_NO_WORD_TIMINGS` | text the forced aligner could not time and that has no timings of its own (Granite / Qwen3-ASR text, or Whisper's without alignment heads; aligner missing, a language it lacks, or an alignment that failed again on retry and on the CPU, named in the message): those segments have no words |
 | `ALIGN_SPEAKER_AMBIGUOUS` | a segment without word timings has no dominant speaker |
 | `ALIGN_UNASSIGNED` | a segment overlaps no diarized speech |
 

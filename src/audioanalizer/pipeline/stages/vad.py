@@ -6,6 +6,8 @@ Backends (``config.vad.backend``):
   download). Imported and loaded lazily; if loading fails (package or torch missing,
   missing or corrupt weights file) we warn and fall back to ``energy``. Errors raised
   while the loaded model runs are not caught: they are bugs, not a missing model.
+  Stretches it calls silence (``vad.rescan_gap_sec`` or longer) get a second pass on
+  their own, which finds a quiet voice that follows a loud one.
 - ``energy``: model-free frame-energy detector with an adaptive threshold and
   hysteresis. Always available; this is what tests and ``Config.model_free()`` use.
 """
@@ -108,22 +110,46 @@ def silero_regions(audio: np.ndarray, sr: int, cfg: VadConfig, model: Any) -> li
         sr = _SILERO_SR
 
     wav = torch.from_numpy(np.ascontiguousarray(audio, dtype=np.float32))
-    stamps = get_speech_timestamps(
-        wav,
-        model,
-        threshold=cfg.threshold,
-        sampling_rate=sr,
-        min_speech_duration_ms=cfg.min_speech_ms,
-        min_silence_duration_ms=cfg.min_silence_ms,
-        speech_pad_ms=cfg.speech_pad_ms,
-        return_seconds=False,
-    )
+    options = {
+        "threshold": cfg.threshold,
+        "sampling_rate": sr,
+        "min_speech_duration_ms": cfg.min_speech_ms,
+        "min_silence_duration_ms": cfg.min_silence_ms,
+        "speech_pad_ms": cfg.speech_pad_ms,
+        "return_seconds": False,
+    }
+    spans = [(s["start"], s["end"]) for s in get_speech_timestamps(wav, model, **options)]
+    if cfg.rescan_gap_sec > 0:
+        spans = sorted(spans + _rescan_gaps(wav, model, spans, round(cfg.rescan_gap_sec * sr),
+                                            options))
     duration = len(audio) / sr
     return [
-        SpeechRegion(start_sec=max(0.0, s["start"] / sr), end_sec=min(duration, s["end"] / sr))
-        for s in stamps
-        if s["end"] > s["start"]
+        SpeechRegion(start_sec=max(0.0, s / sr), end_sec=min(duration, e / sr))
+        for s, e in spans
+        if e > s
     ]
+
+
+def _rescan_gaps(wav: Any, model: Any, spans: list[tuple[int, int]], min_gap: int,
+                 options: dict) -> list[tuple[int, int]]:
+    """Speech in the stretches the first pass left out, at least ``min_gap`` samples long,
+    each run through the model on its own (sample spans in the whole file).
+
+    Silero carries its recurrent state through the whole file, and after loud speech it
+    can stay deaf to a voice 40 dB quieter (a participant far from the microphone): a
+    FLEURS recording at -64 dBFS is 12 s of speech on its own and 0 s after a loud one.
+    ``get_speech_timestamps`` resets the state on every call, so each stretch is heard
+    fresh; what it finds stays inside the stretch.
+    """
+    from silero_vad import get_speech_timestamps
+
+    edges = [0] + [x for s, e in sorted(spans) for x in (s, e)] + [len(wav)]
+    found: list[tuple[int, int]] = []
+    for a, b in zip(edges[::2], edges[1::2], strict=True):
+        if b - a >= min_gap:
+            found.extend((a + s["start"], a + s["end"])
+                         for s in get_speech_timestamps(wav[a:b], model, **options))
+    return found
 
 
 # ---------------------------------------------------------------------- energy VAD

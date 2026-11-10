@@ -46,6 +46,7 @@ core + `ml` + fugashi, none in violation; `certifi` and `tqdm` are the only tole
 | fugashi | MIT AND BSD-3-Clause (MeCab) | Japanese words (`cjk`) |
 | unidic-lite | MIT (UniDic data BSD-3-Clause) | Japanese dictionary (`cjk`) |
 | jieba | MIT | Chinese words (`cjk`) |
+| pyarrow | Apache-2.0 | benchmark test sets in bench/ (`bench`, not used by the analyzer) |
 
 pyannote.audio 4 also pulls in torchcodec (BSD-3-Clause), pyannoteai-sdk (MIT) and the
 OpenTelemetry SDK (Apache-2.0; telemetry is switched off by `Config.apply_env`).

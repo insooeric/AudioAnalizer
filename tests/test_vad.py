@@ -152,10 +152,12 @@ def _install_fake_silero(monkeypatch, *, load=None, stamps=None, error=None):
             raise error
         calls.update(sampling_rate=sampling_rate, n_samples=len(wav),
                      return_seconds=return_seconds)
+        calls.setdefault("lengths", []).append(len(wav))
+        found = stamps(wav) if callable(stamps) else stamps
         if return_seconds:
             return [{k: round(v / sampling_rate, time_resolution) for k, v in s.items()}
-                    for s in stamps]
-        return [dict(s) for s in stamps]
+                    for s in found]
+        return [dict(s) for s in found]
 
     silero = types.ModuleType("silero_vad")
     silero.load_silero_vad = load_silero_vad
@@ -216,6 +218,45 @@ def test_silero_missing_package_falls_back_to_energy(monkeypatch):
     Vad()(ctx)
     assert ctx.pipeline_info.vad.name == "energy-vad"
     assert [w for w in ctx.warnings if w.code == "BACKEND_FALLBACK"]
+
+
+def _stateful_silero(audio_len):
+    """Like Silero after loud speech: on the whole file it hears only the loud voice
+    (0-2 s); run on a stretch of its own, it also hears the quiet one (6-8 s)."""
+    loud = {"start": 0, "end": 2 * SR}
+    quiet = {"start": 6 * SR, "end": 8 * SR}
+
+    def stamps(wav):
+        if len(wav) == audio_len:
+            return [loud]
+        offset = audio_len - len(wav)  # the stretch runs from `offset` to the end
+        return [{"start": quiet["start"] - offset, "end": quiet["end"] - offset}]
+
+    return stamps
+
+
+def test_silero_second_pass_finds_a_quiet_voice_after_a_loud_one(monkeypatch):
+    audio = np.zeros(10 * SR, dtype=np.float32)
+    calls = _install_fake_silero(monkeypatch, stamps=_stateful_silero(len(audio)))
+    ctx = _ctx(audio, backend="silero")
+    ctx.config.vad.rescan_gap_sec = 2.0
+    Vad()(ctx)
+    assert _spans(ctx.speech_regions) == [(0.0, 2.0), (6.0, 8.0)]
+    assert calls["lengths"] == [10 * SR, 8 * SR]  # the whole file, then the 2-10 s gap
+
+
+def test_silero_second_pass_skips_short_gaps_and_is_off_at_zero(monkeypatch):
+    audio = np.zeros(10 * SR, dtype=np.float32)
+    calls = _install_fake_silero(monkeypatch, stamps=_stateful_silero(len(audio)))
+    ctx = _ctx(audio, backend="silero")
+    ctx.config.vad.rescan_gap_sec = 8.5  # longer than the only gap (8 s)
+    Vad()(ctx)
+    assert _spans(ctx.speech_regions) == [(0.0, 2.0)]
+    assert calls["lengths"] == [10 * SR]
+    ctx.config.vad.rescan_gap_sec = 0.0
+    calls["lengths"].clear()
+    Vad()(ctx)
+    assert calls["lengths"] == [10 * SR]
 
 
 def test_silero_inference_errors_are_not_swallowed(monkeypatch):

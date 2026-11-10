@@ -8,7 +8,13 @@ Coverage, routing and language are separate decisions:
   be is reported with its times (STT_UNTRANSCRIBED).
 - Routing: each piece of speech (a region, or part of a long one) is scored by the
   language-ID posteriors of the windows over it (``ctx.language_windows``, overlap-weighted,
-  no smoothing). A route *takes* a piece when its languages hold at least
+  no smoothing; pooled by ``stt.window_pooling``: their mean, or their normalised geometric
+  mean, which damps a language only one window gives). With ``stt.file_language_prior``
+  > 0 the piece's posterior is multiplied by the whole file's mean posterior to that
+  power: a language the file speaks elsewhere keeps its weight, a stray guess the file
+  shows nowhere else (the classifier's Welsh on English) loses it. A chunk that only the
+  catch-all Whisper takes is checked first (``stt.whisper_route_check``): Whisper's own
+  language detection on it, multiplied with the classifier's posterior, routes it again. A route *takes* a piece when its languages hold at least
   ``1 - stt.max_unsupported_mass`` of that posterior; the piece goes to the first route that
   takes it. Routes, in order: ``per_language_models`` entries, then the backend's models
   (``tiered``: ``stt.tiers``, by default IBM Granite Speech -> Qwen3-ASR -> Whisper), then the
@@ -31,6 +37,13 @@ Coverage, routing and language are separate decisions:
   speech intact. For forcing routes a chunk never spans a language switch LID found. A
   language Whisper has no token for (VoxLingua107's sco, ceb, war ...) is detected, not
   forced; one Whisper rejects anyway is retried with detection (STT_LANGUAGE_REJECTED).
+  Before a language is forced on Whisper, Whisper's own detection on the chunk must give it
+  at least ``stt.min_forced_language_prob``; else the chunk is decoded in the detected
+  language (STT_LANGUAGE_OVERRIDDEN): a wrongly forced language makes Whisper translate.
+  When the chunk's posterior (or Whisper's own detection on it) gives a second language
+  at least ``stt.rescore_language_mass``, Whisper decodes it in that language too and the more probable decoding (mean token
+  log-probability) is kept: both detectors can hear Welsh-accented English as Welsh, and
+  the English decoding of English is more probable than its Welsh translation.
 
 Backends (``stt_models``, all on Hugging Face transformers, weights from the HF cache
 ``models_dir/hub``, local files only when ``config.offline``: nothing is downloaded at
@@ -49,8 +62,9 @@ runtime):
   and long gaps, like the speech-LLM text below.
 - ``granite`` / ``qwen3-asr``: speech-LLM ASR returning text, the language (Qwen3-ASR) and
   token scores; words are timed afterwards by the forced aligner (``stt.aligner``),
-  without per-word confidence. Text the aligner cannot time keeps ``words=[]``
-  (STT_NO_WORD_TIMINGS).
+  without per-word confidence. An alignment that raises (CUDA out of memory on a small
+  GPU) is retried once, then by a CPU copy of the aligner. Text the aligner still cannot
+  time keeps ``words=[]`` (STT_NO_WORD_TIMINGS, naming what it raised).
 - ``none``: no transcript (acoustic tier only), STT_SKIPPED warning.
 
 A chunk whose model fails on it (CUDA out of memory, a model error) or whose output looks
@@ -108,6 +122,9 @@ _QUIET_FRAME_SEC = 0.02
 # An unclassified piece takes the posterior of the same speaker's nearest classified piece
 # when that lies within this many seconds; else that of the nearest classified piece.
 _FILL_SAME_SPEAKER_SEC = 60.0
+# Geometric window pooling: a language a window does not list (LanguageWindow drops
+# entries under 0.001) counts as this there.
+_POOL_FLOOR = 1e-4
 # Whisper language-detection probabilities below this are dropped from a chunk's posterior.
 _DETECTION_FLOOR = 1e-3
 
@@ -208,6 +225,8 @@ class Chunk:
     route: Route | None = None
     # overlap-weighted language posterior of its pieces (own or inherited); None: no evidence
     posterior: dict[str, float] | None = None
+    # Whisper's own language detection on it, when the route check ran one
+    heard: dict[str, float] | None = None
     _post_sec: float = 0.0  # seconds of evidence behind `posterior`
 
     def add_evidence(self, posterior: dict[str, float] | None, sec: float) -> None:
@@ -258,6 +277,8 @@ class _Pass:
     # chunk text for the forced aligner: speech-LLM text (no words) and Whisper text in the
     # aligner's languages (its DTW words kept as the fallback)
     untimed: list[SttSegment] = field(default_factory=list)
+    # chunks Whisper's language detection moved off the catch-all route: (start, end, route)
+    rerouted: list[tuple[float, float, str]] = field(default_factory=list)
 
 
 class Stt:
@@ -284,12 +305,15 @@ class Stt:
             ctx.speech_regions, spans, audio, _STT_SR, cfg.max_chunk_sec,
             windows=ctx.language_windows, routes=routes,
             max_unsupported_mass=cfg.max_unsupported_mass, diar=ctx.diar_segments,
+            pooling=cfg.window_pooling, file_prior=cfg.file_language_prior,
         )
 
         state = _Pass()
         if any(r.languages is not None for r in routes):
-            self._detect_unknown(ctx, cfg, [c for c in chunks if c.posterior is None], audio,
-                                 routes, state)
+            unknown = [c for c in chunks if c.posterior is None]
+            check = [c for c in chunks if c.posterior is not None and _catch_all(c, routes)
+                     ] if cfg.whisper_route_check and cfg.backend == "tiered" else []
+            self._detect_unknown(ctx, cfg, unknown, audio, routes, state, check=check)
         segments = self._run_routes(ctx, cfg, chunks, routes, audio, state)
         segments.extend(self._align_untimed(ctx, cfg, audio, state))
         segments.sort(key=lambda s: (s.start_sec, s.end_sec))
@@ -423,11 +447,16 @@ class Stt:
 
     def _detect_unknown(
         self, ctx: Context, cfg: SttConfig, chunks: list[Chunk], audio: np.ndarray,
-        routes: list[Route], state: _Pass,
+        routes: list[Route], state: _Pass, *, check: list[Chunk] | tuple[()] = (),
     ) -> None:
         """Score chunks without language evidence by Whisper's language detection (the
-        probability of every language token), so they reach the route for their language."""
-        if not chunks:
+        probability of every language token), so they reach the route for their language.
+
+        `check`: chunks with language-ID evidence that only the catch-all Whisper route
+        takes. Their posterior becomes the normalised product of the classifier's and
+        Whisper's detection (two independent opinions), which routes them again: English the
+        classifier took for Welsh reaches the English tier, Swahili both hear stays."""
+        if not chunks and not check:
             return
         whisper_route = Route("whisper", cfg.model)
         model = self._model(ctx, cfg, whisper_route, state)
@@ -453,6 +482,24 @@ class Stt:
             state.detector = state.detector or cfg.model
             if float(prob) >= ctx.config.language_id.min_confidence and chunk.language is None:
                 chunk.language = top  # Whisper need not detect it a second time
+        for chunk in check:
+            clip = _clip(audio, chunk.start_sec, chunk.end_sec)
+            try:
+                lang, prob, probs = model.detect_language(clip, _STT_SR)
+            except Exception:  # noqa: BLE001 - CUDA OOM, odd input: the route stands
+                _empty_cuda_cache()
+                continue
+            heard: dict[str, float] = {}
+            for code, p in probs or [(lang, prob)]:
+                c = canonical_lang(str(code))
+                heard[c] = heard.get(c, 0.0) + float(p)
+            assert chunk.posterior is not None
+            chunk.heard = heard
+            chunk.posterior = combine_opinions(chunk.posterior, heard)
+            route = next(r for r in routes if r.takes(chunk.posterior, cfg.max_unsupported_mass))
+            if route != chunk.route:
+                state.rerouted.append((chunk.start_sec, chunk.end_sec, route.label))
+                chunk.route = route
         model = None  # the last reference to it: _release must be able to free it
         if cfg.unload_between_tiers:  # reloaded later only if a chunk is routed to Whisper
             self._release(whisper_route)
@@ -464,6 +511,18 @@ class Stt:
     ) -> list[SttSegment]:
         cfg = ctx.config.stt
         language = whisper_language(chunk.language) if route.force_language else None
+        overridden = False
+        if language is not None and cfg.min_forced_language_prob > 0:
+            veto = forced_language_veto(model, clip, language, cfg.min_forced_language_prob)
+            if veto is not None:
+                top, p_top, p_forced = veto
+                ctx.warn(
+                    "STT_LANGUAGE_OVERRIDDEN",
+                    f"stt: language ID gave {language!r} but {route.model!r} detects {top!r} "
+                    f"({p_top:.2f}; {language!r} {p_forced:.3f}); decoded as {top!r}",
+                    chunk.start_sec, chunk.end_sec,
+                )
+                language, overridden = top, True
         try:
             out = _whisper_decode(model, clip, language, cfg)
         except ValueError as exc:
@@ -476,8 +535,31 @@ class Stt:
             )
             language = None
             out = _whisper_decode(model, clip, None, cfg)
+        decoded = language or (str(out.language) if out.language else None)
+        # the second language of the combined posterior, else of Whisper's own detection:
+        # the product of two detectors that both lean Welsh can leave English under 3 %
+        # where Whisper alone still gives it 24 %
+        alt = (alternative_language(chunk.posterior, decoded, cfg.rescore_language_mass)
+               or alternative_language(chunk.heard, decoded, cfg.rescore_language_mass))
+        if alt is not None and out.avg_logprob is not None:
+            try:
+                other = _whisper_decode(model, clip, alt, cfg)
+            except ValueError:  # no token for it after all: the first decoding stands
+                other = None
+            if (other is not None and other.text.strip() and other.avg_logprob is not None
+                    and other.avg_logprob > out.avg_logprob):
+                ctx.warn(
+                    "STT_LANGUAGE_OVERRIDDEN",
+                    f"stt: {route.model!r} decoded the chunk as {decoded!r} and as {alt!r}; "
+                    f"kept {alt!r} (mean log-probability {other.avg_logprob:.2f} against "
+                    f"{out.avg_logprob:.2f})",
+                    chunk.start_sec, chunk.end_sec,
+                )
+                out, language, overridden = other, alt, True
 
         seg_lang = chunk.language or "und"
+        if overridden and out.language:
+            seg_lang = canonical_lang(str(out.language))
         if language is None and out.language:
             seg_lang = canonical_lang(str(out.language))
             prob = out.language_probability
@@ -542,6 +624,7 @@ class Stt:
                 reason = f"aligner {cfg.aligner_model!r} unavailable ({type(exc).__name__}: {exc})"
         out: list[SttSegment] = []
         untimed: list[SttSegment] = []
+        failed: dict[str, int] = {}  # what the aligner raised -> segments it left untimed
         for seg in state.untimed:
             timed = None
             if aligner is not None and seg.language in M.ALIGNER_LANGUAGES:
@@ -549,11 +632,7 @@ class Stt:
                 # the text to cut the raw tokens
                 text = unicodedata.normalize("NFC", seg.text)
                 clip = _clip(audio, seg.start_sec, seg.end_sec)
-                try:
-                    spans = aligner.align(clip, _STT_SR, text, seg.language)
-                except Exception:  # noqa: BLE001 - CUDA OOM, odd text: this segment untimed
-                    _empty_cuda_cache()
-                    spans = None
+                spans = self._align_one(ctx, cfg, aligner, clip, text, seg.language, failed)
                 words = M.words_from_alignment(text, spans, seg.start_sec) if spans else []
                 if words:
                     carry_confidence(seg.words, words)
@@ -577,12 +656,46 @@ class Stt:
             why = reason if not loaded else (
                 f"aligner {cfg.aligner_model!r} does not cover or could not align them"
             )
+            if failed:
+                why += "; it raised " + ", ".join(f"{k} on {n}" for k, n in sorted(failed.items()))
             ctx.warn(
                 "STT_NO_WORD_TIMINGS",
                 f"stt: {len(untimed)} segment(s) in {', '.join(langs)} have no word timings "
                 f"({why}); word-based delivery metrics skip them",
             )
         return out
+
+    def _align_one(
+        self, ctx: Context, cfg: SttConfig, aligner, clip: np.ndarray, text: str,
+        language: str, failed: dict[str, int],
+    ) -> list[dict] | None:
+        """The aligner's word items for one segment. A failure (on a 6 GB GPU mostly CUDA
+        running out of memory next to the ASR models' leftovers) is retried after emptying
+        the CUDA cache, then, on a GPU, by a copy of the aligner on the CPU (loaded on first
+        need, about 10 s per 30 s chunk). None, counted in `failed`, if all of them fail."""
+        tries = [aligner, aligner]
+        if str(ctx.device).startswith("cuda"):
+            tries.append(None)  # the CPU copy
+        error = "load error"
+        for model in tries:
+            if model is None:
+                key = ("aligner", cfg.aligner_model, "cpu")
+                try:
+                    if key not in self._models:
+                        self._models[key] = M.QwenAligner.load(
+                            cfg.aligner_model, device="cpu",
+                            cache_dir=ctx.config.models_dir / "hub", offline=ctx.config.offline,
+                        )
+                except _LOAD_ERRORS:
+                    break
+                model = self._models[key]
+            try:
+                return model.align(clip, _STT_SR, text, language)
+            except Exception as exc:  # noqa: BLE001 - CUDA OOM, odd text: next try
+                error = type(exc).__name__
+                _empty_cuda_cache()
+        failed[error] = failed.get(error, 0) + 1
+        return None
 
     # -------------------------------------------------------------- reporting
 
@@ -669,6 +782,8 @@ def plan_chunks(
     routes: list[Route] | None = None,
     max_unsupported_mass: float = 0.2,
     diar: list[DiarSegment] | tuple[()] = (),
+    pooling: str = "mean",
+    file_prior: float = 0.0,
 ) -> list[Chunk]:
     """Every speech region, in chunks of at most `max_chunk_sec`, each for one route.
 
@@ -685,11 +800,14 @@ def plan_chunks(
     )
     routes = routes or [Route("whisper", "")]
     ends = [w.end_sec for w in windows]
+    prior = file_posterior(windows) if file_prior > 0 else None
     pieces: list[_Piece] = []
     for start, end in merged:
         for ps, pe in split_long_region(start, end, audio, sr, max_chunk_sec):
             lang = span_language(ps, pe, spans)
-            post = piece_posterior(ps, pe, windows, ends)
+            post = piece_posterior(ps, pe, windows, ends, pooling=pooling)
+            if post is not None and prior:
+                post = with_prior(post, prior, file_prior)
             pieces.append(_Piece(ps, pe, lang, post, post is not None, _speaker_at(ps, pe, diar)))
     _inherit_posteriors(pieces)
     for p in pieces:
@@ -724,10 +842,18 @@ def _languages_agree(chunk: Chunk, piece: _Piece) -> bool:
 
 
 def piece_posterior(
-    start: float, end: float, windows, ends: list[float] | None = None
+    start: float, end: float, windows, ends: list[float] | None = None, *,
+    pooling: str = "mean",
 ) -> dict[str, float] | None:
-    """Overlap-weighted mean posterior of the LID windows over [start, end); None when no
-    window overlaps it. `windows` are in time order and do not overlap each other."""
+    """The language posterior of [start, end) from the LID windows over it, weighted by
+    overlap; None when no window overlaps it. `windows` are in time order and do not
+    overlap each other.
+
+    pooling "mean": the weighted mean of the window posteriors. "geometric": their
+    weighted geometric mean, normalised (a language missing from a window counts as
+    ``_POOL_FLOOR`` there): a language every window gives adds up, one that a single window
+    gives is damped, so a classifier's scattered guesses (Welsh in one window, Latin in
+    the next) do not add up to an "unsupported" share the way they do in a mean."""
     if not windows:
         return None
     ends = ends if ends is not None else [w.end_sec for w in windows]
@@ -744,7 +870,64 @@ def piece_posterior(
             acc[lang] = acc.get(lang, 0.0) + ov * p
     if total <= 0:
         return None
+    if pooling == "geometric":
+        return _geometric_pool(start, end, windows, ends, set(acc))
     return {k: v / total for k, v in acc.items()}
+
+
+def _catch_all(chunk: Chunk, routes: list[Route]) -> bool:
+    """Whether `chunk` is planned for the last route, the default Whisper that takes any
+    language (not a per-language model or a tier chosen for its languages)."""
+    return chunk.route is routes[-1] or chunk.route == routes[-1]
+
+
+def combine_opinions(a: dict[str, float], b: dict[str, float]) -> dict[str, float]:
+    """Normalised product of two language posteriors over the languages either names (a
+    language one of them leaves out counts as ``_POOL_FLOOR`` there)."""
+    langs = set(a) | set(b)
+    raw = {k: max(a.get(k, 0.0), _POOL_FLOOR) * max(b.get(k, 0.0), _POOL_FLOOR) for k in langs}
+    z = sum(raw.values())
+    return {k: v / z for k, v in raw.items() if v / z >= _DETECTION_FLOOR}
+
+
+def file_posterior(windows) -> dict[str, float]:
+    """The time-weighted mean posterior of every LID window of the file."""
+    acc: dict[str, float] = {}
+    total = sum(w.end_sec - w.start_sec for w in windows)
+    for w in windows:
+        for lang, p in w.posterior.items():
+            acc[lang] = acc.get(lang, 0.0) + (w.end_sec - w.start_sec) * p
+    return {k: v / total for k, v in acc.items()} if total > 0 else {}
+
+
+def with_prior(post: dict[str, float], prior: dict[str, float], power: float) -> dict[str, float]:
+    """`post` times prior ** power per language, rescaled to the mass `post` had (so the
+    share it leaves unknown stays unknown). A language the file shows nowhere else counts
+    as having ``_POOL_FLOOR`` of it."""
+    raw = {k: v * max(prior.get(k, 0.0), _POOL_FLOOR) ** power for k, v in post.items()}
+    z = sum(raw.values())
+    if z <= 0:
+        return post
+    mass = sum(post.values())
+    return {k: v * mass / z for k, v in raw.items()}
+
+
+def _geometric_pool(start, end, windows, ends, langs: set[str]) -> dict[str, float]:
+    logp = dict.fromkeys(langs, 0.0)
+    total = 0.0
+    for w in windows[bisect.bisect_right(ends, start) :]:
+        if w.start_sec >= end:
+            break
+        ov = min(end, w.end_sec) - max(start, w.start_sec)
+        if ov <= 0:
+            continue
+        total += ov
+        for lang in langs:
+            logp[lang] += ov * np.log(max(w.posterior.get(lang, 0.0), _POOL_FLOOR))
+    top = max(logp.values())
+    raw = {lang: float(np.exp((v - top) / total)) for lang, v in logp.items()}
+    z = sum(raw.values())
+    return {lang: v / z for lang, v in raw.items()}
 
 
 def _speaker_at(start: float, end: float, diar) -> str | None:
@@ -880,6 +1063,41 @@ def whisper_language(lang: str | None) -> str | None:
     code = canonical_lang(lang)
     code = _CANONICAL_TO_WHISPER.get(code, code)
     return code if code in _WHISPER_LANGS else None
+
+
+def forced_language_veto(
+    model, clip: np.ndarray, language: str, min_prob: float
+) -> tuple[str, float, float] | None:
+    """Whisper's own detection on `clip` against the Whisper language code to be forced:
+    (detected code, its probability, the forced code's probability) when the forced one
+    has less than `min_prob` and the detection is another language Whisper has; None when
+    the forced language stands (also when detection fails: language ID's answer is kept)."""
+    try:
+        top, p_top, ranked = model.detect_language(clip, _STT_SR)
+    except Exception:  # noqa: BLE001 - CUDA OOM, odd input: keep the forced language
+        _empty_cuda_cache()
+        return None
+    probs = {str(code): float(p) for code, p in ranked or [(top, p_top)]}
+    p_forced = probs.get(language, 0.0)
+    if p_forced >= min_prob or str(top) == language or str(top) not in _WHISPER_LANGS:
+        return None
+    return str(top), float(p_top), p_forced
+
+
+def alternative_language(
+    posterior: dict[str, float] | None, decoded: str | None, min_mass: float
+) -> str | None:
+    """Whisper's code for the most probable language of `posterior` other than `decoded`
+    (a Whisper or canonical code), when it has at least `min_mass` and Whisper has a token
+    for it; None otherwise (also for no posterior, or `min_mass` 0)."""
+    if not posterior or min_mass <= 0:
+        return None
+    skip = canonical_lang(decoded) if decoded else None
+    rest = [(p, k) for k, p in posterior.items() if canonical_lang(k) != skip]
+    if not rest:
+        return None
+    p, k = max(rest)
+    return whisper_language(k) if p >= min_mass else None
 
 
 def _top_language(posterior: dict[str, float] | None) -> str | None:
