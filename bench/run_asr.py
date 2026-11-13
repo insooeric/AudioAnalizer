@@ -11,8 +11,15 @@ Datasets (see bench/README.md for where they come from):
                          parquet under <data>/esb/<config>/)
   fleurs:<lang_dir>      FLEURS test (<data>/fleurs/data/<lang>/test.tsv, audio in
                          <data>/fleurs/<lang>_test/)
+  voxpopuli:<lang>       VoxPopuli test in de / es / fr / it (facebook/voxpopuli parquet
+                         under <data>/voxpopuli/<lang>/); English is esb:voxpopuli:test
+  mix:<lang_dir>+<set>   FLEURS <lang_dir> and another set alternating, one utterance each
+                         (<set> a mix too: mix:ko_kr+mix:ja_jp+esb:voxpopuli:test)
+                         (--limit of each), in the same sessions: the language switches
+                         every utterance. Each record keeps its own language, so
+                         score_asr.py --language scores either side.
 Engines:
-  pipeline   the default config (Granite Speech -> Qwen3-ASR -> Whisper by language)
+  pipeline   the default config (Granite Speech / Qwen3-ASR / Whisper by language)
   whisper    Whisper large-v3 alone (stt.backend whisper): the anchor that ties these
              numbers to published Whisper results on the same sets
 Options --noise / --snr mix noise into every utterance first (bench/noise.py).
@@ -78,6 +85,58 @@ def load_esb(root: Path, config: str, split: str, limit: int | None, seed: int):
         for row in rows:
             rec = table.slice(row, 1).to_pylist()[0]
             yield rec["id"], "en", rec["text"], _decode_bytes(rec["audio"]["bytes"])
+
+
+def load_voxpopuli(root: Path, lang: str, limit: int | None, seed: int):
+    """(id, language, reference, audio) of a random sample of a VoxPopuli test set. The
+    reference is the raw transcript (cased, punctuated, digits as written), scored after the
+    same basic rules as FLEURS; utterances without one are skipped."""
+    import pyarrow.parquet as pq
+
+    files = sorted((root / "voxpopuli" / lang).glob("test-*.parquet"))
+    if not files:
+        raise SystemExit(f"no {lang}/test-*.parquet under {root / 'voxpopuli'}")
+    index = []
+    for fi, f in enumerate(files):
+        texts = pq.ParquetFile(f).read(columns=["raw_text"]).column("raw_text").to_pylist()
+        index.extend((fi, row) for row, text in enumerate(texts) if text and text.strip())
+    picks = _sample(len(index), limit, seed)
+    print(f"voxpopuli {lang}: {len(picks)} of {len(index)} utterances", flush=True)
+    by_file: dict[int, list[int]] = {}
+    for p in picks:
+        by_file.setdefault(index[p][0], []).append(index[p][1])
+    for fi, rows in sorted(by_file.items()):
+        table = pq.ParquetFile(files[fi]).read(columns=["audio_id", "raw_text", "audio"])
+        for row in rows:
+            rec = table.slice(row, 1).to_pylist()[0]
+            yield rec["audio_id"], lang, rec["raw_text"], _decode_bytes(rec["audio"]["bytes"])
+
+
+def load_items(spec: str, data: Path, limit: int | None, seed: int,
+               mix: tuple[int, int] = (1, 1)) -> tuple[list, dict[str, str]]:
+    """The utterances of dataset `spec` as (id, session language, reference, audio), and
+    the language of each utterance whose session language is not its own ("mix")."""
+    kind, _, rest = spec.partition(":")
+    if kind == "esb":
+        config, _, split = rest.partition(":")
+        return list(load_esb(data, config, split or "test", limit, seed)), {}
+    if kind == "fleurs":
+        return list(load_fleurs(data, rest, limit, seed)), {}
+    if kind == "voxpopuli":
+        return list(load_voxpopuli(data, rest, limit, seed)), {}
+    if kind == "mix":
+        a, _, b = rest.partition("+")
+        na, nb = mix  # na of the first, then nb of the second, repeated
+        xs, _ = load_items(f"fleurs:{a}", data, limit * na if limit else None, seed)
+        # the second set can be a mix itself: three languages in one session
+        ys, inner = load_items(b, data, limit * nb if limit else None, seed)
+        items, langs = [], {}
+        for k in range(min(len(xs) // na, len(ys) // nb)):
+            for it in xs[k * na : (k + 1) * na] + ys[k * nb : (k + 1) * nb]:
+                items.append((it[0], "mix", it[2], it[3]))  # one session language: kept together
+                langs[it[0]] = inner.get(it[0], it[1])
+        return items, langs
+    raise SystemExit(f"unknown dataset {spec!r}")
 
 
 def load_fleurs(root: Path, lang_dir: str, limit: int | None, seed: int):
@@ -167,6 +226,24 @@ def assign(segments, spans: list[tuple[float, float]]) -> list[list[tuple[str, s
     return out
 
 
+def dump_session(path: Path, k: int, group, spans, ctx: Context) -> None:
+    """Append session `k`'s utterance spans, STT segments and timed warnings to `path`."""
+    rec = {
+        "session": k,
+        "utterances": [{"id": g[0], "start": round(s, 2), "end": round(e, 2)}
+                       for g, (s, e) in zip(group, spans, strict=True)],
+        "segments": [{"start": round(sg.start_sec, 2), "end": round(sg.end_sec, 2),
+                      "model": sg.model, "language": sg.language, "text": sg.text,
+                      "words": [[w.text, round(w.start_sec, 2), round(w.end_sec, 2)]
+                                for w in sg.words]}
+                     for sg in sorted(ctx.stt_segments, key=lambda sg: sg.start_sec)],
+        "warnings": [{"code": w.code, "start": w.start_sec, "end": w.end_sec,
+                      "message": w.message} for w in ctx.warnings],
+    }
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     from audioanalizer.cli import _quiet_libraries
 
@@ -185,16 +262,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--snr", type=float, default=10.0, help="dB, with --noise")
     ap.add_argument("--config", type=Path, default=None,
                     help="analyzer config YAML to run instead of the defaults (e.g. other tiers)")
+    ap.add_argument("--dump", type=Path, default=None,
+                    help="JSONL of each session's utterance spans, STT segments (model, "
+                         "language, timed words) and timed warnings, to see why an utterance "
+                         "came out wrong")
     args = ap.parse_args(argv)
 
-    kind, _, rest = args.dataset.partition(":")
-    if kind == "esb":
-        config, _, split = rest.partition(":")
-        items = load_esb(args.data, config, split or "test", args.limit, args.seed)
-    elif kind == "fleurs":
-        items = load_fleurs(args.data, rest, args.limit, args.seed)
-    else:
-        raise SystemExit(f"unknown dataset {args.dataset!r}")
+    items, langs = load_items(args.dataset, args.data, args.limit, args.seed)
     if args.noise:
         sys.path.insert(0, str(Path(__file__).parent))
         from noise import add_noise
@@ -232,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
                 if uid in done:
                     continue
                 rec = {
-                    "id": uid, "language": lang, "duration_sec": round(e - s, 3),
+                    "id": uid, "language": langs.get(uid, lang), "duration_sec": round(e - s, 3),
                     "reference": ref, "hypothesis": " ".join(text for text, _ in got),
                     "models": sorted({m for _, m in got if m}), "session": k,
                     "session_warnings": warnings, "error": err,
@@ -240,11 +314,16 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 out.write(json.dumps(rec, ensure_ascii=False) + "\n")
             out.flush()
+            if args.dump is not None:
+                dump_session(args.dump, k, group, spans, ctx)
             n += len(group)
             audio_sec += speech
             el = time.perf_counter() - t0
             print(f"session {k}: {len(group)} utterances, {speech / 60:.1f} min in {sec:.0f} s; "
                   f"total {n}, RTFx {audio_sec / el:.1f}" + (f"; {err}" if err else ""), flush=True)
+            for w in ctx.warnings:  # the reasons behind a lost chunk, for the log
+                if w.code in ("BACKEND_FALLBACK", "STT_UNTRANSCRIBED"):
+                    print(f"  {w.code}: {w.message[:300]}", flush=True)
     el = time.perf_counter() - t0
     print(f"finished {n} in {el:.0f} s, RTFx {audio_sec / max(el, 1e-9):.1f}", flush=True)
     return 0

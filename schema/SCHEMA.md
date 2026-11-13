@@ -364,9 +364,21 @@ can come out as two speakers there; pyannote does not have this weakness.
 Every piece of speech (a speech region, or part of one longer than `stt.max_chunk_sec`)
 picks its STT model by language; there is no file-level language and no sticky fallback.
 
-- Routes, best first: `stt.per_language_models` entries, then `stt.tiers` (default: IBM
-  Granite Speech 5.0 2B for en fr de es pt ja -> Qwen3-ASR 1.7B for 30 languages incl. ko zh
-  -> Whisper large-v3 for anything), then the default Whisper model.
+- Routes, best first: `stt.per_language_models` entries, then `stt.tiers`, then the
+  default Whisper model. Default tiers: Whisper large-v3 for es de it ja -> Qwen3-ASR 1.7B
+  for pt -> IBM Granite Speech 5.0 2B for en fr de es pt ja -> Qwen3-ASR 1.7B for its 30
+  languages incl. ko zh -> Whisper for anything. Whisper is the model measured best on
+  Spanish, German, Italian and Japanese (Italian since sparse chunks are decoded again:
+  before, Whisper skipped whole sentences of parliament speech; German since short
+  misplaced pieces take their span's language and sentences skipped beside well-decoded
+  speech are decoded again; Japanese since 650 FLEURS utterances showed the speech LLMs
+  writing a sentence read twice in a row once, Whisper ahead even with their chunks
+  decoded again), Qwen3-ASR on Portuguese (level with Whisper on read speech; Whisper
+  dropped whole utterances in speech mixed with English). Because a route needs 80 % of a
+  piece's posterior on its languages, only speech clearly in Spanish, German, Italian,
+  Japanese or Portuguese goes to those tiers; mixed Spanish, German, Portuguese or
+  Japanese with English stays with Granite, mixed Italian and English goes to Qwen3-ASR.
+  The two Qwen3-ASR tiers share one loaded model, and the two Whisper tiers one Whisper.
 - A piece's evidence is the overlap-weighted mean posterior of the language-ID windows
   over it (`stt.window_pooling` "geometric": their normalised geometric mean instead;
   `stt.file_language_prior` > 0: multiplied by the file's mean posterior to that power). A
@@ -389,11 +401,19 @@ picks its STT model by language; there is no file-level language and no sticky f
   en -> ko -> en runs Granite -> Qwen3-ASR -> Granite: the router leaves a model at each
   switch and comes back at the next.
 - Execution is grouped by model (one model in GPU memory at a time,
-  `stt.unload_between_tiers`); a model that cannot be loaded hands its chunks to the next
-  route that takes them (`BACKEND_FALLBACK`). Output order is by time.
+  `stt.unload_between_tiers`; two routes of one model, such as the Whisper tier and the
+  catch-all Whisper, run back to back and load it once); a model that cannot be loaded
+  hands its chunks to the next route that takes them (`BACKEND_FALLBACK`), and is not
+  tried again for its other route. Output order is by time.
 - The language is passed to the model only by routes with `force_language` (Whisper by
   default). Granite and Qwen3-ASR detect it themselves, which keeps code-switched speech
-  intact; Qwen3-ASR's reported language becomes the segment language. Before a language
+  intact; Qwen3-ASR's reported language becomes the segment language. Qwen3-ASR names one
+  language per call and translates the rest into it, so when it writes a chunk in a
+  language that has less than 0.3 of the chunk's language evidence, and the chunk holds
+  pieces too short to classify whose evidence was borrowed from a neighbour or a language
+  span, the chunk is decoded again in runs of pieces with and without evidence of their own
+  (`STT_CHUNK_SPLIT`): a second of English after Korean had made it translate the Korean
+  ("마다가스카르는 ..." -> "Madagascar is ..."). Before a language
   is forced on Whisper, Whisper's own detection on the chunk must give it at least
   `stt.min_forced_language_prob` (0.1); otherwise the chunk is decoded in the language
   Whisper detects (`STT_LANGUAGE_OVERRIDDEN`). The VoxLingua107 classifier sometimes hears
@@ -403,6 +423,79 @@ picks its STT model by language; there is no file-level language and no sticky f
   decoding with the higher mean token log-probability is kept (`STT_LANGUAGE_OVERRIDDEN`
   when that is the second): Whisper's own detection also hears Welsh-accented English as
   Welsh, and the English decoding of English is the more probable one.
+- Whisper can skip whole sentences inside its 30 s window (parliament speech: a 22-word
+  sentence came out as "Grazie a tutti."), the words it keeps stretched over the chunk,
+  and the speech LLMs (Granite, Qwen3-ASR) can write a sentence said twice in a row once.
+  After a route has decoded its chunks, a chunk with at least 3 s of speech, spanning
+  10 s or more, and fewer words per second of speech (letters and digits in languages
+  written without spaces) than `stt.sparse_redecode_ratio` (0.75) of the median of the
+  route's chunks in that language (chunks with 5 s of speech or more, at least five of
+  them; a route with fewer, such as the catch-all, is held against the chunks every route
+  before it decoded in that language) is decoded again by the same model in parts of at
+  most `stt.sparse_part_sec` (12 s) and half the chunk, cut between its pieces of speech,
+  in the language it was decoded in. The parts replace the one decoding when they hold at
+  least 1.15 times its words plus one per part, and three more (`STT_SPARSE_REDECODED`);
+  speech that is only slower than the rest comes out the same in parts and keeps its one
+  decoding. A shorter chunk is not cut: in parts of 3 s or less Whisper writes its filler
+  phrases ("Vielen Dank."). A Whisper chunk (of 10 s or more too) with a stretch of speech
+  (touching pieces joined) of 1 s or more holding fewer words per second, by Whisper's word times, than
+  `stt.sparse_hole_ratio` (0.25) of that median (a short sentence skipped beside a long
+  one) is decoded again in parts cut before and after that stretch, kept when they hold
+  three words more. With `stt.sparse_redecode_llm` false only Whisper chunks are checked,
+  each route against its own chunks.
+- Whisper writes subtitle credits it learned from videos over a pause, a noise or speech
+  it does not make out, in the middle of real text too ("同じように男性はご視聴ありがとう
+  ございました本を履く"; 8 of 650 FLEURS Japanese utterances on Whisper): thanks for
+  watching in seven languages, Korean broadcast sign-offs ("MBC 뉴스 김성현입니다." for a
+  breath before a sentence), a Chinese channel promotion and the Amara.org captioning
+  credits (`stt_models.WHISPER_FILLERS`) are removed from every Whisper decoding with their words
+  (`STT_FILLER_REMOVED`; `stt.whisper_drop_fillers`). Nobody says them in a meeting; a
+  video that ends on one loses it. "Thank you." and "Vielen Dank." are speech and stay.
+- A chunk in a language-ID span, with no more speech than `language_id.min_dwell_sec`
+  (4 s: too short for a span of its own), whose posterior gives the languages of the
+  file's spans less than half (a language the file shows nowhere else) is checked by Whisper's
+  detection too, whatever route it was planned for (with `stt.whisper_route_check`):
+  German cut into 1-2 s pieces the classifier is sure are Luxembourgish, Yiddish or
+  Czech, which Whisper hears as German. When Whisper gives the span language at least
+  `stt.span_language_share` (0.8) of what it gives its own top language, and more than
+  it gives the classifier's language, the chunk takes the span language; failing that,
+  on the same terms, the language of the file's spans Whisper hears most (English inside
+  a Korean span the classifier hears as Uzbek, which by the combined opinions came out in
+  Romanian). The forced-language veto and the rescoring do not apply to such a chunk (the
+  same detection was just weighed). The chunk is then merged with the speech around it in
+  that language, on whatever route that language takes. (`stt.span_piece_alone` true has
+  the catch-all Whisper decode it alone when that route is a speech LLM's, since Granite
+  left out the start of German chunks a piece merged into, "Wenn wir das wollen" -> "wir
+  das wollen", when German went to Granite; on French, 1-3 s pieces cut out of Granite's
+  sentences lost words on Whisper alone, "le front de mer de Kowloon" -> "le front de mer
+  de".) Otherwise a catch-all chunk takes
+  the combined opinions as above, and a chunk a tier took keeps its route, unless the two
+  detectors' top languages differ (`stt.span_doubt_rescore`; 1.3 s of German the
+  classifier hears as Tatar and Whisper as Russian): then Whisper decodes it alone, forced
+  to its span language, and when the veto sets that language aside, in both, keeping the
+  more probable decoding ("Denken Sie daran." against "Денкен зи даран."). A short switch
+  both detectors hear stays as it was. A catch-all
+  chunk longer than the dwell is not taken outright (it can hold two languages), but when
+  its span language fails the test and another language of the file passes it, Whisper is
+  forced to that language instead of the span's, the veto and the rescoring still
+  applying (English in a German span, Whisper English 0.27 and German 0.12, came out in
+  German). A chunk the
+  classifier places in another of the file's languages is not doubted: English between
+  German utterances, which Whisper heard as German, came out translated; nor is a longer
+  one, which can hold two languages of which Whisper hears the one that dominates (a
+  German and an English utterance in one 19 s chunk: Whisper German 0.97). 0 turns the
+  check off.
+- A segment's language label is then checked against its words
+  (`stt.text_language_check`): among English, Spanish, French, German, Portuguese and
+  Italian, each language counts the words of its `data/lexicons/stopwords.json` list that
+  no other of the six lists ("the", "der", "las"; not "in" or "die"). When a segment of 4
+  words or more has at least 2 of another language's, at least a fifth of its words, and
+  more than twice its label's own, the label moves to that language and the text stays
+  (`STT_LANGUAGE_RELABELLED`): Whisper forced to a German span writes the English it hears
+  in English ("It is a very important achievement." labelled German), and a chunk vetoed
+  to Welsh or Latin comes out in English words. Replayed on the bench runs with a dump, it
+  fixed 29 of 44 wrong labels in 783 segments and broke none; on 1,700 single-language
+  utterances it moves nothing.
 - Granite / Qwen3-ASR return text and token scores (`avg_logprob`), not timings. The Qwen3
   forced aligner (11 languages: zh en yue fr de it ja ko pt ru es) times the words; the text
   is then split into segments after sentence ends and at gaps of 1 s or more, like
@@ -516,7 +609,11 @@ interview).
 | `STT_EMPTY` | STT ran but produced no text |
 | `STT_UNTRANSCRIBED` | some speech regions got no transcript (spans given) |
 | `STT_LANGUAGE_REJECTED` | Whisper does not support the detected language; re-run with its own detection |
-| `STT_LANGUAGE_OVERRIDDEN` | language ID's language for a chunk got less than `stt.min_forced_language_prob` in Whisper's own detection, so the chunk was decoded in the language Whisper detected; or the chunk was decoded in two candidate languages (`stt.rescore_language_mass`) and the second was the more probable (forcing a wrong language makes Whisper translate) |
+| `STT_LANGUAGE_OVERRIDDEN` | language ID's language for a chunk got less than `stt.min_forced_language_prob` in Whisper's own detection, so the chunk was decoded in the language Whisper detected; or the chunk was decoded in two candidate languages (`stt.rescore_language_mass`, or the span language the veto set aside: `stt.span_doubt_rescore`) and the second was the more probable (forcing a wrong language makes Whisper translate) |
+| `STT_LANGUAGE_RELABELLED` | a segment's words are clearly another language's than the one it was decoded in (`stt.text_language_check`): its label moved to that language, its text unchanged (span of the segment given) |
+| `STT_FILLER_REMOVED` | Whisper wrote a subtitle credit it learned from videos ("ご視聴ありがとうございました", "Thanks for watching!", an Amara.org credit) where nobody said it, and the phrase was removed with its words (`stt.whisper_drop_fillers`; span of the chunk given). The parts of a chunk decoded again for skipped speech lose theirs without it (`STT_SPARSE_REDECODED` gives their words) |
+| `STT_CHUNK_SPLIT` | Qwen3-ASR wrote a chunk in a language its language evidence barely gives, and the chunk held pieces too short to classify: it was decoded again in parts, those pieces apart (span of the original chunk given) |
+| `STT_SPARSE_REDECODED` | a chunk held far fewer words for its speech than the other chunks of its language (`stt.sparse_redecode_ratio`), or a Whisper chunk next to none in one stretch of speech (`stt.sparse_hole_ratio`), and was decoded again in parts by the same model, which held clearly more: the model had skipped speech or written a sentence said twice once (span of the chunk given) |
 | `STT_NO_WORD_TIMINGS` | text the forced aligner could not time and that has no timings of its own (Granite / Qwen3-ASR text, or Whisper's without alignment heads; aligner missing, a language it lacks, or an alignment that failed again on retry and on the CPU, named in the message): those segments have no words |
 | `ALIGN_SPEAKER_AMBIGUOUS` | a segment without word timings has no dominant speaker |
 | `ALIGN_UNASSIGNED` | a segment overlaps no diarized speech |
@@ -536,8 +633,9 @@ Rules:
 - Tier A is always computed. Speaking rate uses **acoustic syllable-nucleus
   detection** (de Jong & Wempe) where no text counter exists, so it works for every
   language.
-- Tier B routes each piece of speech by language (see "STT routing"): Granite Speech
-  (en fr de es pt ja) -> Qwen3-ASR (30 languages) -> Whisper large-v3 (99). For a
+- Tier B routes each piece of speech by language (see "STT routing"): Whisper large-v3
+  (es de it), Qwen3-ASR (pt), Granite Speech (en fr ja, and mixed es de pt with English),
+  Qwen3-ASR (ko zh and its other languages), Whisper (99). For a
   language Whisper does badly on, `per_language_models` routes to a Whisper fine-tune
   (a repo or local folder) whose license passes `LICENSES.md`. Meta Omnilingual ASR is
   not used (its decoder needs kenlm, LGPL); MMS / SeamlessM4T are CC-BY-NC. Neither is

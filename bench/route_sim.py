@@ -5,6 +5,7 @@ ID only, on the same samples and sessions as bench/run_asr.py, then the routing 
     python bench/route_sim.py esb:librispeech:test.clean --limit 200 -o out/route_ls_clean.json
     python bench/route_sim.py mix:ko_kr+esb:librispeech:test.clean --limit 30 -o out/route_mix_ko.json
     python bench/route_sim.py --score out/route_*.json
+    python bench/route_sim.py --score out/route_*.json --config my_tiers.yaml
 
 mix:<fleurs lang>+<dataset> alternates utterances of the two in each session (a file in
 which the language switches every utterance). The score is the share of each language's
@@ -28,7 +29,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
-from run_asr import SR, join, load_esb, load_fleurs, make_config, sessions
+from run_asr import SR, join, load_items, make_config, sessions
 
 from audioanalizer.pipeline.base import Context
 from audioanalizer.pipeline.stages import stt as stt_mod
@@ -39,24 +40,8 @@ FLOOR = 1e-4
 
 
 def load(spec: str, data: Path, limit: int | None, seed: int, mix: tuple[int, int] = (1, 1)):
-    kind, _, rest = spec.partition(":")
-    if kind == "esb":
-        config, _, split = rest.partition(":")
-        return list(load_esb(data, config, split or "test", limit, seed))
-    if kind == "fleurs":
-        return list(load_fleurs(data, rest, limit, seed))
-    if kind == "mix":
-        a, _, b = rest.partition("+")
-        na, nb = mix  # na of the first, then nb of the second, repeated
-        xs = load(f"fleurs:{a}", data, limit * na if limit else None, seed)
-        ys = load(b, data, limit * nb if limit else None, seed)
-        items, langs = [], {}
-        for k in range(min(len(xs) // na, len(ys) // nb)):
-            for it in xs[k * na : (k + 1) * na] + ys[k * nb : (k + 1) * nb]:
-                items.append((it[0], "mix", it[2], it[3]))  # one session language: kept together
-                langs[it[0]] = it[1]
-        return items, langs
-    raise SystemExit(f"unknown dataset {spec!r}")
+    items, langs = load_items(spec, data, limit, seed, mix)
+    return (items, langs) if spec.startswith("mix:") else items
 
 
 def collect(items, langs: dict[str, str] | None, device: str, models_dir: Path | None) -> list[dict]:
@@ -185,9 +170,19 @@ def posterior(rule: str, s: float, e: float, windows, file_prior: dict[str, floa
     return {lang: v / z for lang, v in raw.items()}
 
 
+def route_name(r) -> str:
+    """The route's kind, with its languages when a tier narrows them (whisper[de,es,it])."""
+    from audioanalizer.pipeline.stages import stt_models as M
+
+    full = {"granite": M.GRANITE_SPEECH_LANGUAGES, "qwen": M.QWEN3_ASR_LANGUAGES}
+    if r.languages is None or r.languages == full.get(r.kind):
+        return r.kind
+    return f"{r.kind}[{','.join(sorted(r.languages))}]"
+
+
 def route_of(post, routes, max_unsupported: float) -> str:
     r = next((r for r in routes if r.takes(post, max_unsupported)), routes[-1])
-    return r.kind
+    return route_name(r)
 
 
 def simulate(session: dict, rule: str, routes, max_unsupported: float) -> list[tuple[float, float, str]]:
@@ -207,10 +202,11 @@ def simulate(session: dict, rule: str, routes, max_unsupported: float) -> list[t
     return out
 
 
-def score(paths: list[Path], max_unsupported: float) -> None:
+def score(paths: list[Path], max_unsupported: float, config: Path | None = None) -> None:
     from audioanalizer.config import Config
 
-    routes = stt_mod.resolve_routes(Config().stt)
+    routes = stt_mod.resolve_routes(Config.load(config).stt)
+    print("routes: " + " -> ".join(route_name(r) for r in routes))
     for path in paths:
         data = json.loads(path.read_text(encoding="utf-8"))
         print(f"\n{path.name}")
@@ -246,11 +242,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--max-unsupported", type=float, default=0.2)
+    ap.add_argument("--config", type=Path, default=None,
+                    help="--score: route with this YAML's stt tiers instead of the defaults")
     ap.add_argument("--mix", type=int, nargs=2, default=(1, 1), metavar=("A", "B"),
                     help="mix:A+B sessions repeat A utterances of the first, then B of the second")
     args = ap.parse_args(argv)
     if args.score:
-        (score_stt if args.stt else lambda p: score(p, args.max_unsupported))(args.score)
+        (score_stt if args.stt else lambda p: score(p, args.max_unsupported, args.config))(args.score)
         return 0
     loaded = load(args.dataset, args.data, args.limit, args.seed, tuple(args.mix))
     items, langs = loaded if isinstance(loaded, tuple) else (loaded, None)

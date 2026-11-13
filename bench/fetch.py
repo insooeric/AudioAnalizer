@@ -4,6 +4,8 @@
 
 - ESB test sets (Open ASR Leaderboard): hf-audio/esb-datasets-test-only-sorted parquet
 - FLEURS test for the languages the pipeline routes (google/fleurs)
+- VoxPopuli test in German, Spanish, French and Italian (facebook/voxpopuli parquet, about
+  1 GB each): European Parliament speeches, the non-English sets that are not read text
 - AMI meetings (Mix-Headset wav) and the AMI manual annotations 1.6.2 (University of
   Edinburgh mirror)
 """
@@ -20,6 +22,7 @@ from pathlib import Path
 
 ESB = ["librispeech", "voxpopuli", "earnings22", "ami", "tedlium", "gigaspeech", "spgispeech"]
 FLEURS = ["en_us", "ja_jp", "cmn_hans_cn", "ko_kr", "es_419", "fr_fr", "de_de", "pt_br", "it_it"]
+VOXPOPULI = ["de", "es", "fr", "it"]
 AMI_MEETINGS = ["ES2004a", "IS1009a", "TS3003a", "EN2002a"]
 AMI_BASE = "https://groups.inf.ed.ac.uk/ami"
 
@@ -52,6 +55,15 @@ def fetch_fleurs(data: Path, langs: list[str]) -> None:
         print(f"fleurs {lang}: ok")
 
 
+def fetch_voxpopuli(data: Path, langs: list[str]) -> None:
+    from huggingface_hub import snapshot_download
+
+    for lang in langs:
+        snapshot_download("facebook/voxpopuli", repo_type="dataset",
+                          allow_patterns=[f"{lang}/test-*.parquet"], local_dir=data / "voxpopuli")
+        print(f"voxpopuli {lang}: ok")
+
+
 def fetch_ami(data: Path, meetings: list[str]) -> None:
     base = data / "ami"
     base.mkdir(parents=True, exist_ok=True)
@@ -72,7 +84,7 @@ def fetch_ami(data: Path, meetings: list[str]) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--data", type=Path, default=Path(r"D:\aa-bench"))
-    ap.add_argument("--sets", nargs="*", default=["esb", "fleurs", "ami"])
+    ap.add_argument("--sets", nargs="*", default=["esb", "fleurs", "voxpopuli", "ami"])
     ap.add_argument("--esb", nargs="*", default=ESB)
     args = ap.parse_args(argv)
     os.environ.pop("HF_HUB_OFFLINE", None)
@@ -80,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
         fetch_esb(args.data, args.esb)
     if "fleurs" in args.sets:
         fetch_fleurs(args.data, FLEURS)
+    if "voxpopuli" in args.sets:
+        fetch_voxpopuli(args.data, VOXPOPULI)
     if "ami" in args.sets:
         fetch_ami(args.data, AMI_MEETINGS)
     return 0

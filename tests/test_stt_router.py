@@ -1,4 +1,4 @@
-"""Tiered STT router: per-piece model choice (Granite -> Qwen3-ASR -> Whisper), switching
+"""Tiered STT router: per-piece model choice (Whisper / Qwen3-ASR / Granite), switching
 back and forth with the language, fallbacks, forced alignment of speech-LLM text.
 
 Granite, Qwen3-ASR and the aligner are fakes swapped into ``stt_models``; Whisper is the
@@ -9,9 +9,11 @@ fake processor that splits words like the real one. No weights, no network.
 from __future__ import annotations
 
 import contextlib
+import gc
 import sys
 import types
 import unicodedata
+import weakref
 from pathlib import Path
 from typing import ClassVar
 
@@ -107,6 +109,8 @@ def _ctx(regions, windows, duration=40.0, diar=()) -> Context:
     cfg.models_dir = _NO_MODELS_DIR
     cfg.stt.min_forced_language_prob = 0.0  # the fakes detect 'en'; the check: test_stt
     cfg.stt.rescore_language_mass = 0.0  # likewise; the rescoring: test_*_more_probable_*
+    cfg.stt.sparse_redecode_ratio = 0.0  # the fakes' fixed text; the re-decode: test_stt
+    cfg.stt.sparse_hole_ratio = 0.0  # likewise
     ctx = Context(config=cfg, input_path=Path("x.wav"))
     ctx.audio = (0.05 * np.random.default_rng(0).standard_normal(int(duration * SR))).astype(
         np.float32
@@ -136,12 +140,481 @@ def _codes(ctx) -> list[str]:
 # --------------------------------------------------------------- routing
 
 
-def test_default_routes_are_granite_qwen_whisper():
+def test_default_routes_send_each_language_to_its_measured_model():
     routes = resolve_routes(Config().stt)
-    assert [r.kind for r in routes] == ["granite", "qwen", "whisper"]
-    assert "ko" not in routes[0].languages and "ko" in routes[1].languages
-    assert routes[2].languages is None  # Whisper takes anything (last resort)
-    assert [r.force_language for r in routes] == [False, False, True]
+    assert [r.kind for r in routes] == ["whisper", "qwen", "granite", "qwen", "whisper"]
+    assert routes[0].languages == {"es", "de", "it", "ja"} and routes[1].languages == {"pt"}
+    assert "ko" not in routes[2].languages and "ko" in routes[3].languages
+    assert routes[-1].languages is None  # Whisper takes anything (last resort)
+    assert [r.force_language for r in routes] == [True, False, False, False, True]
+
+    def first(post):
+        return next(i for i, r in enumerate(routes) if r.takes(post, 0.2))
+
+    expected = {"es": 0, "de": 0, "it": 0, "ja": 0, "pt": 1, "en": 2, "fr": 2, "ko": 3,
+                "zh": 3, "sw": 4}
+    assert {lang: first({lang: 0.97}) for lang in expected} == expected
+    # The narrowed tiers want 80 % of the posterior: English with some Spanish in it, and
+    # mixed Spanish, German or Portuguese with English, stay on Granite, which has them all
+    assert first({"en": 0.7, "es": 0.25}) == 2
+    assert first({"es": 0.6, "en": 0.38}) == 2
+    assert first({"de": 0.6, "en": 0.38}) == 2
+    assert first({"it": 0.6, "en": 0.38}) == 3  # Granite has no Italian: Qwen3-ASR
+    assert first({"es": 0.5, "it": 0.45}) == 0  # Spanish or Italian: Whisper either way
+    assert first({"pt": 0.6, "en": 0.38}) == 2
+    assert first({"ja": 0.6, "en": 0.38}) == 2  # mixed Japanese / English: Granite
+    assert first({"ko": 0.6, "en": 0.38}) == 3  # mixed Korean / English: Qwen3-ASR
+
+
+ES = {"es": 0.95, "pt": 0.04}
+SW = {"sw": 0.95}
+
+
+def test_routes_sharing_a_model_run_back_to_back(llms, fake_whisper):  # noqa: F811
+    """Spanish (the Whisper tier), English (Granite), Swahili (the catch-all Whisper): the
+    two Whisper routes run one after the other, so Whisper loads once, and its languages
+    are reported as one model."""
+    regions = [(0.0, 6.0), (7.0, 13.0), (14.0, 20.0)]
+    ctx = _ctx(regions, _windows([(0, 3, ES), (3, 6, ES), (7, 10, EN), (10, 13, EN),
+                                  (14, 17, SW), (17, 20, SW)]))
+    ctx.config.stt.whisper_route_check = False  # the fake detects English everywhere
+    Stt()(ctx)
+    assert len(fake_whisper.instances) == 1
+    assert fake_whisper.instances[0].calls == [(6.0, "es"), (6.0, "sw")]
+    assert llms.loads == ["granite"]
+    assert [m for _t, m in _models(ctx)] == ["openai/whisper-large-v3",
+                                             "granite:ibm-granite/granite-speech-5.0-2b",
+                                             "openai/whisper-large-v3"]
+    assert [(i.name, i.languages) for i in ctx.pipeline_info.stt_models] == [
+        ("whisper", ["es", "sw"]), ("granite-speech", ["en"])]
+    assert ctx.stt_model_used == {"es": "openai/whisper-large-v3", "en":
+                                  "granite:ibm-granite/granite-speech-5.0-2b",
+                                  "sw": "openai/whisper-large-v3"}
+
+
+ES_STRAY = {"es": 0.6, "gl": 0.35}  # Spanish the classifier half hears as Galician
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_a_stray_language_guess_does_not_cut_a_chunk_out(llms, fake_whisper, check):  # noqa: F811
+    """Spanish, one piece with Galician in its posterior (the catch-all Whisper takes it,
+    not the Spanish Whisper tier), Spanish: one Whisper call over all of it, as Whisper
+    alone would make, whether or not Whisper's check moves the middle piece."""
+    fake_whisper.detect = ("es", 0.97)
+    ctx = _ctx([(0.0, 6.0), (7.0, 10.0), (11.0, 17.0)],
+               _windows([(0, 3, ES), (3, 6, ES), (7, 10, ES_STRAY), (11, 14, ES), (14, 17, ES)]))
+    ctx.config.stt.whisper_route_check = check
+    Stt()(ctx)
+    calls = [c for m in fake_whisper.instances for c in m.calls]
+    assert calls == [(17.0, "es")]
+    assert llms.calls == []
+
+
+EN_UNPLACED = {"cy": 0.6, "en": 0.3, "lb": 0.1}  # accented English the classifier cannot place
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_speech_heard_in_another_language_is_not_merged_into_its_neighbours(
+        llms, fake_whisper, check):  # noqa: F811
+    """Spanish, English the classifier cannot place, Spanish: the English is in the Spanish
+    language span (a span runs over the untrusted windows between its trusted ones), and
+    Whisper's check leaves it to the catch-all Whisper (Whisper unsure too). It is not
+    merged with the Spanish chunks on either side, which one Whisper call would decode as
+    Spanish, English included."""
+    fake_whisper.detect = ("en", 0.55)
+    fake_whisper.probs = [("en", 0.55), ("cy", 0.45)]
+    ctx = _ctx([(0.0, 6.0), (7.0, 13.0), (14.0, 20.0)],
+               _windows([(0, 3, ES), (3, 6, ES), (7, 10, EN_UNPLACED), (10, 13, EN_UNPLACED),
+                         (14, 17, ES), (17, 20, ES)]))
+    ctx.config.stt.whisper_route_check = check
+    Stt()(ctx)
+    calls = [c for m in fake_whisper.instances for c in m.calls]
+    assert sorted(d for d, _lang in calls) == [6.0, 6.0, 6.0]
+    assert llms.calls == []
+
+
+ES_FRAGMENT = {"af": 0.6, "la": 0.3, "es": 0.1}  # 2 s of Spanish the classifier misplaces
+
+
+DE = {"de": 0.96, "lb": 0.03}
+DE_AS_AFRIKAANS = {"af": 0.7, "la": 0.3}  # 2 s of German the classifier misplaces
+DE_AS_CZECH = {"cs": 0.95, "sk": 0.05}  # 2 s of German the classifier is sure is Czech
+GERMAN_FRAGMENT = [(0, 3, DE), (3, 6, DE), (7, 9, DE_AS_AFRIKAANS), (10, 13, DE), (13, 16, DE)]
+
+
+# German on a speech LLM: the default before German went to Whisper
+GERMAN_ON_GRANITE = [SttTier(backend="whisper", languages=["es", "it"]),
+                     SttTier(backend="qwen3-asr", languages=["pt"]), SttTier(backend="granite"),
+                     SttTier(backend="qwen3-asr"), SttTier(backend="whisper")]
+
+
+@pytest.mark.parametrize("share", [0.8, 0.0])
+def test_a_fragment_whisper_hears_as_its_span_language_is_decoded_in_it(
+        llms, fake_whisper, share):  # noqa: F811
+    """German (Granite), 2 s the classifier hears as Afrikaans, German, all in one German
+    span. Whisper's check on the fragment gives German 0.08, near its top (Dutch 0.09). With
+    stt.span_language_share the fragment takes the span's German, and with
+    stt.span_piece_alone Whisper decodes it alone in German, the Granite chunks around it as
+    they were; the forced-language veto does not ask the same detection again. Off, it
+    stays on the catch-all, and the veto decodes it as Dutch."""
+    fake_whisper.probs = [("nl", 0.09), ("de", 0.08), ("af", 0.01)]
+    fake_whisper.detect = fake_whisper.probs[0]
+    ctx = _ctx([(0.0, 6.0), (7.0, 9.0), (10.0, 16.0)], _windows(GERMAN_FRAGMENT))
+    ctx.config.stt.span_language_share = share
+    ctx.config.stt.span_piece_alone = True
+    ctx.config.stt.span_doubt_rescore = False  # its weighing of the veto: test_*_misplace_*
+    ctx.config.stt.min_forced_language_prob = 0.1
+    ctx.config.stt.tiers = GERMAN_ON_GRANITE
+    Stt()(ctx)
+    calls = [c for m in fake_whisper.instances for c in m.calls]
+    assert calls == [(2.0, "de" if share else "nl")]
+    assert [(k, d) for k, d, _lang in llms.calls] == [("granite", 6.0), ("granite", 6.0)]
+
+
+def test_a_fragment_that_takes_its_span_language_can_join_the_speech_llm_s_chunks(
+        llms, fake_whisper):  # noqa: F811
+    """The fragment above by default (stt.span_piece_alone off): it takes the span's German
+    and goes with it to Granite, merged with the speech around it; Whisper decodes nothing
+    (cut out, 1-3 s pieces of French sentences lost words on Whisper alone)."""
+    fake_whisper.probs = [("nl", 0.09), ("de", 0.08), ("af", 0.01)]
+    fake_whisper.detect = fake_whisper.probs[0]
+    ctx = _ctx([(0.0, 6.0), (7.0, 9.0), (10.0, 16.0)], _windows(GERMAN_FRAGMENT))
+    ctx.config.stt.span_language_share = 0.8
+    ctx.config.stt.span_doubt_rescore = False
+    ctx.config.stt.min_forced_language_prob = 0.1
+    ctx.config.stt.tiers = GERMAN_ON_GRANITE
+    Stt()(ctx)
+    assert [c for m in fake_whisper.instances for c in m.calls] == []
+    assert [(k, d) for k, d, _lang in llms.calls] == [("granite", 16.0)]
+
+
+def test_a_misplaced_stretch_longer_than_the_language_id_dwell_keeps_its_own_check(
+        llms, fake_whisper):  # noqa: F811
+    """6 s the classifier cannot place inside a German span: speech that long could have
+    formed a span of its own and can hold two languages, of which Whisper's detection hears
+    the one that dominates. It does not take the span's German; as a catch-all chunk, the
+    veto decodes it as Whisper hears it."""
+    fake_whisper.probs = [("nl", 0.09), ("de", 0.08), ("af", 0.01)]
+    fake_whisper.detect = fake_whisper.probs[0]
+    ctx = _ctx([(0.0, 6.0), (7.0, 13.0), (14.0, 20.0)],
+               _windows([(0, 3, DE), (3, 6, DE), (7, 10, DE_AS_AFRIKAANS),
+                         (10, 13, DE_AS_AFRIKAANS), (14, 17, DE), (17, 20, DE)]))
+    ctx.config.stt.span_language_share = 0.8
+    ctx.config.stt.min_forced_language_prob = 0.1
+    ctx.config.stt.tiers = GERMAN_ON_GRANITE
+    Stt()(ctx)
+    assert [c for m in fake_whisper.instances for c in m.calls] == [(6.0, "nl")]
+
+
+@pytest.mark.parametrize(("probs", "together"), [
+    ([("pt", 0.2), ("de", 0.18), ("nl", 0.1)], True),  # unsure, German all but at the top
+    ([("pt", 0.35), ("nl", 0.3), ("de", 0.15)], False),  # German under 0.8 of the top
+])
+def test_a_fragment_takes_its_span_language_only_near_the_top_of_whisper_s_detection(
+        llms, fake_whisper, probs, together):  # noqa: F811
+    """German on the Whisper tier (the default): the fragment that takes the span's German
+    is merged with the German around it, one decoding; one whose German Whisper hears too
+    little stays on the catch-all, decoded alone."""
+    fake_whisper.probs, fake_whisper.detect = probs, probs[0]
+    ctx = _ctx([(0.0, 6.0), (7.0, 9.0), (10.0, 16.0)], _windows(GERMAN_FRAGMENT))
+    ctx.config.stt.span_language_share = 0.8
+    Stt()(ctx)
+    calls = [c for m in fake_whisper.instances for c in m.calls]
+    assert sorted(calls) == ([(16.0, "de")] if together else
+                             [(2.0, "de"), (6.0, "de"), (6.0, "de")])
+    assert llms.calls == []
+
+
+def test_a_fragment_the_classifier_places_in_another_language_of_the_file_is_not_doubted(
+        llms, fake_whisper):  # noqa: F811
+    """English the classifier is sure of, 2 s between German utterances (inside their span),
+    in a file with English speech of its own: Whisper hearing German there more than English
+    does not make it German (an English utterance came out translated into German)."""
+    fake_whisper.probs, fake_whisper.detect = [("de", 0.6), ("en", 0.4)], ("de", 0.6)
+    ctx = _ctx([(0.0, 6.0), (7.0, 9.0), (10.0, 16.0), (20.0, 26.0)],
+               _windows([(0, 3, DE), (3, 6, DE), (7, 9, EN), (10, 13, DE), (13, 16, DE),
+                         (20, 23, EN), (23, 26, EN)]))
+    ctx.config.stt.span_language_share = 0.8
+    ctx.config.stt.tiers = GERMAN_ON_GRANITE
+    Stt()(ctx)
+    assert [(k, d) for k, d, _lang in llms.calls] == [
+        ("granite", 6.0), ("granite", 2.0), ("granite", 6.0), ("granite", 6.0)]
+    assert [d for m in fake_whisper.instances for d in m.detected] == []
+
+
+EN_AS_UZBEK = {"uz": 0.49, "la": 0.32, "tk": 0.19}  # 2 s of English the classifier misplaces
+
+
+@pytest.mark.parametrize("share", [0.8, 0.0])
+def test_a_fragment_takes_another_language_of_the_file_whisper_hears_at_its_top(
+        llms, fake_whisper, share):  # noqa: F811
+    """English inside a Korean span, 2 s the classifier hears as Uzbek, in a file with
+    English speech of its own. Whisper's check hears English (0.26) and next to no Korean,
+    so the span is not trusted; English, a language of the file, is at Whisper's top, so
+    the fragment takes it and goes to Granite, English's route (with stt.span_piece_alone,
+    Whisper alone in English). Off, it is decoded in the span's Korean (and in a real run,
+    by the product of the two opinions, it came out in Romanian)."""
+    fake_whisper.probs = [("en", 0.26), ("fr", 0.17), ("de", 0.12)]
+    fake_whisper.detect = fake_whisper.probs[0]
+    ctx = _ctx([(0.0, 6.0), (7.0, 9.0), (10.0, 16.0), (20.0, 26.0)],
+               _windows([(0, 3, KO), (3, 6, KO), (7, 9, EN_AS_UZBEK), (10, 13, KO), (13, 16, KO),
+                         (20, 23, EN), (23, 26, EN)]))
+    ctx.config.stt.span_language_share = share
+    Stt()(ctx)
+    calls = [c for m in fake_whisper.instances for c in m.calls]
+    assert calls == ([] if share else [(2.0, "ko")])
+    assert sorted((k, d) for k, d, _lang in llms.calls) == (
+        [("granite", 2.0), ("granite", 6.0), ("qwen", 6.0), ("qwen", 6.0)] if share
+        else [("granite", 6.0), ("qwen", 6.0), ("qwen", 6.0)])
+
+
+def test_with_span_piece_alone_a_fragment_taking_english_goes_to_whisper_alone(
+        llms, fake_whisper):  # noqa: F811
+    """The English fragment above, stt.span_piece_alone on: Whisper decodes it alone in
+    English, forced to it."""
+    fake_whisper.probs = [("en", 0.26), ("fr", 0.17), ("de", 0.12)]
+    fake_whisper.detect = fake_whisper.probs[0]
+    ctx = _ctx([(0.0, 6.0), (7.0, 9.0), (10.0, 16.0), (20.0, 26.0)],
+               _windows([(0, 3, KO), (3, 6, KO), (7, 9, EN_AS_UZBEK), (10, 13, KO), (13, 16, KO),
+                         (20, 23, EN), (23, 26, EN)]))
+    ctx.config.stt.span_piece_alone = True
+    Stt()(ctx)
+    assert [c for m in fake_whisper.instances for c in m.calls] == [(2.0, "en")]
+    assert sorted((k, d) for k, d, _lang in llms.calls) == [
+        ("granite", 6.0), ("qwen", 6.0), ("qwen", 6.0)]
+
+
+EN_AS_ALBANIAN = {"sq": 0.5, "uz": 0.3, "tk": 0.2}  # English the classifier cannot place
+
+
+@pytest.mark.parametrize("share", [0.8, 0.0])
+def test_a_longer_stretch_is_not_forced_to_a_span_language_whisper_hears_far_less(
+        llms, fake_whisper, share):  # noqa: F811
+    """6 s of English inside a German span, in a file with English speech of its own, that
+    the classifier cannot place: too long to take a language outright, it stays on the
+    catch-all Whisper, which would force the span's German (Whisper German 0.12, over the
+    veto's 0.1) and write the English in German. Whisper hears English most, a language of
+    the file, so English is forced instead; the veto still weighs it."""
+    fake_whisper.probs = [("en", 0.27), ("fr", 0.2), ("de", 0.12)]
+    fake_whisper.detect = fake_whisper.probs[0]
+    ctx = _ctx([(0.0, 6.0), (7.0, 13.0), (14.0, 20.0), (24.0, 30.0)],
+               _windows([(0, 3, DE), (3, 6, DE), (7, 10, EN_AS_ALBANIAN), (10, 13, EN_AS_ALBANIAN),
+                         (14, 17, DE), (17, 20, DE), (24, 27, EN), (27, 30, EN)]))
+    ctx.config.stt.span_language_share = share
+    ctx.config.stt.min_forced_language_prob = 0.1
+    Stt()(ctx)
+    calls = [c for m in fake_whisper.instances for c in m.calls]
+    assert sorted(calls) == [(6.0, "de"), (6.0, "de"), (6.0, "en" if share else "de")]
+    assert [(k, d) for k, d, _lang in llms.calls] == [("granite", 6.0)]
+
+
+def test_a_fragment_whisper_hears_as_another_language_keeps_that_language(
+        llms, fake_whisper):  # noqa: F811
+    """English between Spanish utterances lies in their span too: Whisper gives Spanish a
+    twentieth of English, so the span is not trusted over it."""
+    fake_whisper.probs = [("en", 0.45), ("cy", 0.3), ("es", 0.02)]
+    fake_whisper.detect = fake_whisper.probs[0]
+    ctx = _ctx([(0.0, 6.0), (7.0, 9.0), (10.0, 16.0)],
+               _windows([(0, 3, ES), (3, 6, ES), (7, 9, EN_UNPLACED), (10, 13, ES),
+                         (13, 16, ES)]))
+    Stt()(ctx)
+    assert sorted(d for m in fake_whisper.instances for d, _lang in m.calls) == [2.0, 6.0, 6.0]
+
+
+@pytest.mark.parametrize("share", [0.8, 0.0])
+def test_a_fragment_a_tier_took_for_another_language_is_checked_too(
+        llms, fake_whisper, share):  # noqa: F811
+    """German, 2 s the classifier is sure is Czech (Qwen3-ASR takes Czech), German, in one
+    German span. The fragment doubts its span, so Whisper's check runs on it although a
+    tier takes it; Whisper hears German, so the fragment takes German and joins Granite's
+    German chunks instead of Qwen3-ASR writing it in Czech."""
+    fake_whisper.probs, fake_whisper.detect = [("de", 0.9), ("cs", 0.05)], ("de", 0.9)
+    ctx = _ctx([(0.0, 6.0), (7.0, 9.0), (10.0, 16.0)],
+               _windows([(0, 3, DE), (3, 6, DE), (7, 9, DE_AS_CZECH), (10, 13, DE),
+                         (13, 16, DE)]))
+    ctx.config.stt.span_language_share = share
+    ctx.config.stt.tiers = GERMAN_ON_GRANITE
+    Stt()(ctx)
+    assert [(k, d) for k, d, _lang in llms.calls] == (
+        [("granite", 16.0)] if share
+        else [("granite", 6.0), ("granite", 6.0), ("qwen", 2.0)])
+    assert [d for m in fake_whisper.instances for d in m.detected] == ([2.0] if share else [])
+    assert [c for m in fake_whisper.instances for c in m.calls] == []
+
+
+DE_AS_TATAR = {"tt": 0.67, "tk": 0.23, "he": 0.1}  # 2 s of German the classifier misplaces
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_fragment_both_detectors_misplace_is_weighed_in_its_span_language(
+        llms, fake_whisper, monkeypatch, on):  # noqa: F811
+    """German, 2 s the classifier hears as Tatar and Whisper as Russian (German 0.07), German,
+    in one German span: German is far under Whisper's top, so the span is not taken, and the
+    two detectors disagree. Whisper alone decodes the fragment; the veto sets German aside
+    for Russian, and the German decoding, the more probable, is kept ("Denken Sie daran."
+    against "Денкен зи даран."). Off (stt.span_doubt_rescore), the Russian decoding stands."""
+    def detect(self, clip, sr):
+        self.detected.append(len(clip) / sr)
+        if len(clip) / sr < 3.0:
+            return "ru", 0.84, [("ru", 0.84), ("de", 0.07), ("he", 0.02)]
+        return "de", 0.97, [("de", 0.97)]
+
+    monkeypatch.setattr(fake_whisper, "detect_language", detect)
+    fake_whisper.logprobs = {"ru": -0.34, "de": -0.09}
+    fake_whisper.texts = {"ru": " Денкен зи даран.", "de": " Denken Sie daran."}
+    ctx = _ctx([(0.0, 6.0), (7.0, 9.0), (10.0, 16.0)],
+               _windows([(0, 3, DE), (3, 6, DE), (7, 9, DE_AS_TATAR), (10, 13, DE),
+                         (13, 16, DE)]))
+    ctx.config.stt.min_forced_language_prob = 0.1
+    ctx.config.stt.span_doubt_rescore = on
+    Stt()(ctx)
+    calls = sorted(c for m in fake_whisper.instances for c in m.calls)
+    assert calls == ([(2.0, "de"), (2.0, "ru"), (6.0, "de"), (6.0, "de")] if on
+                     else [(2.0, "ru"), (6.0, "de"), (6.0, "de")])
+    fragment = [s for s in ctx.stt_segments if s.start_sec < 9.0 and s.end_sec > 7.0]
+    assert fragment and {s.language for s in fragment} == {"de" if on else "ru"}
+    assert {s.text.strip() for s in fragment} == {
+        "Denken Sie daran." if on else "Денкен зи даран."}
+    assert llms.calls == []
+
+
+def test_a_span_language_decoding_with_the_same_words_keeps_the_detected_label(
+        llms, fake_whisper, monkeypatch):  # noqa: F811
+    """English, 2 s inside a German span, the classifier unsure (Tatar), Whisper English:
+    the veto sets German aside, and German is tried too. Whisper writes the same English
+    words in both (its German decoding a hair more probable): the words say nothing of the
+    language, so the segment stays English."""
+    def detect(self, clip, sr):
+        self.detected.append(len(clip) / sr)
+        if len(clip) / sr < 3.0:
+            return "en", 0.6, [("en", 0.6), ("de", 0.05), ("nl", 0.05)]
+        return "de", 0.97, [("de", 0.97)]
+
+    monkeypatch.setattr(fake_whisper, "detect_language", detect)
+    fake_whisper.logprobs = {"en": -0.04, "de": -0.03}
+    ctx = _ctx([(0.0, 6.0), (7.0, 9.0), (10.0, 16.0)],
+               _windows([(0, 3, DE), (3, 6, DE), (7, 9, DE_AS_TATAR), (10, 13, DE),
+                         (13, 16, DE)]))
+    ctx.config.stt.min_forced_language_prob = 0.1
+    Stt()(ctx)
+    calls = sorted(c for m in fake_whisper.instances for c in m.calls)
+    assert calls == [(2.0, "de"), (2.0, "en"), (6.0, "de"), (6.0, "de")]
+    fragment = [s for s in ctx.stt_segments if s.start_sec < 9.0 and s.end_sec > 7.0]
+    assert fragment and {s.language for s in fragment} == {"en"}
+
+
+@pytest.mark.parametrize(("lid", "on_llm"), [
+    ({"ro": 0.97, "de": 0.03}, False),  # the classifier sure of Romanian, Whisper Turkish
+    ({"tr": 0.9, "de": 0.1}, True),  # both hear Turkish: a short switch, left to its tier
+])
+def test_a_fragment_a_tier_took_moves_to_whisper_only_when_the_detectors_disagree(
+        llms, fake_whisper, monkeypatch, lid, on_llm):  # noqa: F811
+    """German, 2 s Qwen3-ASR would take (Romanian or Turkish), German, in one German span;
+    Whisper hears Turkish, German 0.13 (no veto). Where the classifier says Romanian, Whisper
+    decodes the fragment in German instead of Qwen3-ASR following the classifier; where
+    both say Turkish, Qwen3-ASR takes it as planned."""
+    def detect(self, clip, sr):
+        self.detected.append(len(clip) / sr)
+        if len(clip) / sr < 3.0:
+            return "tr", 0.58, [("tr", 0.58), ("de", 0.13), ("ru", 0.08)]
+        return "de", 0.97, [("de", 0.97)]
+
+    monkeypatch.setattr(fake_whisper, "detect_language", detect)
+    ctx = _ctx([(0.0, 6.0), (7.0, 9.0), (10.0, 16.0)],
+               _windows([(0, 3, DE), (3, 6, DE), (7, 9, lid), (10, 13, DE), (13, 16, DE)]))
+    ctx.config.stt.min_forced_language_prob = 0.1
+    Stt()(ctx)
+    calls = sorted(c for m in fake_whisper.instances for c in m.calls)
+    assert calls == ([(6.0, "de"), (6.0, "de")] if on_llm
+                     else [(2.0, "de"), (6.0, "de"), (6.0, "de")])
+    assert [(k, d) for k, d, _lang in llms.calls] == ([("qwen", 2.0)] if on_llm else [])
+
+
+def test_a_fragment_given_its_span_language_is_not_vetoed_by_the_same_detection(
+        llms, fake_whisper, monkeypatch):  # noqa: F811
+    """Spanish the classifier misplaces, alone between long silences of the Spanish span
+    (too far to merge), checked: Whisper gives Spanish 0.09, near its top but under
+    stt.min_forced_language_prob. The fragment takes Spanish and is decoded in it; the
+    forced-language veto does not ask the same detection again and decode it as Galician."""
+    def detect(self, clip, sr):
+        self.detected.append(len(clip) / sr)
+        if len(clip) / sr < 3.0:
+            return "gl", 0.1, [("gl", 0.1), ("es", 0.09), ("pt", 0.08)]
+        return "es", 0.97, [("es", 0.97)]
+
+    monkeypatch.setattr(fake_whisper, "detect_language", detect)
+    ctx = _ctx([(0.0, 6.0), (20.0, 22.0), (36.0, 39.0)],
+               _windows([(0, 3, ES), (3, 6, ES), (20, 22, ES_FRAGMENT), (36, 39, ES)]))
+    ctx.config.stt.span_language_share = 0.8
+    ctx.config.stt.min_forced_language_prob = 0.1
+    ctx.config.stt.max_chunk_sec = 12.0
+    Stt()(ctx)
+    assert sorted(c for m in fake_whisper.instances for c in m.calls) == [
+        (2.0, "es"), (3.0, "es"), (6.0, "es")]
+    assert "STT_LANGUAGE_OVERRIDDEN" not in _codes(ctx)
+
+
+ES_DOUBTED = {"es": 0.73, "gn": 0.27}  # Spanish the classifier is not sure enough of
+
+
+def test_speech_the_classifier_cannot_place_is_checked_apart_from_its_neighbour(
+        llms, fake_whisper, monkeypatch):  # noqa: F811
+    """Doubted Spanish, then English the classifier cannot place: both only the catch-all
+    takes. Checked as one chunk, Whisper hears the Spanish and the whole chunk goes to the
+    Spanish Whisper tier, the English written in Spanish; checked apart, the Spanish goes
+    there and the English to Granite."""
+    def detect(self, clip, sr):
+        dur = len(clip) / sr
+        self.detected.append(dur)
+        if dur < 5.0:
+            return "es", 0.9, [("es", 0.9), ("en", 0.05)]
+        if dur < 7.0:
+            return "en", 0.8, [("en", 0.8), ("es", 0.1)]
+        return "es", 0.96, [("es", 0.96), ("en", 0.03)]  # both together: the Spanish wins
+
+    monkeypatch.setattr(fake_whisper, "detect_language", detect)
+    ctx = _ctx([(0.0, 4.0), (5.0, 11.0)],
+               _windows([(0, 2, ES_DOUBTED), (2, 4, ES_DOUBTED), (5, 8, EN_UNPLACED),
+                         (8, 11, EN_UNPLACED)]))
+    routes = resolve_routes(ctx.config.stt)
+    assert not any(r.takes(ES_DOUBTED, 0.2) for r in routes[:-1])  # only the catch-all
+    Stt()(ctx)
+    assert [d for m in fake_whisper.instances for d, _lang in m.calls] == [4.0]
+    assert [(k, d) for k, d, _lang in llms.calls] == [("granite", 6.0)]
+
+
+def test_a_chunk_one_model_failed_on_is_not_given_to_it_again(llms, fake_whisper, monkeypatch):  # noqa: F811
+    """Whisper loops on a Spanish chunk and the other models are missing: the catch-all
+    route is the same Whisper, so it is not asked again; the chunk is untranscribed."""
+    llms.fail = {"granite", "qwen"}
+    calls = []
+
+    def looping(self, clip, sr, *, language, beam_size, keywords, word_timestamps):
+        calls.append(language)
+        return M.WhisperTranscript(" ha" * 120, language, None, -0.2, 0.01, [])
+
+    monkeypatch.setattr(fake_whisper, "transcribe", looping)
+    ctx = _ctx([(0.0, 6.0)], _windows([(0, 3, ES), (3, 6, ES)]))
+    Stt()(ctx)
+    assert calls == ["es"]
+    assert "STT_SKIPPED" in _codes(ctx)
+
+
+def test_a_model_that_cannot_load_is_tried_once_for_all_its_routes(llms):
+    """Qwen3-ASR as a Portuguese tier and as the general tier, and missing: Portuguese goes
+    on to Granite, Korean to Whisper, and the missing model is announced once."""
+    llms.fail = {"qwen"}
+    PT, KO2 = {"pt": 0.95, "es": 0.04}, {"ko": 0.96, "ja": 0.03}
+    ctx = _ctx([(0.0, 6.0), (7.0, 13.0)],
+               _windows([(0, 3, PT), (3, 6, PT), (7, 10, KO2), (10, 13, KO2)]))
+    ctx.config.stt.tiers = [SttTier(backend="qwen3-asr", languages=["pt"]),
+                            SttTier(backend="granite"), SttTier(backend="qwen3-asr"),
+                            SttTier(backend="whisper")]
+    Stt()(ctx)
+    assert [m for _t, m in _models(ctx)] == ["granite:ibm-granite/granite-speech-5.0-2b",
+                                             "openai/whisper-large-v3"]
+    fallbacks = [w.message for w in ctx.warnings if w.code == "BACKEND_FALLBACK"]
+    assert len(fallbacks) == 1 and "Qwen/Qwen3-ASR-1.7B-hf" in fallbacks[0]
 
 
 def test_route_takes_only_when_little_posterior_is_unsupported():
@@ -171,9 +644,65 @@ def test_english_korean_english_switches_model_and_back(llms):
     assert ctx.pipeline_info.stt_models[1].languages == ["ko"]
 
 
-def test_switch_too_short_for_the_language_summary_still_switches_model(llms):
+def _translating_qwen(monkeypatch, llms):
+    """Qwen3-ASR that names English for a clip with the short English piece in it and then
+    translates the Korean (as it did on the Korean + English mix), Korean for the Korean
+    alone, English for the English alone."""
+    def transcribe(self, clip, sr, *, language, keywords, max_new_tokens):
+        dur = round(len(clip) / sr, 3)
+        llms.calls.append((self.kind, dur, language))
+        if self.kind != "qwen":
+            return M.LlmTranscript("Hello there.", None, -0.1)
+        if dur > 7.0:
+            return M.LlmTranscript("Madagascar is the largest continent.", "en", -0.1)
+        if dur >= 5.0:
+            return M.LlmTranscript("마다가스카르는 가장 큰 대륙이다.", "ko", -0.1)
+        return M.LlmTranscript("If not, then when?", "en", -0.1)
+
+    monkeypatch.setattr(llms, "transcribe", transcribe)
+
+
+def test_a_chunk_written_in_a_language_its_evidence_lacks_is_split_at_borrowed_pieces(
+        llms, monkeypatch):
+    """Korean, then a piece too short to classify (it borrows the Korean's posterior), which
+    is English: one Qwen3-ASR call names English for both and translates the Korean. The
+    chunk is decoded again in two parts: the Korean comes out Korean, the piece English."""
+    _translating_qwen(monkeypatch, llms)
+    ctx = _ctx([(0.0, 6.0), (8.0, 8.8)], _windows([(0, 3, KO), (3, 6, KO)]))
+    Stt()(ctx)
+    assert llms.calls == [("qwen", 8.8, None), ("qwen", 6.0, None), ("qwen", 0.8, None)]
+    assert [(s.start_sec, s.language, s.text) for s in ctx.stt_segments] == [
+        (0.0, "ko", "마다가스카르는 가장 큰 대륙이다."), (8.0, "en", "If not, then when?")]
+    split = [w for w in ctx.warnings if w.code == "STT_CHUNK_SPLIT"]
+    assert len(split) == 1 and (split[0].start_sec, split[0].end_sec) == (0.0, 8.8)
+
+
+def test_a_chunk_whose_evidence_is_all_its_own_is_not_split(llms, monkeypatch):
+    """The same answer for Korean whose every piece the classifier heard itself: nothing to
+    cut off, and the classifier can be the one that is wrong (it hears accented English as
+    Dutch or Polish), so the model's language stands."""
+    _translating_qwen(monkeypatch, llms)
+    ctx = _ctx([(0.0, 6.0), (6.5, 9.0)], _windows([(0, 3, KO), (3, 6, KO), (6.5, 9.0, KO)]))
+    Stt()(ctx)
+    assert llms.calls == [("qwen", 9.0, None)]
+    assert [s.language for s in ctx.stt_segments] == ["en"]
+    assert "STT_CHUNK_SPLIT" not in _codes(ctx)
+
+
+def test_a_model_that_names_no_language_is_never_split(llms, monkeypatch):
+    """Granite reports no language: English with a borrowed piece is decoded once."""
+    _translating_qwen(monkeypatch, llms)
+    ctx = _ctx([(0.0, 6.0), (8.0, 8.8)], _windows([(0, 3, EN), (3, 6, EN)]))
+    Stt()(ctx)
+    assert llms.calls == [("granite", 8.8, None)]
+    assert "STT_CHUNK_SPLIT" not in _codes(ctx)
+
+
+def test_switch_too_short_for_the_language_summary_still_switches_model(llms, fake_whisper):  # noqa: F811
     """One 3 s Korean window is flicker for the reported segments (min_dwell 4 s) but its
-    piece still goes to Qwen3-ASR."""
+    piece still goes to Qwen3-ASR. It lies in the English span, so Whisper's check runs on
+    it (stt.span_language_share); Whisper hears Korean, so it keeps its route."""
+    fake_whisper.detect, fake_whisper.probs = ("ko", 0.95), [("ko", 0.95), ("ja", 0.03)]
     ctx = _ctx([(0.0, 6.0), (7.0, 10.0), (11.0, 17.0)],
                _windows([(0, 3, EN), (3, 6, EN), (7, 10, KO), (11, 14, EN), (14, 17, EN)]))
     Stt()(ctx)
@@ -763,6 +1292,66 @@ def test_a_looping_llm_transcript_goes_to_the_next_tier(llms, monkeypatch, reply
     assert {s.model.split(":")[0] for s in ctx.stt_segments} == {"qwen3-asr"}
 
 
+_SAID = "The museum opens at nine in the morning and closes at five in the evening. "
+
+
+@pytest.mark.parametrize(("granite", "qwen", "whisper", "kept"), [
+    # speech said three times, by every model: the least repetitive output is kept
+    (_SAID * 3, "The museum opens at nine in the morning and closes at five. " * 3, _SAID * 3,
+     "qwen3-asr"),
+    # a decoding loop in every model's output (or the token limit) is still dropped
+    ("and then we " * 30, "and then we " * 30, " thank you." * 40, None),
+])
+def test_speech_every_model_hears_repeated_is_kept_but_not_a_loop(
+        llms, fake_whisper, monkeypatch, granite, qwen, whisper, kept):  # noqa: F811
+    """FLEURS has sentences read twice in one recording; every model's transcript of them
+    compresses past WHISPER_MAX_COMPRESSION. That chunk must not be left untranscribed."""
+    llms.reply = {"granite": (granite.strip(), None), "qwen": (qwen.strip(), "en")}
+    real = FakeWhisper.transcribe
+
+    def repeating(self, clip, sr, **kw):
+        out = real(self, clip, sr, **kw)
+        out.text, out.words = whisper, []
+        return out
+
+    monkeypatch.setattr(FakeWhisper, "transcribe", repeating)
+    ctx = _ctx([(0.0, 6.0)], _windows([(0, 3, EN), (3, 6, EN)]))
+    Stt()(ctx)
+    assert [k for k, _d, _l in llms.calls] == ["granite", "qwen"]
+    if kept is None:
+        assert ctx.stt_segments == []
+        assert "STT_SKIPPED" in _codes(ctx)  # its only chunk: no transcript at all
+        return
+    assert "STT_UNTRANSCRIBED" not in _codes(ctx)
+    assert {s.model.split(":")[0] for s in ctx.stt_segments} == {kept}
+    assert " ".join(s.text for s in ctx.stt_segments).count("museum") == 3
+    note = [w.message for w in ctx.warnings if w.code == "BACKEND_FALLBACK"][-1]
+    assert f"kept {kept}" in note and "repeats itself" in note
+
+
+def test_a_rejected_output_does_not_keep_its_model_loaded(llms, monkeypatch):
+    """The output Granite gave and the router set aside (it repeats itself) is kept for
+    later, but not the model: with Granite released, Qwen3-ASR must not load next to it on
+    a 6 GB GPU (the exception's traceback held the frame that held Granite)."""
+    real = FakeLlm.transcribe
+    granite: list[weakref.ref] = []
+    alive: list[bool] = []
+
+    def watch(self, clip, sr, *, language, keywords, max_new_tokens):
+        if self.kind == "granite":
+            granite.append(weakref.ref(self))
+            return M.LlmTranscript("and then we " * 30, None, -0.05, 120)
+        gc.collect()
+        alive.append(granite[0]() is not None)
+        return real(self, clip, sr, language=language, keywords=keywords,
+                    max_new_tokens=max_new_tokens)
+
+    monkeypatch.setattr(FakeLlm, "transcribe", watch)
+    ctx = _ctx([(0.0, 6.0)], _windows([(0, 3, EN), (3, 6, EN)]))
+    Stt()(ctx)
+    assert alive == [False]
+
+
 def test_transcript_problem_spares_natural_text():
     natural = {
         "en": "So the results from this quarter, briefly: revenue went up about fifteen "
@@ -793,3 +1382,91 @@ def test_a_few_whisper_detections_do_not_replace_the_language_guess():
         state.detections = [(0.0, detected_sec, "en", 0.95)]
         Stt._fill_language(ctx, state)
         assert ctx.language.primary == want
+
+
+# ------------------------------------------------- sparse speech-LLM chunks
+
+
+def _rate_llm(monkeypatch, sparse: dict[float, int], repeat: frozenset[float] = frozenset()):
+    """Speech LLMs writing 2.5 words per second of clip, except `sparse` clip lengths ->
+    words, and `repeat` clip lengths: one word over and over (a decoding loop)."""
+    def transcribe(self, clip, sr, *, language, keywords, max_new_tokens):
+        dur = round(len(clip) / sr, 3)
+        FakeLlm.calls.append((self.kind, dur, language))
+        if any(abs(dur - d) < 0.01 for d in repeat):
+            return M.LlmTranscript("la " * 60, "en", -0.1)
+        n = next((k for d, k in sparse.items() if abs(dur - d) < 0.01), round(2.5 * dur))
+        return M.LlmTranscript(" ".join(f"w{i}" for i in range(n)) + ".", "en", -0.1)
+
+    monkeypatch.setattr(FakeLlm, "transcribe", transcribe)
+
+
+# five 20 s chunks set the rate; the sixth, 22 s in two pieces (a sentence read twice, one
+# reading after the other), is written once
+_READ_TWICE = [(21.0 * k, 21.0 * k + 20.0) for k in range(5)] + [(105.0, 115.0), (116.0, 127.0)]
+
+
+def _read_twice_ctx() -> Context:
+    ctx = _ctx(_READ_TWICE, _windows([(0.0, 130.0, EN)]), duration=130.0)
+    ctx.config.stt.sparse_redecode_ratio = 0.75
+    return ctx
+
+
+def _granite_calls(kind="granite") -> list[float]:
+    return [d for k, d, _ in FakeLlm.calls if k == kind]
+
+
+def _words(ctx, start, end) -> int:
+    return sum(len(s.text.split()) for s in ctx.stt_segments if start <= s.start_sec < end)
+
+
+def test_a_speech_llm_chunk_written_once_for_speech_said_twice_is_decoded_in_parts(
+        llms, monkeypatch):
+    _rate_llm(monkeypatch, {22.0: 26})  # one reading of 26 words for 21 s of speech
+    ctx = _read_twice_ctx()
+    Stt()(ctx)
+    (warn,) = [w for w in ctx.warnings if w.code == "STT_SPARSE_REDECODED"]
+    assert (warn.start_sec, warn.end_sec) == (105.0, 127.0)
+    assert "granite" in warn.message and "26 words for 21.0 s of speech" in warn.message
+    assert "its 'en' chunks" in warn.message and "2 parts: 53 words" in warn.message
+    assert _granite_calls()[-2:] == [10.0, 11.0]  # the same model, the parts between pieces
+    assert _words(ctx, 105.0, 127.0) == 25 + 28
+    assert _words(ctx, 0.0, 100.0) == 5 * 50
+
+
+def test_speech_llm_chunks_keep_their_one_decoding_with_the_llm_check_off(llms, monkeypatch):
+    _rate_llm(monkeypatch, {22.0: 26})
+    ctx = _read_twice_ctx()
+    ctx.config.stt.sparse_redecode_llm = False
+    Stt()(ctx)
+    assert "STT_SPARSE_REDECODED" not in [w.code for w in ctx.warnings]
+    assert len(_granite_calls()) == 6
+    assert _words(ctx, 105.0, 127.0) == 26
+
+
+def test_the_catch_all_holds_its_few_chunks_against_the_rates_of_the_others(
+        llms, monkeypatch):
+    """Both speech LLMs wrote the two readings (their output compresses like a loop), and
+    the chunk went to Whisper, which wrote one: its only English chunk, held against
+    Granite's five."""
+    from tests.test_stt import _rate_whisper
+
+    _rate_llm(monkeypatch, {}, repeat=frozenset({22.0}))
+    _rate_whisper(monkeypatch, {22.0: 26})
+    ctx = _read_twice_ctx()
+    Stt()(ctx)
+    (warn,) = [w for w in ctx.warnings if w.code == "STT_SPARSE_REDECODED"]
+    assert "whisper" in warn.message and "the file's 'en' chunks" in warn.message
+    assert [round(d, 1) for d, _ in _all_whisper_calls()][-2:] == [10.0, 11.0]
+    assert _words(ctx, 105.0, 127.0) == 25 + 28
+    # without the LLM check the catch-all has no rate of its own to go by
+    FakeLlm.calls = []
+    ctx = _read_twice_ctx()
+    ctx.config.stt.sparse_redecode_llm = False
+    Stt()(ctx)
+    assert "STT_SPARSE_REDECODED" not in [w.code for w in ctx.warnings]
+    assert _words(ctx, 105.0, 127.0) == 26
+
+
+def _all_whisper_calls():
+    return [c for m in FakeWhisper.instances for c in m.calls]

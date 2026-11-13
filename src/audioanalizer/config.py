@@ -55,15 +55,34 @@ class SttTier(_Cfg):
 
 
 def _default_tiers() -> list[SttTier]:
+    # Per language, the model measured best (bench/RESULTS.md, FLEURS, VoxPopuli and the
+    # language mixes, 150 utterances per language, moved only where the paired 95 % interval
+    # excludes no difference and no set says the opposite): Whisper for Spanish, German and
+    # Italian, Qwen3-ASR for Portuguese. Italian went to Whisper once sparse chunks were
+    # decoded again (stt.sparse_redecode_ratio): before, Whisper skipped whole sentences of
+    # parliament speech (VoxPopuli) and was clearly worse there. German followed once short
+    # pieces the classifier misplaces took their span's language (stt.span_language_share)
+    # and sentences skipped beside well-decoded speech were decoded again
+    # (stt.sparse_hole_ratio): Whisper clearly better on FLEURS, level on VoxPopuli.
+    # Japanese followed on 650 FLEURS utterances (2026-11-12): sentences read twice in a row,
+    # which the speech LLMs write once, and Whisper clearly ahead of Granite even with their
+    # chunks decoded again (stt.sparse_redecode_llm), read once too; the Japanese mixes
+    # level or better. On Portuguese Whisper is level with Qwen3-ASR on FLEURS and dropped
+    # whole utterances in a session mixed with English. The narrowed tiers come first and
+    # take a piece only when 80 % of its posterior is on their languages, so mixed Spanish,
+    # Portuguese or Japanese with English still reaches Granite, and mixed Italian and
+    # English Qwen3-ASR.
     return [
-        SttTier(backend="granite"),
-        SttTier(backend="qwen3-asr"),
+        SttTier(backend="whisper", languages=["es", "de", "it", "ja"]),
+        SttTier(backend="qwen3-asr", languages=["pt"]),
+        SttTier(backend="granite"),  # English, French, and the mixes with English
+        SttTier(backend="qwen3-asr"),  # Korean, Chinese and its other languages
         SttTier(backend="whisper"),
     ]
 
 
 class SttConfig(_Cfg):
-    # tiered: IBM Granite Speech -> Qwen3-ASR -> Whisper, chosen per piece of speech by its
+    # tiered: Whisper / Qwen3-ASR / IBM Granite Speech, chosen per piece of speech by its
     # language (see `tiers`); whisper: one model for everything.
     backend: Literal["tiered", "whisper", "none"] = "tiered"
     tiers: list[SttTier] = Field(default_factory=_default_tiers, min_length=1)
@@ -83,6 +102,37 @@ class SttConfig(_Cfg):
     # language detection on it, multiplied with the classifier's posterior, routes it again
     # (the classifier hears much far-field and accented English as Welsh, Latin, Swahili).
     whisper_route_check: bool = True
+    # A chunk in a language span, with no more speech than language_id.min_dwell_sec (too
+    # short for a span of its own), whose language-ID posterior gives the languages of the
+    # file's spans less than half (a language the file shows nowhere else) is checked by
+    # Whisper's detection too (with whisper_route_check), whatever route it was planned
+    # for; it takes the span language when Whisper gives that language at least this share
+    # of what it gives its own top language, and more than the classifier's language,
+    # failing that the file's span language Whisper hears most, on the same terms (a
+    # longer chunk left to the catch-all Whisper is forced to that language rather than
+    # its span's; 0: off). German cut into 1-2 s pieces the classifier is sure are Luxembourgish, Yiddish
+    # or Czech, which Whisper hears as German, is then decoded as German, with the speech
+    # around it.
+    span_language_share: float = Field(0.8, ge=0, le=1)
+    # Such a chunk that takes a language a speech LLM transcribes joins that LLM's chunks
+    # around it (False), or is decoded by Whisper alone, forced to it (True: Granite left
+    # out the start of German chunks a piece merged into, when German went to Granite; on
+    # French, cut out of Granite's sentences, 1-3 s pieces lost words: FLEURS French 9.23
+    # with it, 8.63 without).
+    span_piece_alone: bool = False
+    # Such a chunk that takes no language there, and on which the two detectors' top
+    # languages differ (the classifier Tatar, Whisper Russian, on 1.3 s of "Denken Sie
+    # daran"), is decoded by Whisper alone, forced to its span language; when Whisper's
+    # detection vetoes that language (min_forced_language_prob) it is decoded in both and
+    # the more probable decoding is kept (as rescore_language_mass does). A short switch
+    # both detectors hear stays as it was. False: off.
+    span_doubt_rescore: bool = True
+    # A segment's language label is checked against its words: when, among English,
+    # Spanish, French, German, Portuguese and Italian, another language's own function
+    # words (data/lexicons/stopwords.json, those no other of the six lists) clearly
+    # dominate it, the label moves to that language; the text stays as it is. Whisper forced
+    # to a German span writes the English it hears in English, labelled German. False: off.
+    text_language_check: bool = True
     # Unload a tier's model before the next tier loads (8 GB VRAM holds one at a time).
     unload_between_tiers: bool = True
     # Word timings for tiers that return plain text (granite, qwen3-asr): forced alignment.
@@ -113,6 +163,33 @@ class SttConfig(_Cfg):
     # the classifier and Whisper's detection can hear Welsh-accented English as Welsh, and
     # Whisper decoding English in Welsh translates it. 0: off.
     rescore_language_mass: float = Field(0.1, ge=0, le=1)
+    # Whisper can skip whole sentences inside its 30 s window (parliament speech: a 22-word
+    # sentence came out as "Grazie a tutti."). A Whisper chunk with fewer words (characters
+    # in languages written without spaces) per second of speech than this share of the
+    # median of its route's chunks in that language is decoded again in parts of at most
+    # `sparse_part_sec` (and half the chunk), and the parts are kept when they hold clearly
+    # more (STT_SPARSE_REDECODED). A chunk spanning less than 10 s is not cut: in parts of
+    # 3 s or less Whisper writes its filler phrases ("Vielen Dank."). 0: off.
+    sparse_redecode_ratio: float = Field(0.75, ge=0, lt=1)
+    sparse_part_sec: float = Field(12.0, gt=0, le=30.0)
+    # A sentence skipped beside well-decoded speech leaves the chunk's rate near the median
+    # (three short utterances after a long one: only the last was written). So a chunk is
+    # decoded again in parts too when one of its stretches of speech of 1 s or more holds
+    # fewer words (by Whisper's word times) per second than this share of that median;
+    # the parts are then cut before and after such a stretch. 0: off.
+    sparse_hole_ratio: float = Field(0.25, ge=0, lt=1)
+    # The speech LLMs (Granite, Qwen3-ASR) can write a sentence said twice in a row once:
+    # their chunks are held to the same rate (`sparse_redecode_ratio`) and decoded again in
+    # parts by the same model (no hole check: their text has no word times until aligned).
+    # A route with fewer than five chunks of its own in a language (the catch-all) is held
+    # against the rates of the chunks the routes before it decoded in that language.
+    # False: Whisper chunks only, each route against its own.
+    sparse_redecode_llm: bool = True
+    # Whisper writes subtitle credits it learned from videos over a pause or speech it does
+    # not make out ("ご視聴ありがとうございました", "Thanks for watching!", "Amara.org"),
+    # inside real text too: they are removed from its output (STT_FILLER_REMOVED; the list
+    # is stt_models.WHISPER_FILLERS). False keeps them.
+    whisper_drop_fillers: bool = True
     word_timestamps: bool = True
     # Whisper text in a language the aligner covers is retimed by it, keeping Whisper's
     # word probabilities: Whisper's own (DTW) word starts run ~0.1 s early. False keeps DTW.

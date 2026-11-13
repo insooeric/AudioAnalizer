@@ -5,7 +5,7 @@ device: auto
 offline: true
 
 stt:
-  backend: tiered                # Granite (en fr de es pt ja) -> Qwen3-ASR -> Whisper
+  backend: tiered                # es de it: Whisper, pt: Qwen3-ASR, en fr ja: Granite, rest: Qwen3-ASR -> Whisper
   model: openai/whisper-large-v3 # the Whisper tier (transformers)
   keywords: []                   # names / jargon to bias recognition towards
   per_language_models: {}        # e.g. { "sw": "<a Whisper fine-tune repo or folder>" }

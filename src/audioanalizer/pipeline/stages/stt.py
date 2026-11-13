@@ -14,11 +14,33 @@ Coverage, routing and language are separate decisions:
   power: a language the file speaks elsewhere keeps its weight, a stray guess the file
   shows nowhere else (the classifier's Welsh on English) loses it. A chunk that only the
   catch-all Whisper takes is checked first (``stt.whisper_route_check``): Whisper's own
-  language detection on it, multiplied with the classifier's posterior, routes it again. A route *takes* a piece when its languages hold at least
+  language detection on it, multiplied with the classifier's posterior, routes it again.
+  So is a chunk too short for a span of its own (``language_id.min_dwell_sec``) whose
+  posterior gives the languages of the file's language-ID spans less than half, whatever
+  its route: when Whisper's detection gives the language of the span
+  it lies in at least ``stt.span_language_share`` of its top language, the chunk takes
+  the span language (a 1-2 s piece of German the classifier hears as Afrikaans or
+  Czech), failing that the file language Whisper hears most, on the same terms (English
+  inside a Korean span the classifier hears as Uzbek); it goes to that language's route,
+  or, when that is a speech LLM, to Whisper alone in that language (an LLM leaves out the
+  start of a chunk a piece merges into). A longer one left on the catch-all is forced to
+  that other language instead of its span's, the veto and the rescoring still weighing
+  it. One that takes no language and on which the two detectors' top languages differ
+  (``stt.span_doubt_rescore``: German as Tatar and as Russian) goes to Whisper alone,
+  forced to its span language; when the veto sets that language aside, it is decoded in
+  both and the more probable decoding is kept. With
+  the check on, pieces whose posteriors barely overlap (``_MIN_EVIDENCE_OVERLAP``)
+  are not merged before it, so English the classifier cannot place is not checked
+  together with the Spanish beside it; then neighbouring chunks that one model transcribes the same way (the same route, or a
+  Whisper tier and the catch-all Whisper) are merged again up to ``stt.max_chunk_sec``, so
+  a stray language guess on one piece does not leave a few seconds of speech to be
+  decoded alone; not when their own evidence (Whisper's detection, else the posterior)
+  gives two languages, since one decoding would write both in one. A route *takes* a piece when its languages hold at least
   ``1 - stt.max_unsupported_mass`` of that posterior; the piece goes to the first route that
   takes it. Routes, in order: ``per_language_models`` entries, then the backend's models
-  (``tiered``: ``stt.tiers``, by default IBM Granite Speech -> Qwen3-ASR -> Whisper), then the
-  default Whisper model, which takes anything. A piece without windows of its own (too short
+  (``tiered``: ``stt.tiers``, by default Whisper for Spanish, German and Italian, Qwen3-ASR for
+  Portuguese, IBM Granite Speech, Qwen3-ASR, Whisper), then the default Whisper model,
+  which takes anything. A piece without windows of its own (too short
   to classify) takes, in this order: the posterior of the same diarized speaker's nearest
   classified piece within ``_FILL_SAME_SPEAKER_SEC``; its language span ({span language:
   1}); the posterior of the nearest classified piece. Consecutive pieces with one
@@ -27,14 +49,22 @@ Coverage, routing and language are separate decisions:
 - When no piece of the file has language evidence (language ID did not run) and some route
   is restricted to some languages, Whisper's language detection scores each chunk first.
 - Execution: chunks run grouped by route, in route order, with one model loaded at a time
-  (``stt.unload_between_tiers``: 8 GB of VRAM holds one). A route whose model cannot be
-  loaded passes its chunks to the next route that takes them (BACKEND_FALLBACK); when none
-  is left they are untranscribed. Output order is by time, whatever ran first.
+  (``stt.unload_between_tiers``: 8 GB of VRAM holds one); routes that share a model (a
+  Whisper tier for some languages and the catch-all Whisper) run back to back, so it loads
+  once. A route whose model cannot be loaded passes its chunks to the next route that
+  takes them (BACKEND_FALLBACK); when none is left they are untranscribed. Output order is
+  by time, whatever ran first.
 - Language: a chunk's language is the one language ID trusts for it (exactly one language
   of ``ctx.language.segments`` overlaps it and covers at least half of it), else None. It is
   passed to the model only by routes with ``force_language`` (Whisper by default);
   Granite and Qwen3-ASR detect the language themselves, which keeps Korean-with-English
-  speech intact. For forcing routes a chunk never spans a language switch LID found. A
+  speech intact. Qwen3-ASR names one language per call and translates the rest into it:
+  when it writes a chunk in a language the chunk's evidence gives less than
+  ``_MIN_EVIDENCE_OVERLAP`` and the chunk holds pieces too short to classify (their
+  evidence borrowed from a neighbour or a span, which runs over unclassified speech), those
+  pieces are most likely another language that came in with the rest, so the chunk is
+  decoded again in runs of pieces with and without evidence of their own
+  (STT_CHUNK_SPLIT). For forcing routes a chunk never spans a language switch LID found. A
   language Whisper has no token for (VoxLingua107's sco, ceb, war ...) is detected, not
   forced; one Whisper rejects anyway is retried with detection (STT_LANGUAGE_REJECTED).
   Before a language is forced on Whisper, Whisper's own detection on the chunk must give it
@@ -44,6 +74,11 @@ Coverage, routing and language are separate decisions:
   at least ``stt.rescore_language_mass``, Whisper decodes it in that language too and the more probable decoding (mean token
   log-probability) is kept: both detectors can hear Welsh-accented English as Welsh, and
   the English decoding of English is more probable than its Welsh translation.
+- Labels: a segment's language is the one it was decoded in, then checked against its
+  words (``stt.text_language_check``): when another language's own function words clearly
+  dominate it (English, Spanish, French, German, Portuguese, Italian; ``text_language``),
+  the label moves there and the text stays (STT_LANGUAGE_RELABELLED). Whisper forced to a
+  German span writes the English it hears in English.
 
 Backends (``stt_models``, all on Hugging Face transformers, weights from the HF cache
 ``models_dir/hub``, local files only when ``config.offline``: nothing is downloaded at
@@ -59,18 +94,31 @@ runtime):
   (``stt.align_whisper``: DTW starts run ~0.1 s early even inside speech), each word
   keeping Whisper's probability (``carry_confidence``); the DTW words are kept when the
   aligner is missing or fails. The chunk's text is split into segments at sentence ends
-  and long gaps, like the speech-LLM text below.
+  and long gaps, like the speech-LLM text below. Whisper can skip whole sentences inside
+  its window: a chunk with fewer words per second of speech than
+  ``stt.sparse_redecode_ratio`` of the median of its route's chunks in its language is
+  decoded again in parts, which are kept when they hold clearly more (STT_SPARSE_REDECODED);
+  so is a chunk with a stretch of speech holding fewer words than
+  ``stt.sparse_hole_ratio`` of that median, cut there (a short utterance skipped beside a
+  long one). The subtitle credits Whisper learned from videos ("ご視聴ありがとうござい
+  ました", "Thanks for watching!") are removed from its output (``stt.whisper_drop_fillers``,
+  STT_FILLER_REMOVED).
 - ``granite`` / ``qwen3-asr``: speech-LLM ASR returning text, the language (Qwen3-ASR) and
   token scores; words are timed afterwards by the forced aligner (``stt.aligner``),
   without per-word confidence. An alignment that raises (CUDA out of memory on a small
   GPU) is retried once, then by a CPU copy of the aligner. Text the aligner still cannot
-  time keeps ``words=[]`` (STT_NO_WORD_TIMINGS, naming what it raised).
+  time keeps ``words=[]`` (STT_NO_WORD_TIMINGS, naming what it raised). A speech LLM can
+  write a sentence said twice in a row once: its chunks are held to the same rate as
+  Whisper's (``stt.sparse_redecode_llm``) and decoded again in parts by the same model.
 - ``none``: no transcript (acoustic tier only), STT_SKIPPED warning.
 
 A chunk whose model fails on it (CUDA out of memory, a model error) or whose output looks
 like a decoding loop (``stt_models.transcript_problem``: text that repeats itself, or a
 speech LLM running into ``llm_max_new_tokens``) goes to its next route with warning
-BACKEND_FALLBACK; after the last one it is left untranscribed (STT_UNTRANSCRIBED).
+BACKEND_FALLBACK; after the last one it is left untranscribed (STT_UNTRANSCRIBED). The
+exception: when the only fault of the outputs is that they repeat themselves, mildly
+(``REPEAT_KEEP_MAX_COMPRESSION``: a sentence said twice, not a loop), the least repetitive
+one is kept (BACKEND_FALLBACK names it).
 
 When no model can be loaded, the transcript tier is skipped (STT_SKIPPED). When language ID
 deferred to us (``ctx.extras["language_from_stt"]``), ``ctx.language`` is built from
@@ -82,6 +130,8 @@ from __future__ import annotations
 
 import bisect
 import gc
+import math
+import re
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -106,7 +156,8 @@ from audioanalizer.pipeline.stages.language_id import (
     undetermined_language,
 )
 from audioanalizer.schema import output as S
-from audioanalizer.text.tokenize import sentence_ends
+from audioanalizer.text.lexicons import Lexicons
+from audioanalizer.text.tokenize import SCRIPTIO_CONTINUA, sentence_ends
 
 _STT_SR = 16000  # every backend takes 16 kHz mono
 # What loading a model raises when the install or its weights are missing or broken:
@@ -127,6 +178,46 @@ _FILL_SAME_SPEAKER_SEC = 60.0
 _POOL_FLOOR = 1e-4
 # Whisper language-detection probabilities below this are dropped from a chunk's posterior.
 _DETECTION_FLOOR = 1e-3
+# Two pieces (or chunks) are decoded together only when their language evidence overlaps
+# this much (the sum over languages of the smaller probability): a model writes a chunk in
+# one language, so English next to Spanish would come out in Spanish, while German the
+# classifier half hears as Luxembourgish still overlaps German.
+_MIN_EVIDENCE_OVERLAP = 0.3
+# Skipped speech (stt.sparse_redecode_ratio): a chunk is checked when it holds at least
+# _SPARSE_MIN_SPEECH_SEC of speech and spans _SPARSE_MIN_CHUNK_SEC, against the median rate
+# of its route's chunks in its language that hold at least _SPARSE_MEDIAN_SPEECH_SEC, when
+# there are at least _SPARSE_MIN_CHUNKS of those (a few chunks give no rate to hold one
+# against). No chunk spanning less than that is decoded again, for its rate or its holes:
+# it would be cut into parts of 3 s or less, where Whisper writes its filler phrases
+# ("Vielen Dank.", "ご視聴ありがとうございました"): the five chunks of 7.3 s or less decoded
+# again on the bench all came out worse, those of 15 s or more better but one.
+_SPARSE_MIN_SPEECH_SEC = 3.0
+_SPARSE_MIN_CHUNK_SEC = 10.0
+_SPARSE_MEDIAN_SPEECH_SEC = 5.0
+_SPARSE_MIN_CHUNKS = 5
+# stt.sparse_hole_ratio: a stretch of speech (touching VAD pieces joined) this long or
+# longer is a hole when it holds too few of the chunk's words.
+_HOLE_MIN_SEC = 1.0
+# The parts replace the one decoding only when they hold at least this many times its
+# units plus one per part (a word at a part boundary can come out in both), and 3 more.
+_SPARSE_KEEP_GAIN = 1.15
+_SPARSE_MIN_GAIN = 3
+# stt.span_language_share: a chunk whose posterior gives the file's span languages less
+# than this doubts its span, and Whisper's check runs on it whatever its route.
+_SPAN_DOUBT = 0.5
+# stt.text_language_check: the languages whose function words are weighed (each by the
+# entries of its stopwords.json list that no other of these lists holds); a segment is
+# relabelled when it has at least _TEXT_CHECK_MIN_WORDS words, at least
+# _TEXT_CHECK_MIN_HITS and _TEXT_CHECK_MIN_SHARE of them another language's own, and
+# more than _TEXT_CHECK_RATIO times as many as its label's own. Replayed on 783 segments
+# of the German and Spanish bench runs with a dump: 29 of 44 wrong labels fixed, none
+# broken; on 1,700 utterances of single-language runs nothing moves.
+_TEXT_CHECK_LANGUAGES = ("en", "es", "fr", "de", "pt", "it")
+_TEXT_CHECK_MIN_WORDS = 4
+_TEXT_CHECK_MIN_HITS = 2
+_TEXT_CHECK_MIN_SHARE = 0.2
+_TEXT_CHECK_RATIO = 2.0
+_TEXT_WORD = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)?")
 
 # Whisper's language tokens (generation_config.lang_to_id of openai/whisper-large-v3).
 _WHISPER_LANGS = frozenset({
@@ -227,6 +318,15 @@ class Chunk:
     posterior: dict[str, float] | None = None
     # Whisper's own language detection on it, when the route check ran one
     heard: dict[str, float] | None = None
+    # its pieces without language-ID windows of their own (too short to classify), whose
+    # posterior was borrowed from a neighbour or a language span (``_inherit_posteriors``)
+    borrowed: list[tuple[float, float]] = field(default_factory=list)
+    # its language is its span's or another of the file's, given by Whisper's check
+    # (``_span_choice``): the forced-language veto does not ask the same detection again
+    span_trusted: bool = False
+    # it doubts its span and the two detectors disagree on it (``stt.span_doubt_rescore``):
+    # a veto of its span language is weighed against decoding in that language
+    span_doubted: bool = False
     _post_sec: float = 0.0  # seconds of evidence behind `posterior`
 
     def add_evidence(self, posterior: dict[str, float] | None, sec: float) -> None:
@@ -254,6 +354,8 @@ class _Piece:
 class _Job:
     chunk: Chunk
     candidates: list[Route]  # routes that take the chunk, best first
+    # (kind, model) of the models that decoded the chunk and failed: not asked again
+    failed: set[tuple[str, str]] = field(default_factory=set)
 
 
 _DETECTION_MIN_COVERAGE = 0.5  # share of the speech Whisper's detections must cover
@@ -261,7 +363,28 @@ _DETECTION_MIN_COVERAGE = 0.5  # share of the speech Whisper's detections must c
 
 class SuspectTranscript(Exception):
     """A model's output for a chunk looks like a decoding loop, not speech: the chunk goes
-    to its next route like a chunk the model failed on."""
+    to its next route like a chunk the model failed on. It carries the segments the output
+    would have made, its compression ratio and whether it ran into the token limit, for
+    the case where every route's output repeats itself (Stt._keep_repeated)."""
+
+    def __init__(self, problem: str, segments: list[SttSegment], text: str,
+                 truncated: bool = False) -> None:
+        super().__init__(problem)
+        self.segments = segments
+        self.ratio = M.compression_ratio(text)
+        self.truncated = truncated
+
+
+class MixedChunk(Exception):
+    """A speech LLM wrote a chunk in a language its language evidence barely gives
+    (``_MIN_EVIDENCE_OVERLAP``), and the chunk holds pieces whose evidence was borrowed:
+    most likely another language's speech, too short to classify, that came in with the
+    rest. Qwen3-ASR names one language per call and then translates the rest into it
+    ("마다가스카르는 ..." -> "Madagascar is ..."). The chunk is decoded again in parts."""
+
+    def __init__(self, language: str, share: float) -> None:
+        super().__init__(f"wrote it in {language!r}, which its evidence gives {share:.2f}")
+        self.language, self.share = language, share
 
 
 @dataclass
@@ -273,7 +396,16 @@ class _Pass:
     detector: str | None = None  # model whose language detection filled `detections`
     detected: set[int] = field(default_factory=set)  # id() of the chunks in `detections`
     untranscribed: list[tuple[Chunk, str]] = field(default_factory=list)
+    # id() of a chunk -> the outputs that looked like a loop: (route, segments, compression
+    # ratio, ran into the token limit). Not the exception: its traceback holds the frames
+    # that hold the model, which _release could then not free.
+    suspects: dict[int, list[tuple[Route, list[SttSegment], float, bool]]] = field(
+        default_factory=dict)
     used: dict[Route, dict[str, float]] = field(default_factory=dict)  # lang -> seconds
+    # language -> units per second of speech of the chunks decoded so far (those holding
+    # _SPARSE_MEDIAN_SPEECH_SEC or more), every route's: the sparse check's reference for
+    # a route with too few chunks of its own
+    rates: dict[str, list[float]] = field(default_factory=dict)
     # chunk text for the forced aligner: speech-LLM text (no words) and Whisper text in the
     # aligner's languages (its DTW words kept as the fallback)
     untimed: list[SttSegment] = field(default_factory=list)
@@ -300,23 +432,35 @@ class Stt:
         assert ctx.audio is not None, "stt requires ctx.audio"
         audio = _to_stt_rate(ctx.audio, ctx.sample_rate)
         spans = ctx.language.segments if ctx.language is not None else []
+        file_langs = frozenset(canonical_lang(sp.language) for sp in spans)
+        dwell = ctx.config.language_id.min_dwell_sec  # shorter speech has no span of its own
         routes = resolve_routes(cfg)
+        narrowed = any(r.languages is not None for r in routes)
+        checking = narrowed and cfg.whisper_route_check and cfg.backend == "tiered"
         chunks = plan_chunks(
             ctx.speech_regions, spans, audio, _STT_SR, cfg.max_chunk_sec,
             windows=ctx.language_windows, routes=routes,
             max_unsupported_mass=cfg.max_unsupported_mass, diar=ctx.diar_segments,
             pooling=cfg.window_pooling, file_prior=cfg.file_language_prior,
+            split_on_evidence=checking,
         )
 
         state = _Pass()
-        if any(r.languages is not None for r in routes):
+        if narrowed:
             unknown = [c for c in chunks if c.posterior is None]
-            check = [c for c in chunks if c.posterior is not None and _catch_all(c, routes)
-                     ] if cfg.whisper_route_check and cfg.backend == "tiered" else []
-            self._detect_unknown(ctx, cfg, unknown, audio, routes, state, check=check)
+            check = [c for c in chunks if c.posterior is not None and (
+                _catch_all(c, routes)
+                or (cfg.span_language_share > 0 and _doubts_span(c, file_langs, dwell)))
+                     ] if checking else []
+            self._detect_unknown(ctx, cfg, unknown, audio, routes, state, check=check,
+                                 file_langs=file_langs, dwell=dwell)
+            chunks = coalesce_chunks(chunks, routes, cfg.max_chunk_sec, state.detected)
         segments = self._run_routes(ctx, cfg, chunks, routes, audio, state)
+        segments.extend(self._keep_repeated(ctx, cfg, state))
         segments.extend(self._align_untimed(ctx, cfg, audio, state))
         segments.sort(key=lambda s: (s.start_sec, s.end_sec))
+        if cfg.text_language_check:
+            self._check_labels(ctx, segments, state)
         ctx.stt_segments = segments
 
         self._report_models(ctx, state)
@@ -337,36 +481,96 @@ class Stt:
             queue.setdefault(cands[0], []).append(_Job(chunk, cands))
 
         segments: list[SttSegment] = []
-        for route in routes:
-            batch = queue.pop(route, [])
-            if not batch:
-                continue
+        loaded: Route | None = None  # the route whose model is still loaded
+        while queue:
+            # the first route with chunks, unless one shares the loaded model: that runs
+            # first (a chunk a route passes on goes to a later route, so it is run then)
+            pending = [r for r in routes if r in queue] or list(queue)
+            route = next((r for r in pending if loaded and _same_model(r, loaded)), pending[0])
+            batch = queue.pop(route)
             model = self._model(ctx, cfg, route, state)
             if model is None:
                 for job in batch:
                     self._pass_on(job, route, queue, state)
                 continue
-            for job in batch:
+            done: list[tuple[_Job, list[SttSegment]]] = []
+            i = 0
+            while i < len(batch):
+                job = batch[i]
+                i += 1
                 try:
-                    segs = self._transcribe(ctx, cfg, route, model, job.chunk, audio, state)
+                    segs = self._decode(ctx, cfg, route, model, job.chunk, audio, state)
+                except MixedChunk as mix:  # its parts run next, on the model still loaded
+                    parts = split_borrowed(job.chunk)
+                    batch[i:i] = [_Job(p, job.candidates, set(job.failed)) for p in parts]
+                    ctx.warn(
+                        "STT_CHUNK_SPLIT",
+                        f"stt: {route.label} {mix}; the chunk holds {len(job.chunk.borrowed)} "
+                        f"piece(s) too short to classify, decoded again in {len(parts)} parts",
+                        job.chunk.start_sec, job.chunk.end_sec,
+                    )
+                    continue
                 except Exception as exc:  # noqa: BLE001 - CUDA OOM, a model bug: one chunk
                     _empty_cuda_cache()
-                    why = str(exc) if isinstance(exc, SuspectTranscript) else (
-                        f"{type(exc).__name__}: {exc}")
+                    job.failed.add((route.kind, route.model))
+                    if isinstance(exc, SuspectTranscript):
+                        state.suspects.setdefault(id(job.chunk), []).append(
+                            (route, exc.segments, exc.ratio, exc.truncated))
+                        why = str(exc)
+                    else:
+                        why = f"{type(exc).__name__}: {exc}"
                     reason = f"{route.label}: {why}"
                     nxt = self._pass_on(job, route, queue, state, reason)
                     ctx.warn(
                         "BACKEND_FALLBACK",
                         f"stt: {reason}; "
-                        + (f"chunk passed to {nxt.label}" if nxt else "chunk left untranscribed"),
+                        + (f"chunk passed to {nxt.label}" if nxt else "no model left for the chunk"),
                         job.chunk.start_sec, job.chunk.end_sec,
                     )
                     continue
-                segments.extend(segs)
+                done.append((job, segs))
+            if (route.kind == "whisper" and (cfg.sparse_redecode_ratio > 0
+                                             or cfg.sparse_hole_ratio > 0)
+                    or route.kind != "whisper" and cfg.sparse_redecode_llm
+                    and cfg.sparse_redecode_ratio > 0):
+                self._redecode_sparse(ctx, cfg, route, model, done, audio, state)
+            for job, segs in done:
+                segments.extend(self._accept(cfg, route, segs, state))
+                rate = _chunk_rate(job.chunk, segs)
+                if rate is not None and rate[2] >= _SPARSE_MEDIAN_SPEECH_SEC:
+                    state.rates.setdefault(rate[0], []).append(rate[1] / rate[2])
             model = None  # the last reference to it: _release must be able to free it
-            if cfg.unload_between_tiers:
+            loaded = route
+            if cfg.unload_between_tiers and not any(_same_model(r, route) for r in queue):
                 self._release(route)
+                loaded = None
         return segments
+
+    def _keep_repeated(self, ctx: Context, cfg: SttConfig, state: _Pass) -> list[SttSegment]:
+        """Transcribe the chunks left without a model whose output only repeated itself with
+        the least repetitive of those outputs, unless even that one ran into the token limit
+        or compresses past REPEAT_KEEP_MAX_COMPRESSION. Every model repeating itself on the
+        same audio means the speech repeats (a sentence said twice), not a decoding loop.
+        Returns the timed segments; the others go to `state.untimed`."""
+        out: list[SttSegment] = []
+        left: list[tuple[Chunk, str]] = []
+        for chunk, reason in state.untranscribed:
+            usable = [s for s in state.suspects.get(id(chunk), [])
+                      if not s[3] and s[2] <= M.REPEAT_KEEP_MAX_COMPRESSION]
+            if not usable:
+                left.append((chunk, reason))
+                continue
+            route, segs, ratio, _ = min(usable, key=lambda s: s[2])
+            out.extend(self._accept(cfg, route, segs, state))
+            ctx.warn(
+                "BACKEND_FALLBACK",
+                f"stt: every model's output for the chunk repeats itself; kept {route.label}'s "
+                f"(compression ratio {ratio:.1f}, a loop compresses past "
+                f"{M.REPEAT_KEEP_MAX_COMPRESSION}): speech said more than once",
+                chunk.start_sec, chunk.end_sec,
+            )
+        state.untranscribed = left
+        return out
 
     @staticmethod
     def _pass_on(
@@ -374,9 +578,11 @@ class Stt:
         reason: str | None = None,
     ) -> Route | None:
         """Hand a chunk its route could not load or decode to its next candidate (a later
-        route that loads), or record it untranscribed; the route it went to, if any."""
+        route that loads, of a model that has not failed on it already: that one would fail
+        the same way), or record it untranscribed; the route it went to, if any."""
         rest = job.candidates[job.candidates.index(failed) + 1 :]
-        nxt = next((r for r in rest if r not in state.load_errors), None)
+        nxt = next((r for r in rest
+                    if r not in state.load_errors and (r.kind, r.model) not in job.failed), None)
         if nxt is not None:
             queue.setdefault(nxt, []).append(job)
             return nxt
@@ -384,17 +590,103 @@ class Stt:
         state.untranscribed.append((job.chunk, "; ".join(reasons + ([reason] if reason else []))))
         return None
 
-    def _transcribe(
+    def _decode(
         self, ctx: Context, cfg: SttConfig, route: Route, model, chunk: Chunk,
         audio: np.ndarray, state: _Pass,
     ) -> list[SttSegment]:
-        """The chunk's timed segments (speech-LLM text and Whisper text to retime are
-        queued in `state.untimed` instead). Raises what the model raises."""
+        """The route's segments for the chunk, before ``_accept``. Raises what the model
+        raises."""
         clip = _clip(audio, chunk.start_sec, chunk.end_sec)
         if route.kind == "whisper":
-            segs = self._whisper_chunk(ctx, model, route, clip, chunk, state)
-        else:
-            segs = self._llm_chunk(cfg, model, route, clip, chunk)
+            return self._whisper_chunk(ctx, model, route, clip, chunk, state)
+        return self._llm_chunk(cfg, model, route, clip, chunk)
+
+    def _redecode_sparse(
+        self, ctx: Context, cfg: SttConfig, route: Route, model,
+        done: list[tuple[_Job, list[SttSegment]]], audio: np.ndarray, state: _Pass,
+    ) -> None:
+        """Decode again in parts the chunks of `done` that hold too few units
+        (``transcript_units``) for their speech, in place.
+
+        A speech LLM can write a sentence said twice in a row once (FLEURS reads a sentence
+        two or three times, one reading after the other; Granite and Qwen3-ASR wrote the
+        second reading of 21 of 219 Japanese sentences not at all), and Whisper can do the
+        same. The rate check below holds for the speech LLMs as well
+        (``stt.sparse_redecode_llm``; the hole check needs Whisper's word times). A route
+        with fewer than _SPARSE_MIN_CHUNKS of its own in a language (the catch-all, given
+        the chunks every other route set aside) is held against the rates of the chunks the
+        routes before it decoded in that language (``state.rates``).
+
+        Whisper can skip whole sentences inside its window (parliament speech: a 22-word
+        sentence came out as "Grazie a tutti."; the last word still ends at the chunk's
+        end, DTW stretching what is left over the chunk). Such a chunk holds few units per
+        second of speech: one under ``stt.sparse_redecode_ratio`` of the median of this
+        route's chunks in its language is decoded again in ``sparse_parts``, forced to the
+        language it was decoded in, and the parts replace it when they hold clearly more
+        (_SPARSE_KEEP_GAIN, _SPARSE_MIN_GAIN; STT_SPARSE_REDECODED). Speech that is only
+        slower than the rest comes out the same in parts, and the one decoding stays. A
+        sentence skipped beside well-decoded speech leaves the chunk's rate near the
+        median, but the stretch it was said in holds next to none of the words
+        (``sparse_holes``, ``stt.sparse_hole_ratio``): such a chunk is decoded again in
+        parts cut before and after that stretch, kept when they hold _SPARSE_MIN_GAIN
+        units more (one short sentence; a hole of noise comes out empty again). A chunk
+        spanning less than _SPARSE_MIN_CHUNK_SEC is left as it is: parts that short get
+        filler phrases."""
+        whisper = route.kind == "whisper"
+        rows: dict[str, list[tuple[int, int, float]]] = {}  # language -> (index, units, s)
+        for i, (job, segs) in enumerate(done):
+            rate = _chunk_rate(job.chunk, segs)
+            if rate is not None:
+                rows.setdefault(rate[0], []).append((i, *rate[1:]))
+        for lang, chunks in rows.items():
+            ref = [n / sp for _, n, sp in chunks if sp >= _SPARSE_MEDIAN_SPEECH_SEC]
+            source = "its"
+            if len(ref) < _SPARSE_MIN_CHUNKS and cfg.sparse_redecode_llm:
+                ref += state.rates.get(lang, [])
+                source = "the file's"
+            if len(ref) < _SPARSE_MIN_CHUNKS:
+                continue
+            median = float(np.median(ref))
+            for i, n, sp in chunks:
+                job, segs = done[i]
+                if job.chunk.end_sec - job.chunk.start_sec < _SPARSE_MIN_CHUNK_SEC:
+                    continue  # its parts would be too short to hear a sentence in
+                sparse = (cfg.sparse_redecode_ratio > 0 and sp >= _SPARSE_MIN_SPEECH_SEC
+                          and n / sp < cfg.sparse_redecode_ratio * median)
+                holes = (sparse_holes(job.chunk, segs, lang, cfg.sparse_hole_ratio * median)
+                         if whisper and cfg.sparse_hole_ratio > 0 else [])
+                if not sparse and not holes:
+                    continue
+                parts = sparse_parts(job.chunk, audio, _STT_SR, cfg.sparse_part_sec, cuts=holes)
+                if len(parts) < 2:
+                    continue
+                new = (_whisper_parts(model, cfg, parts, audio, lang) if whisper
+                       else self._llm_parts(cfg, model, route, parts, audio))
+                if new is None:
+                    continue
+                m = transcript_units(" ".join(s.text for s in new), lang)
+                # a hole beside well-decoded speech: a short sentence back is enough
+                need = (max(n * _SPARSE_KEEP_GAIN + len(parts), n + _SPARSE_MIN_GAIN)
+                        if sparse else n + _SPARSE_MIN_GAIN)
+                if m < need:
+                    continue
+                done[i] = (job, new)
+                unit = "characters" if lang in SCRIPTIO_CONTINUA else "words"
+                where = "; ".join(f"{a:.1f}-{b:.1f} s" for a, b in holes)
+                ctx.warn(
+                    "STT_SPARSE_REDECODED",
+                    f"stt: {route.label} wrote {n} {unit} for {sp:.1f} s of speech "
+                    f"({n / sp:.2f}/s; {source} {lang!r} chunks: median {median:.2f}/s"
+                    + (f"; next to nothing in {where}" if holes else "")
+                    + f"); decoded again in {len(parts)} parts: {m} {unit}",
+                    job.chunk.start_sec, job.chunk.end_sec,
+                )
+
+    @staticmethod
+    def _accept(cfg: SttConfig, route: Route, segs: list[SttSegment], state: _Pass
+                ) -> list[SttSegment]:
+        """A route's segments for a chunk, counted as its output: the timed ones, while the
+        ones the aligner times later go to `state.untimed`."""
         out: list[SttSegment] = []
         for seg in segs:
             seg.model = route.label
@@ -409,6 +701,10 @@ class Stt:
     def _model(self, ctx: Context, cfg: SttConfig, route: Route, state: _Pass):
         """The loaded model, or None when it cannot be loaded (warned once per call)."""
         if route in state.load_errors:
+            return None
+        failed = next((err for r, err in state.load_errors.items() if _same_model(r, route)), None)
+        if failed is not None:  # loading it again for another route would fail the same way
+            state.load_errors[route] = failed
             return None
         try:
             return self._load(ctx, route)
@@ -448,14 +744,25 @@ class Stt:
     def _detect_unknown(
         self, ctx: Context, cfg: SttConfig, chunks: list[Chunk], audio: np.ndarray,
         routes: list[Route], state: _Pass, *, check: list[Chunk] | tuple[()] = (),
+        file_langs: frozenset[str] = frozenset(), dwell: float = 0.0,
     ) -> None:
         """Score chunks without language evidence by Whisper's language detection (the
         probability of every language token), so they reach the route for their language.
 
         `check`: chunks with language-ID evidence that only the catch-all Whisper route
-        takes. Their posterior becomes the normalised product of the classifier's and
-        Whisper's detection (two independent opinions), which routes them again: English the
-        classifier took for Welsh reaches the English tier, Swahili both hear stays."""
+        takes, and chunks whose posterior doubts their language span (``_doubts_span``;
+        `file_langs`, the languages of the file's spans; `dwell`, the most speech such a
+        chunk holds). One of those takes its span language, or failing that another of
+        the file's, when Whisper's detection gives it enough (``_span_choice``): it is
+        routed and merged (``coalesce_chunks``) with the speech around it when that
+        language's route is a Whisper one, else decoded by the catch-all Whisper alone,
+        forced to that language: a speech LLM leaves out the start of a chunk a piece merges into
+        (German VoxPopuli on Granite: "Wenn wir das wollen" -> "wir das wollen"). Otherwise a catch-all chunk's posterior becomes the normalised product of
+        the classifier's and Whisper's detection (two independent opinions), which routes it
+        again: English the classifier took for Welsh reaches the English tier, Swahili both
+        hear stays; a chunk a tier took keeps its route. A catch-all chunk too long for
+        ``_span_choice`` whose span language fails it while another of the file's languages
+        passes is forced to that language instead of the span's (still vetoed and rescored)."""
         if not chunks and not check:
             return
         whisper_route = Route("whisper", cfg.model)
@@ -494,9 +801,45 @@ class Stt:
                 c = canonical_lang(str(code))
                 heard[c] = heard.get(c, 0.0) + float(p)
             assert chunk.posterior is not None
-            chunk.heard = heard
-            chunk.posterior = combine_opinions(chunk.posterior, heard)
-            route = next(r for r in routes if r.takes(chunk.posterior, cfg.max_unsupported_mass))
+            taken = _span_choice(chunk, heard, cfg.span_language_share, file_langs, dwell)
+            if taken is not None:
+                # the classifier misplaces a piece this short, but Whisper hears the span
+                # language (or another of the file's) about as much as any: its evidence
+                # becomes that language, so it routes and merges (coalesce_chunks) with
+                # the speech around it in that language
+                chunk.posterior, chunk.heard = {taken: 1.0}, None
+                chunk.language = taken
+                chunk.span_trusted = True
+                route = next(r for r in routes
+                             if r.takes(chunk.posterior, cfg.max_unsupported_mass))
+                if route.kind != "whisper" and cfg.span_piece_alone:
+                    route = routes[-1]  # Whisper alone, forced to the span language
+            elif (cfg.span_doubt_rescore and _doubts_span(chunk, file_langs, dwell)
+                  and _top_language(heard) != _top_language(chunk.posterior)):
+                # both detectors misplace a piece this short, each its own way (Tatar and
+                # Russian on "Denken Sie daran"): Whisper alone decodes it in the span
+                # language, and when its detection vetoes that, in both, keeping the more
+                # probable (_whisper_chunk); a tier's speech LLM would follow the classifier
+                chunk.heard = heard
+                chunk.posterior = combine_opinions(chunk.posterior, heard)
+                chunk.span_doubted = True
+                route = routes[-1]
+            elif _catch_all(chunk, routes):
+                # longer than the dwell, and so not taken above, a chunk the classifier
+                # places outside the file's languages is still not forced to a span
+                # language Whisper hears far less than another of the file's (English in
+                # a German span, Whisper English 0.27, German 0.12: written in German);
+                # the veto and the rescoring weigh it as usual (it can hold two languages)
+                other = _span_choice(chunk, heard, cfg.span_language_share, file_langs,
+                                     math.inf)
+                if other is not None:
+                    chunk.language = other
+                chunk.heard = heard
+                chunk.posterior = combine_opinions(chunk.posterior, heard)
+                route = next(r for r in routes
+                             if r.takes(chunk.posterior, cfg.max_unsupported_mass))
+            else:
+                continue  # a tier took it: only its span language could move it
             if route != chunk.route:
                 state.rerouted.append((chunk.start_sec, chunk.end_sec, route.label))
                 chunk.route = route
@@ -512,7 +855,8 @@ class Stt:
         cfg = ctx.config.stt
         language = whisper_language(chunk.language) if route.force_language else None
         overridden = False
-        if language is not None and cfg.min_forced_language_prob > 0:
+        vetoed = None  # the span language of a doubted chunk, when the veto set it aside
+        if language is not None and cfg.min_forced_language_prob > 0 and not chunk.span_trusted:
             veto = forced_language_veto(model, clip, language, cfg.min_forced_language_prob)
             if veto is not None:
                 top, p_top, p_forced = veto
@@ -522,6 +866,8 @@ class Stt:
                     f"({p_top:.2f}; {language!r} {p_forced:.3f}); decoded as {top!r}",
                     chunk.start_sec, chunk.end_sec,
                 )
+                if chunk.span_doubted:
+                    vetoed = language
                 language, overridden = top, True
         try:
             out = _whisper_decode(model, clip, language, cfg)
@@ -539,15 +885,23 @@ class Stt:
         # the second language of the combined posterior, else of Whisper's own detection:
         # the product of two detectors that both lean Welsh can leave English under 3 %
         # where Whisper alone still gives it 24 %
-        alt = (alternative_language(chunk.posterior, decoded, cfg.rescore_language_mass)
+        # a doubted chunk's vetoed span language comes first: on 1-2 s of German, Whisper
+        # finds its German decoding more probable than the Russian or Swedish it detected
+        # ("Denken Sie daran." -0.09 against "Денкен зи даран." -0.34)
+        alt = (vetoed
+               or alternative_language(chunk.posterior, decoded, cfg.rescore_language_mass)
                or alternative_language(chunk.heard, decoded, cfg.rescore_language_mass))
         if alt is not None and out.avg_logprob is not None:
             try:
                 other = _whisper_decode(model, clip, alt, cfg)
             except ValueError:  # no token for it after all: the first decoding stands
                 other = None
+            # the span language decoding to the same words as the language Whisper detected
+            # says nothing of the speech's language: the detection's label stays (English
+            # "We know that they renege on their commitments." decoded alike in German)
             if (other is not None and other.text.strip() and other.avg_logprob is not None
-                    and other.avg_logprob > out.avg_logprob):
+                    and other.avg_logprob > out.avg_logprob
+                    and not (alt == vetoed and _same_words(other.text, out.text))):
                 ctx.warn(
                     "STT_LANGUAGE_OVERRIDDEN",
                     f"stt: {route.model!r} decoded the chunk as {decoded!r} and as {alt!r}; "
@@ -557,6 +911,14 @@ class Stt:
                 )
                 out, language, overridden = other, alt, True
 
+        if out.fillers:
+            ctx.warn(
+                "STT_FILLER_REMOVED",
+                f"stt: {route.model!r} wrote "
+                + ", ".join(repr(f) for f in dict.fromkeys(out.fillers))
+                + ", a subtitle credit it learned from videos; removed",
+                chunk.start_sec, chunk.end_sec,
+            )
         seg_lang = chunk.language or "und"
         if overridden and out.language:
             seg_lang = canonical_lang(str(out.language))
@@ -566,12 +928,28 @@ class Stt:
             if prob is not None and id(chunk) not in state.detected:  # once per chunk
                 state.detections.extend((s, e, seg_lang, float(prob)) for s, e in chunk.pieces)
                 state.detector = state.detector or route.model
+        segs = _whisper_segments(out, chunk, seg_lang)
         problem = M.transcript_problem(out.text)  # still a loop at every temperature
         if problem:
-            raise SuspectTranscript(problem)
-        return _whisper_segments(out, chunk, seg_lang)
+            raise SuspectTranscript(problem, segs, out.text)
+        return segs
 
     # ------------------------------------------------------------ speech LLMs
+
+    def _llm_parts(
+        self, cfg: SttConfig, model, route: Route, parts: list[Chunk], audio: np.ndarray
+    ) -> list[SttSegment] | None:
+        """The parts decoded one by one by a speech LLM; None when one fails, looks like a
+        decoding loop or holds another language (the one decoding of the chunk stands)."""
+        out: list[SttSegment] = []
+        for part in parts:
+            try:
+                out.extend(self._llm_chunk(
+                    cfg, model, route, _clip(audio, part.start_sec, part.end_sec), part))
+            except Exception:  # noqa: BLE001 - SuspectTranscript, MixedChunk, CUDA OOM
+                _empty_cuda_cache()
+                return None
+        return out
 
     @staticmethod
     def _llm_chunk(
@@ -586,11 +964,13 @@ class Stt:
         text = out.text.strip()
         if not text:
             return []
-        problem = M.transcript_problem(text, out.n_tokens, cfg.llm_max_new_tokens)
-        if problem:
-            raise SuspectTranscript(problem)
         lang = canonical_lang(out.language) if out.language else None
-        return [
+        evidence = _own_evidence(chunk)
+        if forced is None and lang is not None and evidence and _splittable(chunk):
+            share = sum(p for k, p in evidence.items() if canonical_lang(k) == lang)
+            if share < _MIN_EVIDENCE_OVERLAP:
+                raise MixedChunk(lang, share)
+        segs = [
             SttSegment(
                 start_sec=chunk.start_sec,
                 end_sec=chunk.end_sec,
@@ -601,6 +981,11 @@ class Stt:
                 words=[],
             )
         ]
+        problem = M.transcript_problem(text, out.n_tokens, cfg.llm_max_new_tokens)
+        if problem:
+            truncated = out.n_tokens is not None and out.n_tokens >= cfg.llm_max_new_tokens
+            raise SuspectTranscript(problem, segs, text, truncated)
+        return segs
 
     def _align_untimed(
         self, ctx: Context, cfg: SttConfig, audio: np.ndarray, state: _Pass
@@ -697,6 +1082,36 @@ class Stt:
         failed[error] = failed.get(error, 0) + 1
         return None
 
+    @staticmethod
+    def _check_labels(ctx: Context, segments: list[SttSegment], state: _Pass) -> None:
+        """stt.text_language_check: a segment whose words are clearly another language's
+        takes that language's label (``text_language``); the text is left as it is, and the
+        seconds counted for its model move with the label."""
+        own = distinctive_function_words(Lexicons(ctx.config.data_dir))
+        if not any(own.values()):
+            return
+        routes = {r.label: r for r in state.used}
+        for seg in segments:
+            new = text_language(seg.text, seg.language, own)
+            if new is None:
+                continue
+            ctx.warn(
+                "STT_LANGUAGE_RELABELLED",
+                f"stt: a segment labelled {seg.language!r} reads as {new!r} by its function "
+                f"words; label {new!r}, text unchanged",
+                seg.start_sec, seg.end_sec,
+            )
+            used = state.used.get(routes[seg.model]) if seg.model in routes else None
+            if used is not None:
+                sec = seg.end_sec - seg.start_sec
+                left = used.get(seg.language, 0.0) - sec
+                if left > 0.05:
+                    used[seg.language] = left
+                else:
+                    used.pop(seg.language, None)
+                used[new] = used.get(new, 0.0) + sec
+            seg.language = new
+
     # -------------------------------------------------------------- reporting
 
     @staticmethod
@@ -705,15 +1120,20 @@ class Stt:
         their languages) and, per language, the model that transcribed most of it."""
         if not state.used:
             return
+        by_model: dict[tuple[str, str], tuple[Route, dict[str, float]]] = {}
+        for route, by_lang in state.used.items():  # routes sharing a model: one model
+            acc = by_model.setdefault((route.kind, route.model), (route, {}))[1]
+            for lang, sec in by_lang.items():
+                acc[lang] = acc.get(lang, 0.0) + sec
         infos = []
-        for route, by_lang in state.used.items():
+        for route, by_lang in by_model.values():
             info = _model_info(ctx.device, route)
             info.languages = sorted(by_lang)
             infos.append((sum(by_lang.values()), info))
         ctx.pipeline_info.stt_models = [i for _sec, i in infos]
         ctx.pipeline_info.stt = max(infos, key=lambda t: t[0])[1]
         best: dict[str, tuple[float, str]] = {}
-        for route, by_lang in state.used.items():
+        for route, by_lang in by_model.values():
             for lang, sec in by_lang.items():
                 if lang not in best or sec > best[lang][0]:
                     best[lang] = (sec, route.label)
@@ -784,6 +1204,7 @@ def plan_chunks(
     diar: list[DiarSegment] | tuple[()] = (),
     pooling: str = "mean",
     file_prior: float = 0.0,
+    split_on_evidence: bool = False,
 ) -> list[Chunk]:
     """Every speech region, in chunks of at most `max_chunk_sec`, each for one route.
 
@@ -792,7 +1213,12 @@ def plan_chunks(
     the first route that takes it (module docstring). Consecutive pieces are merged
     greedily while the chunk stays within `max_chunk_sec`, they share the route, and their
     span languages agree: equal for a route that forces the language, else either unknown.
-    Without `routes` every piece goes to one Whisper route (chunks split at language spans).
+    With `split_on_evidence` (Whisper's route check runs next) their posteriors must also
+    overlap (``_MIN_EVIDENCE_OVERLAP``): speech the classifier cannot place is checked
+    piece by piece, not merged with a neighbour in another language first (the check would
+    hear the neighbour's language in both), and ``coalesce_chunks`` joins what Whisper heard
+    alike. Without `routes` every piece goes to one Whisper route (chunks split at language
+    spans).
     """
     duration = len(audio) / sr
     merged = union_spans(
@@ -823,6 +1249,7 @@ def plan_chunks(
             and cur.route == p.route
             and p.end_sec - cur.start_sec <= max_chunk_sec
             and _languages_agree(cur, p)
+            and (not split_on_evidence or _evidence_agrees(cur.posterior, p.posterior))
         ):
             cur.end_sec = p.end_sec
             cur.pieces.append((p.start_sec, p.end_sec))
@@ -831,7 +1258,113 @@ def plan_chunks(
             cur = Chunk(p.start_sec, p.end_sec, p.language, [(p.start_sec, p.end_sec)], p.route)
             chunks.append(cur)
         cur.add_evidence(p.posterior, p.end_sec - p.start_sec)
+        if not p.own_evidence:
+            cur.borrowed.append((p.start_sec, p.end_sec))
     return chunks
+
+
+def _same_transcriber(a: Route, b: Route) -> bool:
+    """Whether the two routes transcribe a chunk alike: one model, the language forced or not
+    by both (they differ only in the languages they take)."""
+    return _same_model(a, b) and a.force_language == b.force_language
+
+
+def coalesce_chunks(
+    chunks: list[Chunk], routes: list[Route], max_chunk_sec: float,
+    detected: set[int] | frozenset[int] = frozenset(),
+) -> list[Chunk]:
+    """Neighbouring chunks (time order) merged when one model transcribes both alike, the
+    merged chunk stays within `max_chunk_sec`, their languages agree as in ``plan_chunks``
+    and their own evidence overlaps (``_own_evidence``, ``_MIN_EVIDENCE_OVERLAP``). The merged chunk
+    keeps the earlier of the two routes in `routes` order (the Whisper tier over the
+    catch-all) and pools both posteriors and Whisper detections. Chunks whose language
+    Whisper detected (`detected`, their id()) stay as they are: their detections are kept
+    per chunk."""
+    order = {r: i for i, r in enumerate(routes)}
+    out: list[Chunk] = []
+    for c in chunks:
+        cur = out[-1] if out else None
+        if (
+            cur is not None and cur.route is not None and c.route is not None
+            and id(cur) not in detected and id(c) not in detected
+            and _same_transcriber(cur.route, c.route)
+            and c.end_sec - cur.start_sec <= max_chunk_sec
+            and (cur.language == c.language if cur.route.force_language
+                 else cur.language is None or c.language is None or cur.language == c.language)
+            and _evidence_agrees(_own_evidence(cur), _own_evidence(c))
+        ):
+            route = min((cur.route, c.route), key=lambda r: order.get(r, len(routes)))
+            merged = Chunk(cur.start_sec, c.end_sec, cur.language or c.language,
+                           cur.pieces + c.pieces, route)
+            merged.add_evidence(cur.posterior, cur._post_sec)
+            merged.add_evidence(c.posterior, c._post_sec)
+            merged.heard = _pool_heard(cur, c)
+            merged.borrowed = cur.borrowed + c.borrowed
+            merged.span_trusted = cur.span_trusted and c.span_trusted
+            merged.span_doubted = cur.span_doubted and c.span_doubted
+            out[-1] = merged
+        else:
+            out.append(c)
+    return out
+
+
+def _splittable(chunk: Chunk) -> bool:
+    """Whether `chunk` holds both pieces with language evidence of their own and pieces whose
+    evidence was borrowed (``MixedChunk``)."""
+    return bool(chunk.borrowed) and len(chunk.borrowed) < len(chunk.pieces)
+
+
+def split_borrowed(chunk: Chunk) -> list[Chunk]:
+    """`chunk` cut into runs of consecutive pieces, those with language evidence of their
+    own and those whose evidence was borrowed, each a chunk for the same route. A run with
+    evidence keeps the chunk's language; a borrowed run has none (the model detects it).
+    Both keep the chunk's evidence, so neither is split again (``_splittable``)."""
+    borrowed = set(chunk.borrowed)
+    runs: list[tuple[bool, list[tuple[float, float]]]] = []
+    for piece in chunk.pieces:
+        lent = piece in borrowed
+        if runs and runs[-1][0] == lent:
+            runs[-1][1].append(piece)
+        else:
+            runs.append((lent, [piece]))
+    parts = []
+    for lent, pieces in runs:
+        part = Chunk(pieces[0][0], pieces[-1][1], None if lent else chunk.language, pieces,
+                     chunk.route, heard=chunk.heard, borrowed=list(pieces) if lent else [])
+        part.add_evidence(chunk.posterior, chunk._post_sec)
+        parts.append(part)
+    return parts
+
+
+def _own_evidence(chunk: Chunk) -> dict[str, float] | None:
+    """The chunk's own language evidence: Whisper's detection on it, else its language-ID
+    posterior. Not its span language: a span runs from its first to its last trusted
+    window, over the unclassified speech between, so English the classifier cannot place,
+    between two Spanish utterances, is in a Spanish span."""
+    return chunk.heard or chunk.posterior
+
+
+def evidence_overlap(a: dict[str, float], b: dict[str, float]) -> float:
+    """The probability mass two language distributions share (1: the same, 0: disjoint)."""
+    return sum(min(p, b.get(lang, 0.0)) for lang, p in a.items())
+
+
+def _evidence_agrees(a: dict[str, float] | None, b: dict[str, float] | None) -> bool:
+    return a is None or b is None or evidence_overlap(a, b) >= _MIN_EVIDENCE_OVERLAP
+
+
+def _pool_heard(a: Chunk, b: Chunk) -> dict[str, float] | None:
+    """Whisper's detections on two chunks, weighted by their speech; one alone if only one
+    was checked."""
+    parts = [(c.heard, sum(e - s for s, e in c.pieces)) for c in (a, b) if c.heard]
+    if not parts:
+        return None
+    total = sum(w for _h, w in parts) or 1.0
+    out: dict[str, float] = {}
+    for heard, w in parts:
+        for k, v in heard.items():
+            out[k] = out.get(k, 0.0) + v * w / total
+    return out
 
 
 def _languages_agree(chunk: Chunk, piece: _Piece) -> bool:
@@ -879,6 +1412,53 @@ def _catch_all(chunk: Chunk, routes: list[Route]) -> bool:
     """Whether `chunk` is planned for the last route, the default Whisper that takes any
     language (not a per-language model or a tier chosen for its languages)."""
     return chunk.route is routes[-1] or chunk.route == routes[-1]
+
+
+def _doubts_span(chunk: Chunk, file_langs: frozenset[str], dwell: float) -> bool:
+    """Whether the chunk lies in a language-ID span, holds no more speech than `dwell`
+    (``language_id.min_dwell_sec``: too short to have a span of its own) and its posterior
+    gives the languages of the file's spans (`file_langs`) less than _SPAN_DOUBT: the
+    classifier places a short piece in a language the file shows nowhere else (German as
+    Luxembourgish or Yiddish). Not doubted: a chunk placed in another of the file's
+    languages (Whisper heard German in English between German utterances, and that
+    English came out in German), and a longer one, which can hold two languages of which
+    Whisper's detection hears the one that dominates (a German utterance and an English
+    one in one 19 s chunk the classifier took for Albanian: Whisper German 0.97)."""
+    if chunk.language is None or chunk.posterior is None:
+        return False
+    if sum(e - s for s, e in chunk.pieces) > dwell:
+        return False
+    return sum(p for lang, p in chunk.posterior.items() if lang in file_langs) < _SPAN_DOUBT
+
+
+def _span_choice(chunk: Chunk, heard: dict[str, float], share: float,
+                 file_langs: frozenset[str], dwell: float) -> str | None:
+    """The language a checked chunk that doubts its span (``_doubts_span``) takes, if any:
+    the span language when Whisper's detection on it gives that language at least `share`
+    of what it gives its top language (``stt.span_language_share``; 0: never) and more
+    than the language the classifier gives the chunk most (both detectors hearing a switch
+    keep it); failing that, on the same terms, the language of the file's spans
+    (`file_langs`) Whisper gives most. The classifier misplaces 1-2 s of German as
+    Luxembourgish, Yiddish or Czech, sure of it, where Whisper hears German, or is unsure
+    with German near its top; on English between Spanish utterances Whisper gives Spanish
+    a tenth of English or less. English inside a Korean (or German, Italian) span the
+    classifier hears as Uzbek or Malay, which Whisper hears as English, a language of the
+    file, takes English: by the product of the two opinions it came out in Romanian."""
+    if share <= 0 or not heard or not _doubts_span(chunk, file_langs, dwell):
+        return None
+    assert chunk.language is not None and chunk.posterior is not None
+    guess = max(chunk.posterior, key=chunk.posterior.get)
+    top = max(heard.values())
+
+    def near_top(lang: str) -> bool:
+        p = heard.get(lang, 0.0)
+        return p > 0 and p >= share * top and (lang == guess or p > heard.get(guess, 0.0))
+
+    span = canonical_lang(chunk.language)
+    if near_top(span):
+        return span
+    others = sorted(file_langs - {span}, key=lambda lang: -heard.get(lang, 0.0))
+    return others[0] if others and near_top(others[0]) else None
 
 
 def combine_opinions(a: dict[str, float], b: dict[str, float]) -> dict[str, float]:
@@ -966,6 +1546,10 @@ def _inherit_posteriors(pieces: list[_Piece]) -> None:
             p.posterior = pieces[min(known, key=lambda j: (gap(i, j), j))].posterior
 
 
+def _same_model(a: Route, b: Route) -> bool:
+    return (a.kind, a.model) == (b.kind, b.model)
+
+
 def candidate_routes(chunk: Chunk, routes: list[Route], max_unsupported: float) -> list[Route]:
     """The routes that take `chunk`, its planned route first."""
     first = chunk.route if chunk.route in routes else routes[-1]
@@ -988,6 +1572,67 @@ def split_long_region(
         cur = cut
     pieces.append((cur, end))
     return pieces
+
+
+def sparse_parts(
+    chunk: Chunk, audio: np.ndarray, sr: int, part_sec: float,
+    cuts: list[tuple[float, float]] | tuple[()] = (),
+) -> list[Chunk]:
+    """`chunk` in consecutive parts of at most `part_sec` and half the chunk's length, cut
+    between its pieces, and before and after each stretch of `cuts` (``sparse_holes``);
+    a piece longer than that is first cut at its quietest points (``split_long_region``).
+    Each part keeps the chunk's language, route and evidence."""
+    limit = min(part_sec, (chunk.end_sec - chunk.start_sec) / 2)
+    pieces = [p for s, e in chunk.pieces for p in split_long_region(s, e, audio, sr, limit)]
+    edges = {round(t, 6) for a, b in cuts for t in (a, b)}
+    groups: list[list[tuple[float, float]]] = []
+    for s, e in pieces:
+        if (groups and e - groups[-1][0][0] <= limit
+                and round(s, 6) not in edges and round(groups[-1][-1][1], 6) not in edges):
+            groups[-1].append((s, e))
+        else:
+            groups.append([(s, e)])
+    return [Chunk(g[0][0], g[-1][1], chunk.language, pieces=g, route=chunk.route,
+                  posterior=chunk.posterior, heard=chunk.heard) for g in groups]
+
+
+def sparse_holes(
+    chunk: Chunk, segs: list[SttSegment], language: str, floor: float
+) -> list[tuple[float, float]]:
+    """The stretches of the chunk's speech (touching pieces joined) of at least
+    _HOLE_MIN_SEC that hold fewer than `floor` units per second of the words in `segs`
+    (each counted where its midpoint lies, by Whisper's own times). None in a chunk of
+    one stretch: its rate is the chunk's, for the sparse check."""
+    stretches = union_spans(chunk.pieces)
+    if len(stretches) < 2:
+        return []
+    words = [w for seg in segs for w in seg.words]
+    holes = []
+    for a, b in stretches:
+        if b - a < _HOLE_MIN_SEC:
+            continue
+        inside = " ".join(w.text for w in words if a <= (w.start_sec + w.end_sec) / 2 < b)
+        if transcript_units(inside, language) < floor * (b - a):
+            holes.append((a, b))
+    return holes
+
+
+def _chunk_rate(chunk: Chunk, segs: list[SttSegment]) -> tuple[str, int, float] | None:
+    """(language, units, seconds of speech) of a decoded chunk, for the sparse check; None
+    for a language Whisper does not know."""
+    lang = segs[0].language if segs else chunk.language
+    if not lang or whisper_language(lang) is None:
+        return None
+    speech = sum(e - s for s, e in chunk.pieces)
+    return lang, transcript_units(" ".join(s.text for s in segs), lang), speech
+
+
+def transcript_units(text: str, language: str | None) -> int:
+    """How much `text` says: its words, or its letters and digits in a language written
+    without spaces between words (Japanese, Chinese, Thai ...)."""
+    if language in SCRIPTIO_CONTINUA:
+        return sum(1 for ch in text if ch.isalnum())
+    return len(text.split())
 
 
 def _quietest_time(audio: np.ndarray, sr: int, lo: float, hi: float) -> float:
@@ -1100,6 +1745,39 @@ def alternative_language(
     return whisper_language(k) if p >= min_mass else None
 
 
+def distinctive_function_words(lex: Lexicons) -> dict[str, frozenset[str]]:
+    """Per language of _TEXT_CHECK_LANGUAGES, its function words (stopwords.json) that no
+    other of those languages lists ("the", "der", "las"; not "in", "a", "die" / "de")."""
+    words = {k: {w.lower() for w in lex.stopwords(k)} for k in _TEXT_CHECK_LANGUAGES}
+    return {
+        k: frozenset(w - set().union(*(v for j, v in words.items() if j != k)))
+        for k, w in words.items()
+    }
+
+
+def text_language(text: str, label: str, own: dict[str, frozenset[str]]) -> str | None:
+    """The language a segment's words clearly show when it is not `label`, else None: the
+    language with the most of its own function words (`own`), when they are at least
+    _TEXT_CHECK_MIN_HITS, _TEXT_CHECK_MIN_SHARE of the segment's _TEXT_CHECK_MIN_WORDS or
+    more words, and more than _TEXT_CHECK_RATIO times the label's own."""
+    words = [w.lower() for w in _TEXT_WORD.findall(text)]
+    if len(words) < _TEXT_CHECK_MIN_WORDS:
+        return None
+    hits = {k: sum(w in v for w in words) for k, v in own.items()}
+    best = max(hits, key=lambda k: hits[k])
+    label = canonical_lang(label)
+    if (best == label or hits[best] < _TEXT_CHECK_MIN_HITS
+            or hits[best] < _TEXT_CHECK_MIN_SHARE * len(words)
+            or hits[best] <= _TEXT_CHECK_RATIO * hits.get(label, 0)):
+        return None
+    return best
+
+
+def _same_words(a: str, b: str) -> bool:
+    """Whether two transcripts hold the same words, case and punctuation aside."""
+    return re.findall(r"\w+", a.lower()) == re.findall(r"\w+", b.lower())
+
+
 def _top_language(posterior: dict[str, float] | None) -> str | None:
     return max(posterior, key=lambda k: posterior[k]) if posterior else None
 
@@ -1135,11 +1813,32 @@ def _to_stt_rate(audio: np.ndarray, sr: int) -> np.ndarray:
 
 
 def _whisper_decode(model, clip: np.ndarray, language: str | None, cfg: SttConfig):
-    """One chunk through ``stt_models.Whisper.transcribe``."""
-    return model.transcribe(
+    """One chunk through ``stt_models.Whisper.transcribe``, without the subtitle credits
+    Whisper writes where nobody says them (``stt.whisper_drop_fillers``)."""
+    out = model.transcribe(
         clip, _STT_SR, language=language, beam_size=cfg.beam_size, keywords=cfg.keywords,
         word_timestamps=cfg.word_timestamps,
     )
+    return M.strip_whisper_fillers(out) if cfg.whisper_drop_fillers else out
+
+
+def _whisper_parts(
+    model, cfg: SttConfig, parts: list[Chunk], audio: np.ndarray, language: str
+) -> list[SttSegment] | None:
+    """The parts decoded one by one in `language` (canonical), as Whisper segments; None
+    when one fails or looks like a decoding loop (the one decoding of the chunk stands)."""
+    out_segs: list[SttSegment] = []
+    for part in parts:
+        try:
+            out = _whisper_decode(model, _clip(audio, part.start_sec, part.end_sec),
+                                  whisper_language(language), cfg)
+        except Exception:  # noqa: BLE001 - CUDA OOM, a model error: keep the one decoding
+            _empty_cuda_cache()
+            return None
+        if M.transcript_problem(out.text):
+            return None
+        out_segs.extend(_whisper_segments(out, part, language))
+    return out_segs
 
 
 def _whisper_segments(out, chunk: Chunk, language: str) -> list[SttSegment]:

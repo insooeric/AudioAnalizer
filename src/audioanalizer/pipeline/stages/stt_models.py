@@ -223,6 +223,11 @@ def qwen_language_code(name: str) -> str | None:
 # Decoding of one window as openai-whisper's transcribe() does it by default (MIT).
 WHISPER_TEMPERATURES = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 WHISPER_MAX_COMPRESSION = 2.4  # gzip ratio of the text above which decoding is retried
+# A chunk whose text repeats itself (over WHISPER_MAX_COMPRESSION) in every model's output
+# is still transcribed with the least repetitive of them up to this ratio. A sentence said
+# twice compresses to 2.1-2.9 (FLEURS has sentences read twice, by two speakers), three
+# times to about 3.2-3.6, and a decoding loop to 10 and more.
+REPEAT_KEEP_MAX_COMPRESSION = 4.0
 WHISPER_MIN_LOGPROB = -1.0  # mean token log-probability below which decoding is retried
 WHISPER_NO_SPEECH = 0.6  # no_speech_prob above which a window with a low logprob is silence
 _WHISPER_SR = 16000
@@ -254,6 +259,53 @@ class WhisperTranscript:
     avg_logprob: float | None
     no_speech_prob: float | None
     words: list[WhisperWord] = field(default_factory=list)
+    fillers: list[str] = field(default_factory=list)  # removed by strip_whisper_fillers
+
+
+# Whisper's subtitle credits: phrases it learned from the closing captions of videos and
+# writes over a pause, a noise or speech it does not make out, in the middle of real text
+# too ("同じように男性はご視聴ありがとうございました本を履く"; 8 of 650 FLEURS Japanese
+# utterances on Whisper, "Grazie per la visione!" inside an Italian sentence, "MBC 뉴스
+# 김성현입니다" for a breath before a Korean one). Each is a thanks-for-watching, a
+# broadcast sign-off or a captioning credit, which nobody says in a meeting.
+WHISPER_FILLERS = re.compile(
+    r"(?:ご視聴(?:いただき)?(?:誠に)?ありがとうございま(?:した|す)"
+    r"|시청해\s?주셔서\s?감사합니다"
+    r"|(?:MBC|KBS|SBS|YTN|JTBC)\s?뉴스\s?[가-힣]{2,4}(?:\s?기자)?입니다|이 시각 세계였습니다"
+    r"|thanks? (?:you )?(?:so much |very much )?for watching"
+    r"|grazie per la visione|gracias por ver(?:nos)?|obrigad[oa] por assistir"
+    r"|merci d'avoir regardé(?: cette vidéo)?"
+    r"|请不吝点赞 ?订阅 ?转发 ?打赏支持明镜与点点栏目|請不吝點贊 ?訂閱 ?轉發 ?打賞支持明鏡與點點欄目"
+    r"|(?:subtitles by the |sottotitoli creati dalla comunità |subtítulos realizados por la "
+    r"comunidad de |sous-titres réalisés par la communauté d'|untertitel der |legendas pela "
+    r"comunidade |字幕由)?amara\.org(?:[- ]community|-community|社区提供|社區提供)?)"
+    r"[\s.。!！,，、]*",
+    re.IGNORECASE,
+)
+
+
+def strip_whisper_fillers(out: WhisperTranscript) -> WhisperTranscript:
+    """`out` without Whisper's subtitle credits (WHISPER_FILLERS), the phrases removed
+    listed in `fillers`; `out` itself when it has none. A word goes with a phrase when
+    more than half of its characters lie in it (word times are kept for the rest)."""
+    found = [m.group().strip() for m in WHISPER_FILLERS.finditer(out.text) if m.group().strip()]
+    if not found:
+        return out
+    def gap(m: re.Match) -> str:  # a space between two Latin words, none inside CJK text
+        before, after = m.string[m.start() - 1:m.start()], m.string[m.end():m.end() + 1]
+        return " " if before.isascii() and after.isascii() else ""
+
+    text = re.sub(r"\s{2,}", " ", WHISPER_FILLERS.sub(gap, out.text)).strip()
+    joined, spans = "", []
+    for w in out.words:
+        spans.append((len(joined), len(joined) + len(w.text)))
+        joined += w.text
+    cuts = [(m.start(), m.end()) for m in WHISPER_FILLERS.finditer(joined) if m.group().strip()]
+    words = [w for w, (a, b) in zip(out.words, spans, strict=True)
+             if not any(2 * (min(b, e) - max(a, s)) > len(w.text.strip() or w.text)
+                        for s, e in cuts)]
+    return WhisperTranscript(text, out.language, out.language_probability, out.avg_logprob,
+                             out.no_speech_prob, words, out.fillers + found)
 
 
 @dataclass
@@ -515,7 +567,9 @@ def decode_with_fallback(
     """Decode at each of WHISPER_TEMPERATURES until a result is neither repetitive nor
     improbable; (result, is silence). Silence (no_speech_prob > WHISPER_NO_SPEECH with a
     log-probability under WHISPER_MIN_LOGPROB) stops at once. When every temperature fails,
-    the most probable result is kept, preferring results that are not repetitive.
+    the most probable result is kept, preferring results that are not a loop: at most
+    REPEAT_KEEP_MAX_COMPRESSION, so a sentence said twice (2.5) still wins over the
+    high-temperature samples, which do not repeat because they are noise in many scripts.
 
     Adapted from openai-whisper (MIT, whisper/transcribe.py decode_with_fallback) and
     faster-whisper (MIT, faster_whisper/transcribe.py generate_with_fallback: the choice of
@@ -525,11 +579,11 @@ def decode_with_fallback(
         result = attempt(temperature)
         if result.no_speech_prob > WHISPER_NO_SPEECH and result.avg_logprob < WHISPER_MIN_LOGPROB:
             return result, True
-        not_repetitive = compression_ratio(decode(result.tokens)) <= WHISPER_MAX_COMPRESSION
-        if not_repetitive and result.avg_logprob >= WHISPER_MIN_LOGPROB:
+        ratio = compression_ratio(decode(result.tokens))
+        if ratio <= WHISPER_MAX_COMPRESSION and result.avg_logprob >= WHISPER_MIN_LOGPROB:
             return result, False
-        tried.append((not_repetitive, result))
-    pool = [r for ok, r in tried if ok] or [r for _ok, r in tried]
+        tried.append((ratio <= REPEAT_KEEP_MAX_COMPRESSION, result))
+    pool = [r for no_loop, r in tried if no_loop] or [r for _no_loop, r in tried]
     return max(pool, key=lambda r: r.avg_logprob), False
 
 
