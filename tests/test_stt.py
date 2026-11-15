@@ -577,9 +577,35 @@ def test_aligner_failing_everywhere_names_what_it_raised(monkeypatch, flaky_alig
     state.untimed.append(seg)
     out = st._align_untimed(ctx, ctx.config.stt, ctx.audio, state)
     assert [s.words for s in out] == [[]]
+    assert "STT_NO_WORD_TIMINGS" not in _codes(ctx)  # warned once the transcript is final
+    Stt._warn_untimed(ctx, out, state)
     (w,) = [w for w in ctx.warnings if w.code == "STT_NO_WORD_TIMINGS"]
     assert "RuntimeError on 1" in w.message
     assert flaky_aligner.tries == 2  # on the CPU: once more after emptying the cache, no copy
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_speech_llm_english_under_a_welsh_label_is_timed_as_english(monkeypatch, on):
+    """Granite's English on a span the language ID heard as Welsh: the label is checked
+    before the aligner runs (stt.text_language_check), so the aligner, which has no Welsh,
+    times it in English instead of leaving it without words (and so without a speaker
+    where it spans a turn change; VoxPopuli session vp06, 2026-11-15)."""
+    EvenAligner.calls = []
+    monkeypatch.setattr(M, "QwenAligner", EvenAligner)
+    ctx = _ctx([(1.0, 5.0)])
+    ctx.config.stt.text_language_check = on
+    text = "The second source is a lot of smaller changes."
+    seg = SttSegment(start_sec=1.0, end_sec=5.0, text=text, language="cy",
+                     avg_logprob=None, no_speech_prob=None, words=[])
+    state = stt_mod._Pass()
+    state.untimed.append(seg)
+    out = Stt()._align_untimed(ctx, ctx.config.stt, ctx.audio, state)
+    Stt._warn_untimed(ctx, out, state)
+    assert EvenAligner.calls == ([(text, "en")] if on else [])
+    assert {s.language for s in out} == {"en" if on else "cy"}
+    assert bool([w for s in out for w in s.words]) is on
+    assert ("STT_NO_WORD_TIMINGS" in _codes(ctx)) is not on
+    assert ("STT_LANGUAGE_RELABELLED" in _codes(ctx)) is on
 
 
 def test_missing_aligner_keeps_whisper_dtw_words_without_a_warning(fake_whisper):
@@ -874,6 +900,64 @@ def test_per_language_model_failure_falls_back_to_default(fake_whisper):
     assert ctx.stt_model_used == {"ko": WHISPER}
 
 
+def _it_en_ctx():
+    lid = _lid([(1.0, 5.0, "it", 0.95), (5.0, 9.0, "it", 0.95),
+                (12.0, 16.0, "en", 0.95), (16.0, 20.0, "en", 0.95)], min_dwell_sec=4.0)
+    ctx = _ctx([(1.0, 9.0), (12.0, 20.0)], language=lid)
+    ctx.config.stt.per_language_models = {"it": "org/whisper-it"}
+    return ctx
+
+
+@pytest.mark.parametrize("mode", ["per_language_models", "all", "off"])
+def test_spelled_numbers_become_digits_on_fine_tune_routes(fake_whisper, mode):
+    pytest.importorskip("text_to_num")
+    fake_whisper.texts = {"it": " Ha pagato cento cinquanta euro.",
+                          "en": " One hundred and fifty people."}
+    ctx = _it_en_ctx()
+    ctx.config.stt.spelled_numbers = mode
+    Stt()(ctx)
+    it = [s for s in ctx.stt_segments if s.language == "it"]
+    en = [s for s in ctx.stt_segments if s.language == "en"]
+    assert [s.model for s in it] == ["org/whisper-it"]
+    assert it[0].text == ("Ha pagato cento cinquanta euro." if mode == "off"
+                          else "Ha pagato 150 euro.")
+    assert en[0].text == ("150 people." if mode == "all" else "One hundred and fifty people.")
+    if mode != "off":  # "cento cinquanta" is one word from the first's start to the second's end
+        words = it[0].words
+        assert [w.text for w in words] == ["Ha", "pagato", "150", "euro."]
+        assert words[2].start_sec == pytest.approx(1.0 + 2 * 8.0 / 5, abs=0.05)
+        assert words[2].end_sec == pytest.approx(1.0 + 4 * 8.0 / 5, abs=0.05)
+        assert words[2].confidence == pytest.approx(0.9)
+    assert "STT_NUMBERS_NOT_CONVERTED" not in _codes(ctx)
+
+
+def test_spelled_numbers_without_text2num_warn_once(fake_whisper, monkeypatch):
+    monkeypatch.setattr(stt_mod.numbers, "available", lambda: False)
+    fake_whisper.texts = {"it": " Ha pagato cento cinquanta euro."}
+    ctx = _it_en_ctx()
+    Stt()(ctx)
+    assert _codes(ctx).count("STT_NUMBERS_NOT_CONVERTED") == 1
+    assert [s.text for s in ctx.stt_segments if s.language == "it"] == [
+        "Ha pagato cento cinquanta euro."]
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_fine_tune_writing_another_script_passes_the_chunk_on(fake_whisper, check):
+    fake_whisper.texts = {"fr": " En deux милли-cinq."}
+    lid = _lid([(1.0, 5.0, "fr", 0.95), (5.0, 9.0, "fr", 0.95)])
+    ctx = _ctx([(1.0, 9.0)], language=lid)
+    ctx.config.stt.per_language_models = {"fr": "org/whisper-fr"}
+    ctx.config.stt.per_language_script_check = check
+    Stt()(ctx)
+    fallback = [w.message for w in ctx.warnings if w.code == "BACKEND_FALLBACK"]
+    if check:  # the default Whisper is not checked: it keeps what it wrote
+        assert len(fallback) == 1 and "letters outside the 'fr' script ('мил')" in fallback[0]
+        assert [s.model for s in ctx.stt_segments] == [WHISPER]
+    else:
+        assert fallback == []
+        assert [s.model for s in ctx.stt_segments] == ["org/whisper-fr"]
+
+
 # ------------------------------------------------- language from Whisper
 
 
@@ -958,6 +1042,38 @@ def test_text_tokens_strip_start_tokens_prompt_and_end():
     assert w._text_tokens([11, 12, 50257, 14]) == [11, 12]  # generated part only
     assert w._text_tokens([50362, 5, 6, 50258, 50259, 50360, 50364, 7, 8]) == [7, 8]
     assert w._text_tokens([50257]) == []
+
+
+class _WordTokenizer:
+    """The tokens of a few words; encode splits at spaces (every word then has its space)."""
+
+    eos_token_id = 50257
+    vocab: ClassVar = {11: " design", 12: "and", 13: " and", 14: " whether", 15: "yes", 16: " yes"}
+
+    def decode(self, ids, **_kw):
+        return "".join(self.vocab[i] for i in ids)
+
+    def encode(self, text, add_special_tokens=True):
+        assert not add_special_tokens
+        back = {v: k for k, v in self.vocab.items()}
+        return [back[" " + word] for word in text.split()]
+
+
+def test_timestamped_tokens_keep_the_timestamps_and_drop_the_start():
+    w = _wrapper()
+    seq = [50258, 50259, 50360, 50365, 11, 50415, 50415, 12, 50450, 50257, 9]
+    assert w._timestamped_tokens(seq) == [50365, 11, 50415, 50415, 12, 50450]
+    assert w._timestamped_tokens([50365, 11, 50363, 50257]) == [50365, 11]  # <|nospeech|> dropped
+
+
+def test_segment_texts_are_joined_by_a_space():
+    # DiCoW writes a segment's first word without its space: "<|0.00|> design<|1.00|>
+    # <|1.00|>and whether<|2.00|>" decoded without timestamps ran "designand" together
+    w = _wrapper()
+    w.processor.tokenizer = _WordTokenizer()
+    assert w._segment_text_tokens([50365, 11, 50415, 50415, 12, 14, 50465]) == [11, 13, 14]
+    assert w._segment_text_tokens([50365, 15, 50415]) == [16]
+    assert w._segment_text_tokens([50365, 50415]) == []
 
 
 def test_keywords_become_a_prompt_capped_like_openai_whisper():
@@ -1244,6 +1360,116 @@ def test_german_words_keep_their_german_label(fake_whisper, no_network):
     Stt()(ctx)
     assert {s.language for s in ctx.stt_segments} == {"de"}
     assert "STT_LANGUAGE_RELABELLED" not in _codes(ctx)
+
+
+def _timed_seg(start, end, n, language):
+    step = (end - start) / n
+    words = [SttWord(text=f"w{i}", start_sec=start + i * step, end_sec=start + (i + 1) * step,
+                     confidence=0.9, raw=f" w{i}") for i in range(n)]
+    return SttSegment(start_sec=start, end_sec=end, text=" ".join(w.text for w in words),
+                      language=language, avg_logprob=None, no_speech_prob=None, words=words)
+
+
+def _info(spans, distribution, primary, confidence):
+    return S.LanguageInfo(
+        primary=primary, primary_confidence=confidence, code_switching_detected=True,
+        distribution=distribution,
+        segments=[S.LanguageSpan(start_sec=a, end_sec=b, language=lang, confidence=c)
+                  for a, b, lang, c in spans])
+
+
+def test_language_span_heard_as_welsh_takes_the_transcripts_english():
+    """VoxPopuli session vp06: 90 s of accented English heard as Welsh (0.95) made Welsh the
+    primary language; its transcript words are English (decoded or relabelled so)."""
+    info = _info([(1.0, 91.0, "cy", 0.95), (95.0, 118.0, "en", 0.9)], {"cy": 0.85, "en": 0.15},
+                 "cy", 0.95)
+    segs = [_timed_seg(1.0, 40.0, 50, "en"), _timed_seg(41.0, 91.0, 60, "en"),
+            _timed_seg(60.0, 61.0, 2, "cy"), _timed_seg(95.0, 118.0, 40, "en")]
+    new, moves = stt_mod.relabel_spans(info, segs)
+    assert [(sp.language, round(share, 3), n) for sp, _lang, share, n in moves] == [("cy", 0.982, 112)]
+    assert [(sp.start_sec, sp.end_sec, sp.language) for sp in new.segments] == [(1.0, 118.0, "en")]
+    assert new.distribution == {"en": 1.0}
+    assert new.primary == "en" and not new.code_switching_detected
+    assert new.primary_confidence == pytest.approx((90 * 110 / 112 + 23 * 0.9) / 113)
+    ctx = _ctx([(1.0, 118.0)], duration=120.0)
+    assert Stt._relabel_spans(ctx, info, segs).primary == "en"
+    assert _codes(ctx) == ["LANGUAGE_RELABELLED"]
+
+
+@pytest.mark.parametrize(("n_en", "n_other"), [(15, 0), (12, 8)])  # too few words; not 80 %
+def test_language_span_stays_without_clear_transcript_evidence(n_en, n_other):
+    info = _info([(0.0, 30.0, "nl", 0.9)], {"nl": 1.0}, "nl", 0.9)
+    segs = [_timed_seg(0.0, 15.0, n_en, "en")] + ([_timed_seg(15.0, 30.0, n_other, "nl")] if n_other else [])
+    new, moves = stt_mod.relabel_spans(info, segs)
+    assert new is info and moves == []
+
+
+def test_language_span_move_splits_a_language_share_by_span_length():
+    """Two Albanian spans, only one of them English by its words: half the share moves."""
+    info = _info([(0.0, 20.0, "sq", 0.8), (20.0, 60.0, "en", 0.9), (60.0, 80.0, "sq", 0.8)],
+                 {"en": 0.6, "sq": 0.4}, "en", 0.9)
+    segs = [_timed_seg(0.0, 20.0, 30, "en"), _timed_seg(60.0, 80.0, 30, "sq")]
+    new, _moves = stt_mod.relabel_spans(info, segs)
+    assert new.distribution == {"en": 0.8, "sq": 0.2}
+    assert [(sp.start_sec, sp.end_sec, sp.language) for sp in new.segments] == [
+        (0.0, 60.0, "en"), (60.0, 80.0, "sq")]
+    assert new.primary == "en" and new.primary_confidence == 0.9 and new.code_switching_detected
+
+
+def _meeting_with_dutch_pieces():
+    """AMI TS3003a's kind: English, with short pieces Whisper wrote in Dutch or Chinese."""
+    return [_timed_seg(0.0, 50.0, 80, "en"), _timed_seg(50.5, 52.0, 3, "nl"),
+            _timed_seg(52.3, 53.0, 2, "nl"), _timed_seg(53.0, 90.0, 60, "en"),
+            _timed_seg(91.0, 91.3, 1, "zh"), _timed_seg(92.0, 130.0, 60, "en")]
+
+
+def test_minority_runs_are_the_short_pieces_in_a_language_with_little_speech():
+    assert stt_mod.minority_runs(_meeting_with_dutch_pieces()) == ("en", [[1, 2], [4]])
+    # a long piece stays (a switch of its own), and so does a language with a real share
+    long = [_timed_seg(0.0, 100.0, 150, "en"), _timed_seg(100.0, 111.0, 20, "nl")]
+    assert stt_mod.minority_runs(long) is None
+    switch = [_timed_seg(0.0, 80.0, 120, "en"), _timed_seg(80.0, 89.0, 15, "nl"),
+              _timed_seg(89.0, 100.0, 15, "nl")]
+    assert stt_mod.minority_runs(switch) is None
+    # a session that switches every utterance has no main language
+    mix = [_timed_seg(0.0, 50.0, 80, "en"), _timed_seg(50.0, 51.0, 2, "nl"),
+           _timed_seg(51.0, 100.0, 80, "es")]
+    assert stt_mod.minority_runs(mix) is None
+    # a run ends at another segment, a gap or the length limit
+    gap = [_timed_seg(0.0, 100.0, 150, "en"), _timed_seg(100.0, 101.0, 2, "nl"),
+           _timed_seg(102.5, 103.0, 1, "nl")]
+    assert stt_mod.minority_runs(gap) == ("en", [[1], [2]])
+
+
+@pytest.mark.parametrize(("probs", "redecoded"), [
+    ([("nl", 0.6), ("en", 0.35)], True),  # Dutch-accented English: Whisper hears both
+    ([("nl", 0.97), ("en", 0.02)], False),  # Dutch it hears clearly: a switch, it stays
+])
+def test_dutch_pieces_of_an_english_file_are_decoded_again_in_english(fake_whisper, probs,
+                                                                      redecoded):
+    fake_whisper.probs = probs
+    fake_whisper.texts = {"en": " First I will introduce myself."}
+    ctx = _ctx([(0.0, 130.0)], duration=130.0)
+    ctx.config.stt.min_forced_language_prob = 0.1  # the default (_ctx turns it off)
+    segs = _meeting_with_dutch_pieces()
+    stage, state = Stt(), stt_mod._Pass()
+    segs[1].words = []  # the aligner had no Dutch for it (AMI TS3003a: 19 such pieces)
+    state.no_timing, state.no_timing_why = [segs[1]], "aligner does not cover them"
+    out = stage._redecode_minority(ctx, ctx.config.stt, ctx.audio, segs, state)
+    Stt._warn_untimed(ctx, out, state)
+    # warned only while the untimed piece is still in the transcript
+    assert ("STT_NO_WORD_TIMINGS" in _codes(ctx)) is not redecoded
+    langs = [s.language for s in out]
+    if not redecoded:
+        assert out is segs and "STT_MINORITY_REDECODED" not in _codes(ctx)
+        return
+    assert "nl" not in langs and "zh" not in langs
+    first = next(s for s in out if s.start_sec >= 50.0)
+    assert first.text == "First I will introduce myself." and first.language == "en"
+    assert 50.5 <= first.words[0].start_sec and first.words[-1].end_sec <= 53.0
+    assert _codes(ctx).count("STT_MINORITY_REDECODED") == 2
+    assert [c[1] for c in _all_calls(fake_whisper)] == ["en", "en"]
+    assert state.used[stt_mod.Route("whisper", ctx.config.stt.model)] == {"en": pytest.approx(2.8)}
 
 
 @pytest.mark.parametrize(("text", "label", "expected"), [

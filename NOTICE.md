@@ -12,6 +12,21 @@ licensed under the Creative Commons Attribution 4.0 International License (CC-BY
 <https://creativecommons.org/licenses/by/4.0/>. Used unmodified; the weights are
 downloaded by the user from the gated repository and are not redistributed here.
 
+**BUT-FIT/DiCoW_v3_3** — DiCoW, diarization-conditioned Whisper (large-v3-turbo) for
+target-speaker speech recognition, by Brno University of Technology, Speech@FIT (Alexander
+Polok and co-authors), <https://huggingface.co/BUT-FIT/DiCoW_v3_3>, licensed under the
+Creative Commons Attribution 4.0 International License (CC-BY-4.0),
+<https://creativecommons.org/licenses/by/4.0/>. Optional (`stt.target_speaker`, off by
+default); used unmodified, loaded as a plain Whisper model plus its FDDT weights, downloaded
+by the user and not redistributed here.
+
+**MIT/ast-finetuned-audioset-10-10-0.4593** — Audio Spectrogram Transformer fine-tuned
+on AudioSet, by Yuan Gong, Yu-An Chung and James Glass (MIT Computer Science and
+Artificial Intelligence Laboratory), <https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593>,
+<https://github.com/YuanGongND/ast>, licensed under the BSD 3-Clause License. Used
+unmodified for the audio events (`audio_events`); downloaded by the user and not
+redistributed here.
+
 The other weights (IBM Granite Speech 5.0 2B, Qwen3-ASR 1.7B, Qwen3 forced aligner 0.6B,
 OpenAI Whisper large-v3, SpeechBrain VoxLingua107 ECAPA, Laya multilingual: Apache-2.0;
 CommonAccent ECAPA by Juan Zuluaga-Gomez and Silero VAD: MIT) are likewise downloaded by
@@ -40,6 +55,14 @@ ports, for inference only:
 The changes are listed in the file's header: training-only paths removed, no dependency
 on the speechbrain package, the hyperparameter file read as data and never executed,
 strict checkpoint loading.
+
+**DiCoW** (BUTSpeechFIT/DiCoW, <https://github.com/BUTSpeechFIT/DiCoW>), Copyright the
+Brno University of Technology Speech@FIT authors, licensed under the Apache License, Version
+2.0 (full text: `licenses/Apache-2.0.txt`). `src/audioanalizer/pipeline/stages/speaker_stt.py`
+re-implements, for inference only, the STNO mask of its `pipeline.py` (silence / target /
+non-target / overlap from a diarization) and the diagonal FDDT transform of its model code
+(`FDDT.py`, `layers.py`: per-class affine maps mixed by the mask, before the positional
+embedding and before every encoder layer). The model's own code is not used or shipped.
 
 ## Data
 

@@ -40,7 +40,7 @@ import re
 import string
 import zlib
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -308,6 +308,33 @@ def strip_whisper_fillers(out: WhisperTranscript) -> WhisperTranscript:
                              out.no_speech_prob, words, out.fillers + found)
 
 
+def whisper_digits(out: WhisperTranscript, threshold: float = 3.0) -> WhisperTranscript:
+    """`out` with its spelled numbers as digits in its language (``text.numbers.digit_groups``):
+    the text, and the words, where the words a number spans become one word from the first's
+    start to the last's end, with their mean probability. `out` itself when nothing changes
+    (a language text2num does not convert, text2num missing)."""
+    from audioanalizer.text import numbers
+
+    lang = str(out.language or "")
+    text = numbers.to_digits(out.text, lang, threshold)
+    tokens = [w.text.strip() for w in out.words]
+    groups = numbers.digit_groups(tokens, lang, threshold) if all(tokens) else []
+    if text == out.text and not groups:
+        return out
+    words: list[WhisperWord] = []
+    i = 0
+    for a, b, t in groups:
+        words.extend(out.words[i:a])
+        span = out.words[a:b]
+        lead = span[0].text[: len(span[0].text) - len(span[0].text.lstrip())]
+        words.append(WhisperWord(lead + t, span[0].start, span[-1].end,
+                                 float(np.mean([w.probability for w in span]))))
+        i = b
+    words.extend(out.words[i:])
+    return WhisperTranscript(text, out.language, out.language_probability, out.avg_logprob,
+                             out.no_speech_prob, words, out.fillers)
+
+
 @dataclass
 class WhisperScore:
     """One teacher-forced decoder pass over a decoded token sequence."""
@@ -348,7 +375,16 @@ class Whisper:
     the attention row of the <|notimestamps|> input, which is the row predicting the first
     text token, so the first word always gets zero length; it also keeps the
     cross-attention of every beam at every step.
+
+    ``timestamped`` (a subclass's): step 2 decodes with timestamp tokens, as a model
+    fine-tuned on timestamped targets only expects, and is scored over them; the segments'
+    texts, joined by a space where a segment starts without one, are the text tokens of
+    step 3 (openai-whisper times words the same way, by a <|notimestamps|> pass).
     """
+
+    # DiCoW (speaker_stt.Dicow): without timestamp tokens it runs words together where a
+    # segment would end ("design and" -> "designand": 15 times in one AMI meeting)
+    timestamped = False
 
     def __init__(self, processor, model, device: str):
         self.processor, self.model, self.device = processor, model, device
@@ -417,6 +453,12 @@ class Whisper:
             n_frames = min(_WHISPER_MAX_MEL_FRAMES, len(clip) // _WHISPER_HOP)
 
             def attempt(temperature: float) -> WhisperScore:
+                if self.timestamped:
+                    seq = self._generate(enc, language, prompt, beam_size, temperature,
+                                         timestamps=True)
+                    score = self._score(enc, prompt, init[:-1], seq, n_frames, attention=False)
+                    return replace(score, tokens=self._segment_text_tokens(seq),
+                                   token_probs=np.zeros(0))
                 tokens = self._generate(enc, language, prompt, beam_size, temperature)
                 return self._score(enc, prompt, init, tokens, n_frames, attention=False)
 
@@ -472,7 +514,8 @@ class Whisper:
         return ids[:1] + ids[1:][-_WHISPER_MAX_PROMPT:]
 
     def _generate(
-        self, enc, language: str, prompt: list[int], beam_size: int, temperature: float
+        self, enc, language: str, prompt: list[int], beam_size: int, temperature: float,
+        *, timestamps: bool = False,
     ) -> list[int]:
         torch = _torch()
         from transformers.modeling_outputs import BaseModelOutput
@@ -487,11 +530,12 @@ class Whisper:
         out = self.model.generate(
             # a fresh container: generate expands encoder outputs for beam search in place
             encoder_outputs=BaseModelOutput(last_hidden_state=enc.last_hidden_state),
-            language=f"<|{language}|>", task="transcribe", return_timestamps=False,
+            language=f"<|{language}|>", task="transcribe", return_timestamps=timestamps,
             temperature=temperature, **kwargs,
         )
         seq = out["sequences"] if isinstance(out, dict) else getattr(out, "sequences", out)
-        return self._text_tokens([int(t) for t in seq[0].tolist()])
+        ids = [int(t) for t in seq[0].tolist()]
+        return self._timestamped_tokens(ids) if timestamps else self._text_tokens(ids)
 
     def _text_tokens(self, ids: list[int]) -> list[int]:
         """The text tokens of a generated sequence: after the last <|notimestamps|> (when
@@ -505,11 +549,41 @@ class Whisper:
             out.append(t)
         return out
 
+    def _timestamped_tokens(self, ids: list[int]) -> list[int]:
+        """The timestamp and text tokens of a sequence generated with timestamps: after
+        the start tokens (and prompt, when included), up to <|endoftext|>."""
+        if self._transcribe in ids:
+            ids = ids[len(ids) - ids[::-1].index(self._transcribe):]
+        out: list[int] = []
+        for t in ids:
+            if t == self._eot:
+                break
+            if t < self._eot or t > self._no_timestamps:  # text, or a timestamp
+                out.append(t)
+        return out
+
+    def _segment_text_tokens(self, seq: list[int]) -> list[int]:
+        """The text tokens of a timestamped sequence: its segments' texts, each starting
+        with a space (the word boundary the timestamp tokens marked), tokenized again."""
+        parts: list[str] = []
+        cur: list[int] = []
+        for t in [*seq, self._eot]:
+            if t < self._eot:
+                cur.append(t)
+            elif cur:
+                parts.append(self._decode(cur))
+                cur = []
+        text = "".join(p if p[:1].isspace() else " " + p for p in parts if p.strip())
+        if not text:
+            return []
+        return [int(i) for i in self.processor.tokenizer.encode(text, add_special_tokens=False)]
+
     def _score(
         self, enc, prompt: list[int], init: list[int], tokens: list[int], n_frames: int, *,
         attention: bool,
     ) -> WhisperScore:
-        """Teacher-forced pass over prompt + start tokens + `tokens` + <|endoftext|>."""
+        """Teacher-forced pass over prompt + start tokens + `tokens` + <|endoftext|>
+        (`tokens` may hold timestamp tokens: their token_probs are meaningless)."""
         torch = _torch()
         room = self._max_tokens - len(init) - 1
         tokens = tokens[:room]  # a runaway decode that never ended
@@ -529,7 +603,8 @@ class Whisper:
         no_speech = torch.softmax(logits[sot], dim=-1)[self._no_speech]
         # openai-whisper's word probabilities: softmax over the text tokens only
         text = torch.softmax(steps[: len(tokens), : self._eot], dim=-1)
-        token_probs = text[torch.arange(len(tokens), device=text.device), targets[: len(tokens)]]
+        token_probs = text[torch.arange(len(tokens), device=text.device),
+                           targets[: len(tokens)].clamp(max=self._eot - 1)]
         weights = None
         cross = getattr(out, "cross_attentions", None) if attention else None
         if cross is not None and self._heads:

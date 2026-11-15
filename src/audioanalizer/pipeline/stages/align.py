@@ -2,6 +2,8 @@
 
 Pure function over the context, no models:
 
+0. A segment that already has a speaker (stage ``speaker_stt``: DiCoW wrote it for that
+   speaker) keeps it, and its words take it.
 1. Each word takes the speaker whose diar segments overlap it most. A tie (the word lies
    in overlapped speech, e.g. under another speaker's backchannel; speakers whose overlap
    is within ``_TIE_SHARE`` of the word's duration of the best one, since word and
@@ -343,7 +345,11 @@ def align_segments(stt: list[SttSegment], diar: list[DiarSegment]) -> list[SttSe
     """Return a new, time-ordered list with speaker ids on every word and segment."""
     result: list[SttSegment] = []
     for seg in stt:
-        if seg.words:
+        if seg.speaker_id is not None:  # attributed already (speaker_stt): kept as it is
+            for w in seg.words:
+                w.speaker_id = seg.speaker_id
+            result.append(seg)
+        elif seg.words:
             _assign_words(seg, diar)
             _absorb_short_runs(seg.words, diar)
             result.extend(_split_by_speaker(seg))

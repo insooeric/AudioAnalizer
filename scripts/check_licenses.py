@@ -107,9 +107,11 @@ MODELS = {
     "Qwen/Qwen3-ForcedAligner-0.6B-hf": "Apache-2.0",
     "openai/whisper-large-v3": "Apache-2.0",
     "pyannote/speaker-diarization-community-1": "CC-BY-4.0",  # attribution: NOTICE.md
+    "BUT-FIT/DiCoW_v3_3": "CC-BY-4.0",  # attribution: NOTICE.md
     "speechbrain/lang-id-voxlingua107-ecapa": "Apache-2.0",
     "Jzuluaga/accent-id-commonaccent_ecapa": "MIT",
     "convaiinnovations/laya-multilingual": "Apache-2.0",
+    "MIT/ast-finetuned-audioset-10-10-0.4593": "BSD-3-Clause",  # attribution: NOTICE.md
 }
 MODEL_ALLOWED = ALLOWED | {"CC-BY-4.0"}  # attribution only, recorded in NOTICE.md
 

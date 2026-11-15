@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.3.0",
+  "schema_version": "0.5.0",
   "analysis": {
     "analyzer_version": "0.1.0",
     "created_at": "2026-11-07T16:30:00Z",
@@ -7,7 +7,7 @@
     "stage_times_sec": {
       "ingest": 6.1, "vad": 2.4, "audio_quality": 3.9, "diarization": 21.7,
       "language_id": 4.2, "stt": 88.5, "align": 0.1, "prosody": 11.8, "interaction": 0.2,
-      "text_metrics": 3.3, "main_speaker": 0.0
+      "audio_events": 9.6, "text_metrics": 3.3, "main_speaker": 0.0
     },
     "device": "cuda",
     "pipeline": {
@@ -40,7 +40,8 @@
         "languages": ["en"]
       },
       "prosody": {"name": "audioanalizer.dsp"},
-      "emotion": null
+      "emotion": null,
+      "audio_events": {"name": "ast", "model": "MIT/ast-finetuned-audioset-10-10-0.4593", "dtype": "float16"}
     },
     "warnings": [
       {
@@ -291,7 +292,8 @@
         "questions_received": 31,
         "mean_response_latency_sec": 0.48,
         "yielded_turn_count": 77,
-        "held_turn_through_overlap_count": 6
+        "held_turn_through_overlap_count": 6,
+        "events_in_turns": {"laughter": 5, "applause": 1, "cheering": 0, "music": 0, "cough": 0, "crying": 0, "phone": 0}
       },
       "content": {
         "word_count": 2534,
@@ -399,5 +401,29 @@
     "f0_hz_by_speaker": {
       "SPK_00": [null, null, 127.5]
     }
+  },
+  "audio_events": {
+    "window_sec": 10.24,
+    "hop_sec": 2.0,
+    "events": [
+      {
+        "type": "laughter",
+        "start_sec": 412.0,
+        "end_sec": 416.0,
+        "confidence": 0.71,
+        "speakers_active": ["SPK_01", "SPK_00"],
+        "turn_speaker_id": "SPK_00"
+      },
+      {
+        "type": "applause",
+        "start_sec": 1826.0,
+        "end_sec": 1834.6,
+        "confidence": 0.88,
+        "speakers_active": [],
+        "turn_speaker_id": "SPK_00"
+      }
+    ],
+    "count_by_type": {"laughter": 6, "applause": 1, "cheering": 0, "music": 0, "cough": 2, "crying": 0, "phone": 0},
+    "total_sec_by_type": {"laughter": 14.0, "applause": 8.6, "cheering": 0.0, "music": 0.0, "cough": 4.0, "crying": 0.0, "phone": 0.0}
   }
 }

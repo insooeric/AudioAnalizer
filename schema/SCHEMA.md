@@ -1,4 +1,4 @@
-# Stage-1 Output Schema (v0.3.0)
+# Stage-1 Output Schema (v0.5.0)
 
 Input: one mp3. A video file (mp4, mkv, webm, mov) is accepted too: its audio
 track is converted to an mp3 first and the frames are ignored (see "Video input").
@@ -9,6 +9,21 @@ classifiers). No LLM. Criteria-based judgement is Stage 2 and consumes this JSON
 Example: `analysis_output.example.json`. JSON Schema: `analysis_output.schema.json`
 (regenerate with `audioanalizer schema`). The Pydantic models in
 `src/audioanalizer/schema/output.py` are the contract; this file explains them.
+
+Changes in 0.5.0 (sounds other than speech): new `audio_events` (laughter, applause,
+cheering, music, coughs, crying and phone rings with their times, the diarized speakers
+active during each and whose turn it fell in; `null` when not computed),
+`speakers[].interaction.events_in_turns` and `analysis.pipeline.audio_events`. See
+"Audio events".
+
+Changes in 0.4.0 (accent-aware affect, fine-tuned STT): new `speakers[].affect.group_relative`
+(the speaker's delivery as z-scores against their accent group's norm and an optional
+listener group's; `null` without norms) and `analysis.pipeline.accent_models` (every accent
+model with its languages; `accent_id` is the first). `speakers[].accent` is classified per
+language (`text.accent_models`), its probabilities are calibrated when the model folder has a
+`calibration.json`, and `label` is `"und"` below the abstain threshold. On the fine-tuned STT
+routes spelled-out numbers become digits (`stt.spelled_numbers`; warning
+`STT_NUMBERS_NOT_CONVERTED` without text2num).
 
 Changes in 0.3.0 (license cleanup: no FFmpeg, faster-whisper, SpeechBrain or Omnilingual):
 `analysis.pipeline.*.compute_type` is renamed `dtype` (the torch dtype the weights ran
@@ -40,8 +55,9 @@ is nullable (words timed by the forced aligner have no score).
 - **Units in key names.** `_sec`, `_hz`, `_db`, `_dbfs`, `_lufs`, `_wpm`, `_ratio`.
 - **Confidence next to every model output.** STT, language ID, accent, sentiment and
   speaker count carry a confidence or probability (`null` when the backend exposes
-  none). Probabilities from Laya and the accent classifier are **uncalibrated**; a
-  note in `language_support[].notes` says so.
+  none). Probabilities from Laya are **uncalibrated**, and so are the accent
+  classifier's unless its model folder carries a `calibration.json` (temperature
+  fitted on held-out speakers); `speakers[].accent.note` says which.
 - **`null` means not computed / not applicable**, never "zero". A `0` is always a
   measured zero. The cases where a value is `null`:
 
@@ -75,6 +91,9 @@ is nullable (words timed by the forced aligner have no score).
   | `audio_quality.stereo_correlation` | the file is mono, or one channel is digital silence |
   | `voice.*`, `affect.*` | too few of the speaker's own non-overlapped voiced frames (f0 statistics, intensity, voice quality: under 0.5 s voiced, intensity then taking all the speaker's non-silent frames; jitter / shimmer: under 10 period pairs) |
   | `transcript.segments[].avg_logprob`, `no_speech_prob` | the STT backend does not expose them: Granite / Qwen3-ASR never give `no_speech_prob` (only Whisper does) |
+  | `audio_events` | `audio_events.backend` is `none`, or its model is missing (warning `BACKEND_FALLBACK`) |
+  | `interaction.events_in_turns` | no audio events, or no conversation turns were built |
+  | `audio_events.events[].turn_speaker_id` | the event is in nobody's turn and not within `audio_events.response_window_sec` after one |
   | `transcript.segments[].speaker_id` (`"SPK_UNK"`, never `null`; not in `speakers[]`) | alignment could not decide (warnings `ALIGN_SPEAKER_AMBIGUOUS`, `ALIGN_UNASSIGNED`) |
 
   `language_support[].skipped_metrics` lists the paths that are `null` because of
@@ -103,6 +122,7 @@ is nullable (words timed by the forced aligner have no score).
 | `speakers[]` | Everything about one speaker: voice, delivery, interaction, content, affect | all of the above |
 | `transcript` | Speaker-attributed, word-timed text with STT confidences | Granite Speech / Qwen3-ASR / Whisper (routed per piece of speech) + forced aligner + alignment |
 | `timeline` | Fixed-resolution arrays for plotting / windowed analysis | all |
+| `audio_events` | Laughter, applause, music and other sounds that are not speech, with their times | AST (AudioSet) + diarization + turns |
 
 ## Video input
 
@@ -277,9 +297,24 @@ speaker's conversation turns (see "Conversation"), the same turns behind
   presented in 3 rotated orders and averaged per label, then a word-count-weighted mean over
   the speaker's utterances (>= 1 word). Uncalibrated probabilities, 4 decimals.
 - `accent` (`speakers[].accent`): up to `text.accent_max_windows` windows of
-  `text.accent_window_sec` over the speaker's non-overlapped speech, softmax(30 x
-  cosine) per window, length-weighted mean. English-trained, uncalibrated; `null` with
-  a note for other languages.
+  `text.accent_window_sec` over the speaker's non-overlapped speech, classified by the
+  model of the speaker's language (`text.accent_models`, else `text.accent_model` for
+  `text.accent_languages`); softmax(30 x cosine / T) per window (an x-vector head:
+  softmax(log p / T)), length-weighted mean. T is the model's `calibration.json`
+  temperature, else 1 (uncalibrated). Below the abstain threshold
+  (`text.accent_min_confidence`, else the model's `abstain_below`) `label` is `"und"`
+  and `confidence` / `alternatives` still say what it heard. A language without a model:
+  `label` `null` with a note. Label sets (scripts/finetune/ecapa_head.py): English, the
+  16 CommonAccent accents (`us`, `england`, `indian`, `canada`, `australia`, `scotland`,
+  `ireland`, `african`, `malaysia`, `newzealand`, `southatlandtic`, `bermuda`,
+  `philippines`, `hongkong`, `wales`, `singapore`); French `canada`, `belgium`,
+  `switzerland`, `france`, `maghreb`, `west_central_africa`, `caribbean`,
+  `indian_ocean`, `non_native`; German `germany`, `austria`, `switzerland`,
+  `non_native`; Spanish `mexico`, `andean`, `spain_north`, `caribbean`, `rioplatense`,
+  `spain_centre_south`, `central_america`, `chile`, `spain_south`, `canary_islands`
+  (a model reports the labels it was trained with). Accent can stand in for national or
+  ethnic origin: it is reported only to read a delivery fairly (below), never as
+  nationality, and `text.accent_backend: none` switches it off.
 
 ## Conversation
 
@@ -353,6 +388,13 @@ can come out as two speakers there; pyannote does not have this weakness.
   and a language run shorter than `language_id.min_dwell_sec` is merged into its
   neighbours. With nothing confident, the best guess is kept with
   `LANGUAGE_ID_LOW_CONFIDENCE` and `segments` stays empty.
+- The spans then follow the transcript (with `stt.text_language_check`): a span holding at
+  least 20 transcript words of which at least 80 % carry one other language's label (the
+  language they were decoded in, or moved to by their words) takes that language
+  (`LANGUAGE_RELABELLED`), its `confidence` then that share; neighbouring spans of one
+  language are joined, the span's share of `distribution` moves with it and `primary`
+  follows. Language ID hears some accented English as Welsh, Dutch or Albanian (0.88-0.95
+  on VoxPopuli speakers); the words say English.
 - Codes are ISO 639-1 where one exists; legacy codes are mapped (iw -> he, jw -> jv,
   in -> id, ji -> yi).
 - Besides the smoothed summary, language ID keeps each window's full posterior
@@ -451,6 +493,22 @@ picks its STT model by language; there is no file-level language and no sticky f
   credits (`stt_models.WHISPER_FILLERS`) are removed from every Whisper decoding with their words
   (`STT_FILLER_REMOVED`; `stt.whisper_drop_fillers`). Nobody says them in a meeting; a
   video that ends on one loses it. "Thank you." and "Vielen Dank." are speech and stay.
+- Whisper fine-tuned on Common Voice (`scripts/finetune`, `configs/finetuned.yaml`) writes
+  numbers as words: Common Voice's sentences hold no digits ("centocinquanta" where the base
+  model writes "150"). On the `stt.per_language_models` routes (`stt.spelled_numbers`;
+  "all": every Whisper route, "off": none) spelled numbers are turned into digits by
+  text2num in en, fr, es, pt, de, nl, it and da (`audioanalizer.text.numbers`), and the
+  words a number spans become one word from the first's start to the last's end, with
+  their mean probability. Scale words stay words ("8 Millionen", "des millions"), so do
+  percent phrases ("5 per cento") and isolated small numbers ("un", "two"). Without
+  text2num nothing is converted (`STT_NUMBERS_NOT_CONVERTED`, once). Japanese kanji
+  numerals follow the module's own rules, no text2num needed (newspaper style: "二十九日" ->
+  "29日", "三万人" -> "3万人", "三分の一" -> "3分の1"; kept in words and idioms such as
+  "一緒", "一つ", "十分", "二酸化", and a lone numeral only before a unit or, from 2 up, a
+  counter: "三人" -> "3人", "一人" stays); the words a number touches become one word. A chunk such a route
+  writes with letters outside its language's script (the French fine-tune once wrote
+  "deux милли-cinq") goes to the chunk's next route (`stt.per_language_script_check`,
+  `BACKEND_FALLBACK` naming the letters).
 - A chunk in a language-ID span, with no more speech than `language_id.min_dwell_sec`
   (4 s: too short for a span of its own), whose posterior gives the languages of the
   file's spans less than half (a language the file shows nowhere else) is checked by Whisper's
@@ -496,6 +554,16 @@ picks its STT model by language; there is no file-level language and no sticky f
   to Welsh or Latin comes out in English words. Replayed on the bench runs with a dump, it
   fixed 29 of 44 wrong labels in 783 segments and broke none; on 1,700 single-language
   utterances it moves nothing.
+- In a file one language holds 80 % of the transcribed speech, runs of segments (consecutive,
+  less than 1 s apart, at most 10 s together) in a language with under 10 % of it are decoded
+  again by Whisper forced to the main language when Whisper's detection on the run still gives
+  that language `stt.min_forced_language_prob` (`stt.redecode_minority`,
+  `STT_MINORITY_REDECODED`). Forced to the classifier's Dutch, Whisper translates
+  Dutch-accented English ("First I will introduce myself" became "bestel introduceer
+  mezelf"), and its hallucinated subtitle credits come out in Norwegian; all 36 such segments
+  of three AMI meetings were English. A short switch Whisper hears clearly (the main language
+  under that probability) stays, and a file that switches language every utterance has no
+  main language.
 - Granite / Qwen3-ASR return text and token scores (`avg_logprob`), not timings. The Qwen3
   forced aligner (11 languages: zh en yue fr de it ja ko pt ru es) times the words; the text
   is then split into segments after sentence ends and at gaps of 1 s or more, like
@@ -517,6 +585,21 @@ picks its STT model by language; there is no file-level language and no sticky f
 - `transcript.segments[].stt_model` names the model of each segment;
   `analysis.pipeline.stt_models` lists every model used with its languages, and
   `analysis.pipeline.stt` is the one that transcribed the most speech.
+- Speaker-attributed STT (`stt.target_speaker.backend: dicow`, off by default; stage
+  `speaker_stt`, after `stt`): for multi-speaker English conversation (at least
+  `min_speakers` diarized speakers who change at least `min_changes_per_min` times a minute,
+  `min_language_share` of the first-pass words in `languages`) DiCoW
+  (BUT-FIT/DiCoW_v3_3, Whisper large-v3-turbo conditioned on the diarization) transcribes
+  each speaker on its own, in windows of at most 30 s over its diarized speech, overlapped
+  speech included. Its segments replace the first pass's in that language and keep their
+  speaker (stage `align` does not move them); `stt_model` is `"dicow:<model>"` and
+  `analysis.pipeline.stt` names it `dicow`. Its words are timed by DTW over its alignment
+  heads, kept inside the speaker's diarized speech; their text is DiCoW's lower case without
+  punctuation, its spelled numbers as digits (unless `stt.spelled_numbers` is off), except
+  that a run of single letters becomes the first-pass acronym they spell nearby ("GCC"), each
+  word takes the cased, punctuated form of the first-pass word with the same letters closest
+  in time (within `format_max_shift_sec`), and the first word of a segment is capitalised. A word confidence is DiCoW's token probability. First-pass
+  segments in other languages stay, as does one no diarized speech touches.
 - STT runs in chunks of at most `stt.max_chunk_sec`, cut at speech-region boundaries; a
   longer region is split at its quietest 20 ms frame.
 
@@ -550,11 +633,93 @@ Each speaker is their own reference, so no per-language or per-person training.
   less than 1 s apart are bridged; a span is kept when it holds >= 1 s of hot frames.
   `high_arousal_ratio` = hot frames inside kept spans / the speaker's voiced frames.
 
+### Against the accent group (`affect.group_relative`)
+
+The speaker-relative block cannot tell an ordinary regional style from a heated state
+when a speaker is intense from start to end, and the raw `voice.*` numbers invite a
+reader to compare them with their own group's norm. `group_relative` puts the speaker's
+delivery next to a group norm instead (docs/ACCENT_AFFECT_PLAN.md part C):
+
+- Norms: `data/norms/prosody_by_accent.json` (scripts/accent_norms.py --table), per
+  group `"<language>:<accent label>"` the median and spread (1.4826 x MAD across
+  speakers) of `affect.baseline.f0_mad_semitones` (how far the pitch moves around the
+  speaker's own median), `affect.baseline.intensity_mad_db` (the same for the
+  syllable-peak level) and `affect.baseline.rate_median_syl_per_sec`, measured with
+  this pipeline's own Prosody stage on Common Voice 27 read speech (one speaker per
+  recording, CC0). A feature with no spread in a group is left out.
+- Why spreads and not the `voice.*` ranges: the same speakers' clips with their quiet
+  leading and trailing frames trimmed moved `voice.intensity_range_db` by up to -10.8 dB
+  and `voice.f0_range_semitones` by up to +7.4 st, the two MADs by at most 0.4 dB and
+  0.1 st (19 speakers, 2026-11-15). A p5-p95 range depends on how much quiet material
+  sits at the utterance edges, which says more about the recording or its editing than
+  about the voice. `voice.monotony_index` is 0 for most speakers (58-69 %), so its spread
+  across a group is near 0 and any z-score against it is meaningless.
+- `own_group`: when the accent label is calibrated (its model has a `calibration.json`:
+  an uncalibrated softmax is overconfident and gates nothing), reaches
+  `text.group_relative_min_confidence` (0.5) and its group has a norm: `z` = robust z-scores `(speaker value - group
+  median) / group spread`, keyed by the field compared; `accent` and
+  `accent_confidence` name the group.
+- `listener_group`: `text.listener_groups` (language -> label, e.g. `{"en": "us"}`)
+  gives the same z-scores against that group of the speaker's language, so Stage 2 can
+  say "ordinary for the speaker's group, well above the listener group's norm". Empty by
+  default (`null` here): the audience is a fact about the deployment, set by whoever
+  knows it. Accent analysis itself is on by default (`text.accent_backend: ecapa`).
+- Shipped table (2026-11-15): 38 groups, en 15, fr 9, de 4, es 10, at least 15 speakers
+  each (5,068 speakers). On that data the raw delivery differs between accent groups
+  (syllable rate in every language; the f0 spread in en and es, the intensity spread in
+  en and fr) while the speaker-relative arousal does not, and the effects are small: a
+  group norm moves a z-score by part of a spread.
+- `null` when the language has no norms (or `text.accent_norms: false`); with norms
+  but no confident accent, `own_group` is `null` and `note` says why.
+- Limits: read speech has a narrower range than conversation, so the z-scores are
+  relative positions, not thresholds; the median syllable rate comes from 2 s windows,
+  so it moves in steps of about 0.5 syl/s (0.7-1.1 of a group spread) and its z-score is
+  coarse; it is a distance in acoustic features, not a model of how
+  listeners hear the speaker (no permissively licensed listener-judgement data is
+  known).
+- Stage 2 rule: never call a speaker aggressive from prosody while their delivery is
+  within their own group's norm; anger needs the text as well.
+
 What this does **not** do: tell angry from excited. Both are high arousal; the
 difference (valence) is not reliably recoverable from prosody alone. Stage 2 can
 combine `arousal` with `content.sentiment` and the transcript if it needs that.
 `model_emotion` stays as an optional slot for a trained SER model, off by default.
 The threshold 1.5 is a starting value, not yet calibrated on labelled speech.
+
+## Audio events
+
+`audio_events` lists sounds other than speech. The model is the Audio Spectrogram
+Transformer fine-tuned on AudioSet (`MIT/ast-finetuned-audioset-10-10-0.4593`,
+BSD-3-Clause weights, 527 classes). Each reported type is a set of AudioSet classes
+(`audio_events.types`):
+
+| Type | AudioSet classes |
+|---|---|
+| `laughter` | Laughter, Baby laughter, Giggle, Snicker, Belly laugh, Chuckle, chortle |
+| `applause` | Applause, Clapping |
+| `cheering` | Cheering |
+| `music` | Music |
+| `cough` | Cough, Throat clearing, Sneeze |
+| `crying` | Crying, sobbing |
+| `phone` | Telephone bell ringing, Ringtone |
+
+- The model classifies windows of `window_sec` (10.24 s, its input length) every
+  `hop_sec` (2 s). A type's score in a window is the highest sigmoid of its classes.
+- A window says whether a sound is somewhere in it, not where. The file is cut into
+  cells of `hop_sec`. A cell's score is the lowest score of the windows that contain it,
+  so one window without the sound rules its cells out. Times are on this grid: a short
+  laugh comes out as about one cell, less tightly in the last window's length of the file.
+- An event is a run of cells at or above the type's threshold (`audio_events.thresholds`,
+  else `threshold`), joined across gaps of at most `merge_gap_sec`. `confidence` is its
+  highest cell score. `count_by_type` and `total_sec_by_type` cover every type the model
+  has a class for, zeros included.
+- `speakers_active`: the diarized speakers during the event, most overlap first. A laugh
+  is often diarized as its laugher's speech; a listener's laugh may not be diarized at all.
+- `turn_speaker_id`: whose conversation turn the event's start fell in (the latest such
+  turn), else whoever ended a turn at most `response_window_sec` (2 s) before it.
+- `speakers[].interaction.events_in_turns`: per type, the events whose
+  `turn_speaker_id` is the speaker. These are laughter or applause in or right after their
+  turns, whoever made the sound.
 
 ## Main-speaker signals (all deterministic)
 
@@ -610,11 +775,17 @@ interview).
 | `STT_UNTRANSCRIBED` | some speech regions got no transcript (spans given) |
 | `STT_LANGUAGE_REJECTED` | Whisper does not support the detected language; re-run with its own detection |
 | `STT_LANGUAGE_OVERRIDDEN` | language ID's language for a chunk got less than `stt.min_forced_language_prob` in Whisper's own detection, so the chunk was decoded in the language Whisper detected; or the chunk was decoded in two candidate languages (`stt.rescore_language_mass`, or the span language the veto set aside: `stt.span_doubt_rescore`) and the second was the more probable (forcing a wrong language makes Whisper translate) |
+| `LANGUAGE_RELABELLED` | a language-ID span's transcript words are mostly another language's (at least 20 words, 80 %): the span, the distribution and the primary language moved to it (span given) |
+| `STT_MINORITY_REDECODED` | a run of segments in a language with under 10 % of the file's speech, in a file one language holds 80 % of, was decoded again in the main language, which Whisper's detection still heard there (`stt.redecode_minority`); the old and new text given (span of the run given) |
 | `STT_LANGUAGE_RELABELLED` | a segment's words are clearly another language's than the one it was decoded in (`stt.text_language_check`): its label moved to that language, its text unchanged (span of the segment given) |
 | `STT_FILLER_REMOVED` | Whisper wrote a subtitle credit it learned from videos ("ご視聴ありがとうございました", "Thanks for watching!", an Amara.org credit) where nobody said it, and the phrase was removed with its words (`stt.whisper_drop_fillers`; span of the chunk given). The parts of a chunk decoded again for skipped speech lose theirs without it (`STT_SPARSE_REDECODED` gives their words) |
+| `STT_NUMBERS_NOT_CONVERTED` | `stt.spelled_numbers` asks for spelled numbers to become digits on some Whisper route but text2num is not installed: the numbers a Common Voice fine-tune writes as words stay words |
 | `STT_CHUNK_SPLIT` | Qwen3-ASR wrote a chunk in a language its language evidence barely gives, and the chunk held pieces too short to classify: it was decoded again in parts, those pieces apart (span of the original chunk given) |
 | `STT_SPARSE_REDECODED` | a chunk held far fewer words for its speech than the other chunks of its language (`stt.sparse_redecode_ratio`), or a Whisper chunk next to none in one stretch of speech (`stt.sparse_hole_ratio`), and was decoded again in parts by the same model, which held clearly more: the model had skipped speech or written a sentence said twice once (span of the chunk given) |
 | `STT_NO_WORD_TIMINGS` | text the forced aligner could not time and that has no timings of its own (Granite / Qwen3-ASR text, or Whisper's without alignment heads; aligner missing, a language it lacks, or an alignment that failed again on retry and on the CPU, named in the message): those segments have no words |
+| `TARGET_SPEAKER_SKIPPED` | `stt.target_speaker` is on but less than its `min_language_share` of the first-pass words are in its languages: the first-pass transcript is kept |
+| `TARGET_SPEAKER_UNAVAILABLE` | `stt.target_speaker` is on but its model could not be loaded: the first-pass transcript is kept |
+| `AUDIO_EVENTS_UNKNOWN_CLASS` | `audio_events.types` names AudioSet classes the model does not have: they are left out (a type with none left is not reported) |
 | `ALIGN_SPEAKER_AMBIGUOUS` | a segment without word timings has no dominant speaker |
 | `ALIGN_UNASSIGNED` | a segment overlaps no diarized speech |
 
@@ -662,7 +833,8 @@ by IBM workforce footprint.
 4. `timeline.resolution_sec` fixed at 1.0 or configurable? (Currently config.)
 5. Do we want per-segment `voice` metrics (F0 per segment) or is the
    per-speaker aggregate + `timeline.f0_hz_by_speaker` enough?
-6. Calibration needs labelled data (second PC): Laya temperature, accent softmax,
+6. Calibration needs labelled data (second PC): Laya temperature, accent softmax (done
+   for the fine-tuned accent models: calibration.json),
    language-ID `min_confidence` / `min_dwell_sec` / `window_sec`, the router's
    `stt.max_unsupported_mass` (0.2) on code-switched speech, the clusterer's d' 4.5,
    `high_arousal_threshold`, lexicon rules per language.

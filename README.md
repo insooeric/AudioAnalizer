@@ -4,7 +4,7 @@ One mp3 of a multi-speaker conversation in. One JSON with every measurement we c
 compute locally out. No cloud calls, no LLM in this stage.
 
 Stage 2 (criteria-based judgement of the main speaker(s)) consumes the JSON and is
-out of scope for this package. The output contract is `schema/SCHEMA.md` (v0.3.0).
+out of scope for this package. The output contract is `schema/SCHEMA.md` (v0.5.0).
 
 ## Layout
 
@@ -37,8 +37,9 @@ tests/                  offline tests on synthetic audio (no model, no network)
 ## Pipeline (Stage 1)
 
 ```
-ingest -> vad -> audio_quality -> diarization -> language_id -> stt -> align
-       -> prosody -> interaction -> text_metrics -> main_speaker -> assemble
+ingest -> vad -> audio_quality -> diarization -> language_id -> stt -> speaker_stt
+       -> align -> prosody -> interaction -> audio_events -> text_metrics -> main_speaker
+       -> assemble
 ```
 
 Every stage reads from and writes to a shared `Context` and declares what it reads
@@ -59,7 +60,11 @@ words for a chunk's speech than for the other chunks of its language, or next to
 one stretch of it (it skips whole sentences inside its 30 s window), the chunk is decoded
 again in shorter parts. Words from Granite / Qwen3-ASR
 are timed by the Qwen3 forced aligner, and so are Whisper's in the aligner's 11 languages
-(Whisper's own word starts run early). Details: "STT routing" in `schema/SCHEMA.md`. `assemble` turns the context into
+(Whisper's own word starts run early). Details: "STT routing" in `schema/SCHEMA.md`.
+`audio_events` finds laughter, applause, cheering, music, coughs, crying and phone rings
+(an AudioSet tagger on 10 s windows every 2 s), each with the speakers active during it and
+whose turn it fell in; `speakers[].interaction.events_in_turns` counts the reactions to a
+speaker's turns ("Audio events" in `schema/SCHEMA.md`). `assemble` turns the context into
 `AnalysisOutput` (see `schema/output.py`). Every model backend is loaded lazily and
 has a model-free fallback, so a missing model degrades a metric to `null` (with a
 warning) instead of failing the run.
@@ -129,6 +134,8 @@ Voice quality (jitter, shimmer, HNR, formants) is computed in-house: praat-parse
 - An old `<models_dir>/faster-whisper/` folder (~3 GB) is no longer read and can be
   deleted by hand; so can `<models_dir>/speechbrain/` (ECAPA now reads the HF cache).
 - The Thai word list (1.5 MB, CC0) is an optional item of its own.
+- Audio events use `MIT/ast-finetuned-audioset-10-10-0.4593` (BSD-3-Clause, ~350 MB; only
+  the safetensors copy of its weights is fetched).
 
 At runtime `offline: true` (default) sets `HF_HUB_OFFLINE=1` and points every cache
 (Hugging Face, pyannote) at the models dir, and pyannote telemetry is switched off, so
@@ -407,3 +414,53 @@ weakness shows on single utterances: steady pink noise at 10 dB SNR changes noth
 (-> 4.17 %) and eight at 5 dB (-> 8.92 %). Word starts are within 24-28 ms (median) of the reference.
 Fine-tuning and training runs never run on the laptop: they go to the second PC (MSI,
 reachable over Tailscale as `ssh msi`). This repo holds the data specs and recipes.
+
+Fine-tuned models plug in through the config, with no code change:
+
+- `language_id.model` (and `text.accent_model`): a folder written by
+  `scripts/finetune/ecapa_head.py --export DIR`, the original model's files with a fine-tuned
+  `classifier.ckpt`; `audioanalizer.ecapa.load_classifier` takes the folder as it is.
+- `stt.per_language_models: {ka: DIR}`: a folder written by `scripts/finetune/lora_export.py`,
+  Whisper large-v3 with a LoRA adapter (`scripts/finetune/whisper_lora.py`) folded in (float16,
+  about 3 GB). `--check N` confirms that the folder decodes exactly like base + adapter.
+  Common Voice has no digits, so these models write numbers as words; on their routes the
+  STT turns spelled numbers back into digits (`stt.spelled_numbers`, text2num, in the `ml`
+  extra; Japanese kanji numerals by `text.numbers`' own rules) and passes a chunk written in
+  another script to the next model.
+- `text.accent_models: {fr: DIR}`: an accent model per language, a folder written by
+  `scripts/finetune/ecapa_finetune.py --locale fr --export DIR` (CommonAccent's ECAPA trained
+  whole with that language's label set, `ecapa_head.ACCENT_RULES_BY_LOCALE`).
+  `scripts/finetune/accent_calibrate.py --write` adds `calibration.json` (a temperature fitted
+  on held-out speakers and an abstain threshold); the pipeline then reports calibrated
+  probabilities and `"und"` below the threshold.
+- `data/norms/prosody_by_accent.json` (`scripts/accent_norms.py --table`): per accent group the
+  median and spread of the pitch spread, the syllable-peak intensity spread and the syllable rate
+  on Common Voice read speech, measured with the pipeline's own prosody code (spreads, not
+  p5-p95 ranges: a range moves with how much quiet material the recording keeps at the
+  utterance edges). With it,
+  `speakers[].affect.group_relative` gives the speaker's delivery as z-scores against their
+  accent group's norm, and against a listener group's with `text.listener_groups`
+  (docs/ACCENT_AFFECT_PLAN.md).
+
+`configs/finetuned.yaml` is the default with the fine-tunes that passed (paths on the MSI,
+where they were made): run `analyze_on_msi.ps1 talk.mp4 -Config configs\finetuned.yaml`.
+On Common Voice test speakers none of them had heard (1,000 clips, word error rate, base ->
+fine-tune, 95 % intervals excluding 0): Italian 5.62 -> 3.81 %, French 11.29 -> 7.53 %,
+German 5.77 -> 4.67 %, Spanish 4.31 -> 3.19 %; the English accent model 0.418 -> 0.472
+clip accuracy over 16 accents; the accent models with this project's label sets, per speaker
+against the frozen model's nearest-class-mean head, French 0.27 -> 0.45 (9 labels), German
+0.57 -> 0.76 (4), Spanish 0.24 -> 0.38 (10), each calibrated so that a speaker it is unsure
+of gets `"und"`. Out of domain (FLEURS and VoxPopuli, 400 utterances each,
+Whisper alone, numbers as digits) no language got worse and French FLEURS and German
+VoxPopuli got clearly better. French, which the default sends to Granite, was also compared
+through the whole pipeline: FLEURS 9.05 -> 7.49 %, VoxPopuli 12.19 -> 11.68 % (no worse), so
+the config sends it to its fine-tune. Logs: `ops/log/2026-11-14/results.md`,
+`ops/log/2026-11-15/results.md`.
+
+The recipes in `scripts/finetune/`: `cv_prepare.py` (Common Voice subsets with disjoint
+speakers), `whisper_eval.py` (error rate with a 95 % CI, and paired comparisons),
+`whisper_lora.py` and `lora.py` (LoRA without peft), `ecapa_embed.py` and `ecapa_head.py`
+(language-ID and accent heads trained on stored embeddings, with distillation to the original
+head), `ecapa_finetune.py` (an accent model trained whole; `--locale` for a new label set),
+`cv_accent_subset.py` (speaker-disjoint accent splits), `accent_calibrate.py`,
+`lora_export.py` and `check_export.py` (folders for the config above).

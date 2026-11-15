@@ -56,6 +56,7 @@ def build_output(ctx: Context, analysis: S.AnalysisInfo) -> S.AnalysisOutput:
         speakers=speakers,
         transcript=transcript,
         timeline=timeline,
+        audio_events=ctx.audio_events,
     )
 
 

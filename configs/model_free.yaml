@@ -13,3 +13,5 @@ language_id:
 text:
   sentiment_backend: none
   accent_backend: none
+audio_events:
+  backend: none

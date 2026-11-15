@@ -78,7 +78,21 @@ Coverage, routing and language are separate decisions:
   words (``stt.text_language_check``): when another language's own function words clearly
   dominate it (English, Spanish, French, German, Portuguese, Italian; ``text_language``),
   the label moves there and the text stays (STT_LANGUAGE_RELABELLED). Whisper forced to a
-  German span writes the English it hears in English.
+  German span writes the English it hears in English. The segments waiting for the forced
+  aligner are checked before it runs, so it times them in the language their words show:
+  Granite's English on a span the language ID heard as Welsh (which the aligner does not
+  cover) is timed as English instead of left without words, and so without a speaker
+  when it spans a turn change. The language-ID spans then follow the transcript
+  (``relabel_spans``): a span with at least _SPAN_MIN_WORDS transcript words of which
+  _SPAN_MIN_SHARE carry one other language's label takes that language
+  (LANGUAGE_RELABELLED), and the file's distribution and primary language with it.
+- Minority languages (``stt.redecode_minority``): in a file one language holds
+  _MINORITY_MAIN_SHARE of the transcribed speech, runs of segments in a language with
+  under 10 % of it (``minority_runs``) are decoded again by Whisper forced to the main
+  language when its detection on the run still gives that language
+  ``stt.min_forced_language_prob`` (STT_MINORITY_REDECODED). Forced to the classifier's
+  Dutch, Whisper translated Dutch-accented English ("bestel introduceer mezelf"); its
+  hallucinated subtitle credits ("Teksting av Nicolai Winther") came out in Norwegian.
 
 Backends (``stt_models``, all on Hugging Face transformers, weights from the HF cache
 ``models_dir/hub``, local files only when ``config.offline``: nothing is downloaded at
@@ -102,7 +116,12 @@ runtime):
   ``stt.sparse_hole_ratio`` of that median, cut there (a short utterance skipped beside a
   long one). The subtitle credits Whisper learned from videos ("ご視聴ありがとうござい
   ました", "Thanks for watching!") are removed from its output (``stt.whisper_drop_fillers``,
-  STT_FILLER_REMOVED).
+  STT_FILLER_REMOVED). The ``per_language_models`` routes (Whisper fine-tunes on Common
+  Voice, which write numbers as words) get their spelled numbers turned into digits, the
+  words a number spans merged into one (``stt.spelled_numbers``, ``text.numbers``; without
+  text2num STT_NUMBERS_NOT_CONVERTED), and a chunk such a route writes with letters outside
+  its language's script goes to its next route (``stt.per_language_script_check``,
+  BACKEND_FALLBACK).
 - ``granite`` / ``qwen3-asr``: speech-LLM ASR returning text, the language (Qwen3-ASR) and
   token scores; words are timed afterwards by the forced aligner (``stt.aligner``),
   without per-word confidence. An alignment that raises (CUDA out of memory on a small
@@ -150,12 +169,14 @@ from audioanalizer.pipeline.base import (
 )
 from audioanalizer.pipeline.stages import stt_models as M
 from audioanalizer.pipeline.stages.language_id import (
+    _CODE_SWITCH_MIN_SHARE,
     Observation,
     build_language_info,
     canonical_lang,
     undetermined_language,
 )
 from audioanalizer.schema import output as S
+from audioanalizer.text import numbers
 from audioanalizer.text.lexicons import Lexicons
 from audioanalizer.text.tokenize import SCRIPTIO_CONTINUA, sentence_ends
 
@@ -218,6 +239,17 @@ _TEXT_CHECK_MIN_HITS = 2
 _TEXT_CHECK_MIN_SHARE = 0.2
 _TEXT_CHECK_RATIO = 2.0
 _TEXT_WORD = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)?")
+# A language-ID span takes the transcript's language (relabel_spans) when at least
+# _SPAN_MIN_WORDS transcript words lie in it and at least _SPAN_MIN_SHARE of them carry one
+# other language's label: VoxPopuli speakers' English heard as Welsh or Dutch (0.88-0.95)
+# made the report's primary language Welsh for an English session.
+_SPAN_MIN_WORDS = 20
+_SPAN_MIN_SHARE = 0.8
+# minority languages (stt.redecode_minority): the main language's share of the transcribed
+# speech, the longest run decoded again as one clip, and the gap that ends a run
+_MINORITY_MAIN_SHARE = 0.8
+_MINORITY_MAX_SEC = 10.0
+_MINORITY_GAP_SEC = 1.0
 
 # Whisper's language tokens (generation_config.lang_to_id of openai/whisper-large-v3).
 _WHISPER_LANGS = frozenset({
@@ -375,6 +407,12 @@ class SuspectTranscript(Exception):
         self.truncated = truncated
 
 
+class ForeignScript(Exception):
+    """A ``per_language_models`` model wrote letters outside its language's script
+    (``stt.per_language_script_check``; the French fine-tune once wrote "deux милли-cinq"
+    for 2005): the chunk goes to its next route like a chunk the model failed on."""
+
+
 class MixedChunk(Exception):
     """A speech LLM wrote a chunk in a language its language evidence barely gives
     (``_MIN_EVIDENCE_OVERLAP``), and the chunk holds pieces whose evidence was borrowed:
@@ -411,6 +449,10 @@ class _Pass:
     untimed: list[SttSegment] = field(default_factory=list)
     # chunks Whisper's language detection moved off the catch-all route: (start, end, route)
     rerouted: list[tuple[float, float, str]] = field(default_factory=list)
+    # segments the aligner left without words, and why: STT_NO_WORD_TIMINGS once the
+    # transcript is final (stt.redecode_minority may replace them with timed segments)
+    no_timing: list[SttSegment] = field(default_factory=list)
+    no_timing_why: str = ""
 
 
 class Stt:
@@ -435,6 +477,12 @@ class Stt:
         file_langs = frozenset(canonical_lang(sp.language) for sp in spans)
         dwell = ctx.config.language_id.min_dwell_sec  # shorter speech has no span of its own
         routes = resolve_routes(cfg)
+        if any(_digit_route(cfg, r) for r in routes) and not numbers.available():
+            ctx.warn(
+                "STT_NUMBERS_NOT_CONVERTED",
+                f"stt: stt.spelled_numbers is {cfg.spelled_numbers!r} but text2num is not "
+                "installed; numbers the fine-tuned Whisper models write as words stay words",
+            )
         narrowed = any(r.languages is not None for r in routes)
         checking = narrowed and cfg.whisper_route_check and cfg.backend == "tiered"
         chunks = plan_chunks(
@@ -461,7 +509,13 @@ class Stt:
         segments.sort(key=lambda s: (s.start_sec, s.end_sec))
         if cfg.text_language_check:
             self._check_labels(ctx, segments, state)
+        if cfg.redecode_minority:
+            segments = self._redecode_minority(ctx, cfg, audio, segments, state)
+        self._warn_untimed(ctx, segments, state)
         ctx.stt_segments = segments
+        if cfg.text_language_check and ctx.language is not None and not ctx.extras.get(
+                "language_from_stt"):
+            ctx.language = self._relabel_spans(ctx, ctx.language, segments)
 
         self._report_models(ctx, state)
         self._report_coverage(ctx, chunks, state)
@@ -660,7 +714,7 @@ class Stt:
                 parts = sparse_parts(job.chunk, audio, _STT_SR, cfg.sparse_part_sec, cuts=holes)
                 if len(parts) < 2:
                     continue
-                new = (_whisper_parts(model, cfg, parts, audio, lang) if whisper
+                new = (_whisper_parts(model, cfg, route, parts, audio, lang) if whisper
                        else self._llm_parts(cfg, model, route, parts, audio))
                 if new is None:
                     continue
@@ -853,6 +907,7 @@ class Stt:
         self, ctx: Context, model, route: Route, clip: np.ndarray, chunk: Chunk, state: _Pass
     ) -> list[SttSegment]:
         cfg = ctx.config.stt
+        digits = _digit_route(cfg, route)
         language = whisper_language(chunk.language) if route.force_language else None
         overridden = False
         vetoed = None  # the span language of a doubted chunk, when the veto set it aside
@@ -870,7 +925,7 @@ class Stt:
                     vetoed = language
                 language, overridden = top, True
         try:
-            out = _whisper_decode(model, clip, language, cfg)
+            out = _whisper_decode(model, clip, language, cfg, digits)
         except ValueError as exc:
             if language is None:
                 raise
@@ -880,7 +935,7 @@ class Stt:
                 chunk.start_sec, chunk.end_sec,
             )
             language = None
-            out = _whisper_decode(model, clip, None, cfg)
+            out = _whisper_decode(model, clip, None, cfg, digits)
         decoded = language or (str(out.language) if out.language else None)
         # the second language of the combined posterior, else of Whisper's own detection:
         # the product of two detectors that both lean Welsh can leave English under 3 %
@@ -893,7 +948,7 @@ class Stt:
                or alternative_language(chunk.heard, decoded, cfg.rescore_language_mass))
         if alt is not None and out.avg_logprob is not None:
             try:
-                other = _whisper_decode(model, clip, alt, cfg)
+                other = _whisper_decode(model, clip, alt, cfg, digits)
             except ValueError:  # no token for it after all: the first decoding stands
                 other = None
             # the span language decoding to the same words as the language Whisper detected
@@ -911,6 +966,9 @@ class Stt:
                 )
                 out, language, overridden = other, alt, True
 
+        foreign = _foreign_script(cfg, route, out)
+        if foreign:
+            raise ForeignScript(foreign)
         if out.fillers:
             ctx.warn(
                 "STT_FILLER_REMOVED",
@@ -992,9 +1050,13 @@ class Stt:
     ) -> list[SttSegment]:
         """Word timings by forced alignment for the speech-LLM segments and the Whisper
         chunks queued for retiming, each then split at sentence ends and long gaps. Whisper
-        text the aligner cannot time keeps its DTW words; other unaligned text stays whole."""
+        text the aligner cannot time keeps its DTW words; other unaligned text stays whole.
+        The labels are checked against the words first (stt.text_language_check): the
+        aligner times a segment in its label's language."""
         if not state.untimed:
             return []
+        if cfg.text_language_check:
+            self._check_labels(ctx, state.untimed, state)
         aligner, reason = None, "stt.aligner is none"
         if cfg.aligner != "none":
             try:
@@ -1037,18 +1099,26 @@ class Stt:
             gc.collect()
             _empty_cuda_cache()
         if untimed:
-            langs = sorted({s.language for s in untimed})
             why = reason if not loaded else (
                 f"aligner {cfg.aligner_model!r} does not cover or could not align them"
             )
             if failed:
                 why += "; it raised " + ", ".join(f"{k} on {n}" for k, n in sorted(failed.items()))
+            state.no_timing, state.no_timing_why = untimed, why
+        return out
+
+    @staticmethod
+    def _warn_untimed(ctx: Context, segments: list[SttSegment], state: _Pass) -> None:
+        """STT_NO_WORD_TIMINGS for the aligner's untimed segments still in the transcript."""
+        final = {id(s) for s in segments}
+        left = [s for s in state.no_timing if id(s) in final]
+        if left:
+            langs = sorted({s.language for s in left})
             ctx.warn(
                 "STT_NO_WORD_TIMINGS",
-                f"stt: {len(untimed)} segment(s) in {', '.join(langs)} have no word timings "
-                f"({why}); word-based delivery metrics skip them",
+                f"stt: {len(left)} segment(s) in {', '.join(langs)} have no word timings "
+                f"({state.no_timing_why}); word-based delivery metrics skip them",
             )
-        return out
 
     def _align_one(
         self, ctx: Context, cfg: SttConfig, aligner, clip: np.ndarray, text: str,
@@ -1111,6 +1181,107 @@ class Stt:
                     used.pop(seg.language, None)
                 used[new] = used.get(new, 0.0) + sec
             seg.language = new
+
+    def _redecode_minority(
+        self, ctx: Context, cfg: SttConfig, audio: np.ndarray, segments: list[SttSegment],
+        state: _Pass,
+    ) -> list[SttSegment]:
+        """stt.redecode_minority: each run of ``minority_runs`` decoded again by the
+        catch-all Whisper forced to the file's main language, when Whisper's detection on
+        the run gives it at least ``stt.min_forced_language_prob``; the new segments
+        replace the run's. A run whose decoding is empty or a loop stays as it was."""
+        plan = minority_runs(segments)
+        if plan is None:
+            return segments
+        main, runs = plan
+        language = whisper_language(main)
+        if language is None:
+            return segments
+        route = Route("whisper", cfg.model)
+        model = self._model(ctx, cfg, route, state)
+        if model is None:
+            return segments
+        digits = _digit_route(cfg, route)
+        labels = {r.label: r for r in state.used}
+        new: dict[int, list[SttSegment]] = {}
+        for run in runs:
+            old = [segments[i] for i in run]
+            a, b = old[0].start_sec, old[-1].end_sec
+            clip = _clip(audio, a, b)
+            try:
+                _top, _p, ranked = model.detect_language(clip, _STT_SR)
+                heard = sum(float(p) for code, p in ranked if canonical_lang(str(code)) == main)
+                if heard < cfg.min_forced_language_prob:
+                    continue  # a switch Whisper hears clearly
+                out = _whisper_decode(model, clip, language, cfg, digits)
+            except Exception:  # noqa: BLE001 - CUDA OOM, odd input: the run stays
+                _empty_cuda_cache()
+                continue
+            if M.transcript_problem(out.text):
+                continue
+            chunk = Chunk(a, b, main, pieces=union_spans([(s.start_sec, s.end_sec) for s in old]))
+            segs = _whisper_segments(out, chunk, main)
+            if not segs:
+                continue
+            was = " ".join(s.text for s in old)
+            ctx.warn(
+                "STT_MINORITY_REDECODED",
+                f"stt: {a:.1f}-{b:.1f} s was written in {old[0].language!r}, a language with "
+                f"under {_CODE_SWITCH_MIN_SHARE:.0%} of the file's speech; decoded again in "
+                f"{main!r}, which Whisper hears there at {heard:.2f}: "
+                f"{was[:60]!r} -> {segs[0].text[:60]!r}",
+                a, b,
+            )
+            for s in old:  # the seconds counted for the old decoding go with it
+                used = state.used.get(labels[s.model]) if s.model in labels else None
+                if used is not None:
+                    left = used.get(s.language, 0.0) - (s.end_sec - s.start_sec)
+                    if left > 0.05:
+                        used[s.language] = left
+                    else:
+                        used.pop(s.language, None)
+            new[run[0]] = self._accept_timed(route, segs, state)
+        model = None  # the last reference to it: _release must be able to free it
+        if cfg.unload_between_tiers:
+            self._release(route)
+        if not new:
+            return segments
+        dropped = {i for run in runs if run[0] in new for i in run}
+        kept: list[SttSegment] = []
+        for i, s in enumerate(segments):
+            if i in new:
+                kept.extend(new[i])
+            elif i not in dropped:
+                kept.append(s)
+        kept.sort(key=lambda s: (s.start_sec, s.end_sec))
+        return kept
+
+    @staticmethod
+    def _accept_timed(route: Route, segs: list[SttSegment], state: _Pass) -> list[SttSegment]:
+        """A Whisper route's timed segments counted as its output and split (``_accept``
+        without the aligner, which has run by then)."""
+        out: list[SttSegment] = []
+        for seg in segs:
+            seg.model = route.label
+            used = state.used.setdefault(route, {})
+            used[seg.language] = used.get(seg.language, 0.0) + (seg.end_sec - seg.start_sec)
+            out.extend(split_timed_segment(seg, seg.words) or [seg])
+        return out
+
+    @staticmethod
+    def _relabel_spans(ctx: Context, info: S.LanguageInfo, segments: list[SttSegment]
+                       ) -> S.LanguageInfo:
+        """`relabel_spans`, each move warned (LANGUAGE_RELABELLED)."""
+        new, moves = relabel_spans(info, segments)
+        for span, lang, share, n in moves:
+            ctx.warn(
+                "LANGUAGE_RELABELLED",
+                f"language: {span.start_sec:.1f}-{span.end_sec:.1f} s was heard as "
+                f"{span.language!r} ({span.confidence:.2f}) but {share:.0%} of its {n} transcript "
+                f"words are {lang!r}; labelled {lang!r}",
+                span.start_sec, span.end_sec,
+            )
+        return new
 
     # -------------------------------------------------------------- reporting
 
@@ -1668,6 +1839,49 @@ def span_language(start: float, end: float, spans: list[S.LanguageSpan]) -> str 
 _SEGMENT_GAP_SEC = 1.0
 
 
+def minority_runs(
+    segments: list[SttSegment], *, max_share: float = _CODE_SWITCH_MIN_SHARE,
+    main_share: float = _MINORITY_MAIN_SHARE, max_sec: float = _MINORITY_MAX_SEC,
+    gap: float = _MINORITY_GAP_SEC,
+) -> tuple[str, list[list[int]]] | None:
+    """(the file's main language, runs of indices into `segments`, sorted by start) to
+    decode again in it: one language holds `main_share` of the transcribed speech (segment
+    seconds), and a segment's language less than `max_share`. A run is consecutive segments
+    in one such language, each less than `gap` after the one before, together at most
+    `max_sec` long (a longer one is cut there; a single segment that long is left out).
+    None when there is nothing to do."""
+    sec: dict[str, float] = {}
+    for s in segments:
+        if s.text.strip():
+            sec[s.language] = sec.get(s.language, 0.0) + max(0.0, s.end_sec - s.start_sec)
+    total = sum(sec.values())
+    if total <= 0:
+        return None
+    main = max(sec, key=lambda k: sec[k])
+    if main == "und" or sec[main] < main_share * total:
+        return None
+    minor = {k for k, v in sec.items() if k not in (main, "und") and v < max_share * total}
+    runs: list[list[int]] = []
+    cur: list[int] = []
+    for i, s in enumerate(segments):
+        if s.language not in minor or not s.text.strip():
+            if cur:
+                runs.append(cur)
+                cur = []
+            continue
+        if cur:
+            prev = segments[cur[-1]]
+            if (s.language != prev.language or s.start_sec - prev.end_sec >= gap
+                    or s.end_sec - segments[cur[0]].start_sec > max_sec):
+                runs.append(cur)
+                cur = []
+        cur.append(i)
+    if cur:
+        runs.append(cur)
+    runs = [r for r in runs if segments[r[-1]].end_sec - segments[r[0]].start_sec <= max_sec]
+    return (main, runs) if runs else None
+
+
 def split_timed_segment(seg: SttSegment, words: list[SttWord]) -> list[SttSegment]:
     """`seg` with aligned `words`, split like Whisper's segments: after a word ending a
     sentence (tokenize.sentence_ends: not after "Dr.", "U.S." or "3."), and where the
@@ -1755,6 +1969,87 @@ def distinctive_function_words(lex: Lexicons) -> dict[str, frozenset[str]]:
     }
 
 
+def _words_by_language(span: S.LanguageSpan, segments: list[SttSegment]) -> dict[str, float]:
+    """Transcript words inside `span` per segment language: timed words by their midpoint,
+    an untimed segment's words in proportion to its overlap with the span."""
+    counts: dict[str, float] = {}
+    for seg in segments:
+        lang = canonical_lang(seg.language) if seg.language else "und"
+        if lang == "und" or seg.end_sec <= span.start_sec or seg.start_sec >= span.end_sec:
+            continue
+        if seg.words:
+            n = float(sum(span.start_sec <= 0.5 * (w.start_sec + w.end_sec) < span.end_sec
+                          for w in seg.words))
+        else:
+            dur = seg.end_sec - seg.start_sec
+            ov = min(seg.end_sec, span.end_sec) - max(seg.start_sec, span.start_sec)
+            n = len(seg.text.split()) * (ov / dur if dur > 0 else 1.0)
+        if n > 0:
+            counts[lang] = counts.get(lang, 0.0) + n
+    return counts
+
+
+def relabel_spans(
+    info: S.LanguageInfo, segments: list[SttSegment]
+) -> tuple[S.LanguageInfo, list[tuple[S.LanguageSpan, str, float, int]]]:
+    """`info` with every span whose transcript words are mostly one other language's
+    (_SPAN_MIN_WORDS, _SPAN_MIN_SHARE; the labels ``stt.text_language_check`` left) moved to
+    that language, its confidence then that share; neighbouring spans of one language joined;
+    the span's share of the distribution moved with it (a language's share split over its
+    spans by their length); the primary the largest share, its confidence the length-weighted
+    mean of its spans' when it changed. Returns it with the moves (the old span, the new
+    language, the share, the words); `info` itself when nothing moves."""
+    moves: list[tuple[S.LanguageSpan, str, float, int]] = []
+    spans: list[S.LanguageSpan] = []
+    for sp in info.segments:
+        counts = _words_by_language(sp, segments)
+        total = sum(counts.values())
+        best = max(counts, key=lambda k: counts[k]) if counts else None
+        if (best is not None and best != canonical_lang(sp.language) and total >= _SPAN_MIN_WORDS
+                and counts[best] >= _SPAN_MIN_SHARE * total):
+            moves.append((sp, best, counts[best] / total, round(total)))
+            sp = S.LanguageSpan(start_sec=sp.start_sec, end_sec=sp.end_sec, language=best,
+                                confidence=counts[best] / total)
+        spans.append(sp)
+    if not moves:
+        return info, []
+    length: dict[str, float] = {}
+    for sp in info.segments:
+        length[canonical_lang(sp.language)] = (
+            length.get(canonical_lang(sp.language), 0.0) + max(0.0, sp.end_sec - sp.start_sec))
+    dist = {canonical_lang(k): v for k, v in info.distribution.items()}
+    for sp, lang, _share, _n in moves:
+        old = canonical_lang(sp.language)
+        part = dist.get(old, 0.0) * (max(0.0, sp.end_sec - sp.start_sec) / length[old]
+                                     if length.get(old) else 1.0)
+        dist[old] = dist.get(old, 0.0) - part
+        dist[lang] = dist.get(lang, 0.0) + part
+    dist = {k: round(v, 4) for k, v in sorted(dist.items(), key=lambda kv: -kv[1]) if v > 5e-5}
+    joined: list[S.LanguageSpan] = []
+    for sp in spans:
+        if joined and joined[-1].language == sp.language:
+            a = joined[-1]
+            da, db = a.end_sec - a.start_sec, sp.end_sec - sp.start_sec
+            conf = (a.confidence * da + sp.confidence * db) / (da + db) if da + db > 0 else a.confidence
+            joined[-1] = S.LanguageSpan(start_sec=a.start_sec, end_sec=max(a.end_sec, sp.end_sec),
+                                        language=sp.language, confidence=conf)
+        else:
+            joined.append(sp)
+    primary = max(dist, key=lambda k: dist[k]) if dist else info.primary
+    confidence = info.primary_confidence
+    if primary != canonical_lang(info.primary):
+        mine = [(sp.end_sec - sp.start_sec, sp.confidence) for sp in joined if sp.language == primary]
+        weight = sum(d for d, _c in mine)
+        confidence = sum(d * c for d, c in mine) / weight if weight > 0 else confidence
+    return S.LanguageInfo(
+        primary=primary,
+        primary_confidence=confidence,
+        code_switching_detected=sum(v >= _CODE_SWITCH_MIN_SHARE for v in dist.values()) > 1,
+        distribution=dist,
+        segments=joined,
+    ), moves
+
+
 def text_language(text: str, label: str, own: dict[str, frozenset[str]]) -> str | None:
     """The language a segment's words clearly show when it is not `label`, else None: the
     language with the most of its own function words (`own`), when they are at least
@@ -1812,30 +2107,57 @@ def _to_stt_rate(audio: np.ndarray, sr: int) -> np.ndarray:
     return resample_poly(audio, _STT_SR, sr).astype(np.float32)
 
 
-def _whisper_decode(model, clip: np.ndarray, language: str | None, cfg: SttConfig):
+def _whisper_decode(model, clip: np.ndarray, language: str | None, cfg: SttConfig,
+                    digits: bool = False):
     """One chunk through ``stt_models.Whisper.transcribe``, without the subtitle credits
-    Whisper writes where nobody says them (``stt.whisper_drop_fillers``)."""
+    Whisper writes where nobody says them (``stt.whisper_drop_fillers``); with `digits`, its
+    spelled numbers as digits (``stt.spelled_numbers``)."""
     out = model.transcribe(
         clip, _STT_SR, language=language, beam_size=cfg.beam_size, keywords=cfg.keywords,
         word_timestamps=cfg.word_timestamps,
     )
-    return M.strip_whisper_fillers(out) if cfg.whisper_drop_fillers else out
+    if cfg.whisper_drop_fillers:
+        out = M.strip_whisper_fillers(out)
+    return M.whisper_digits(out) if digits else out
+
+
+def _fine_tune_route(cfg: SttConfig, route: Route) -> bool:
+    """Whether `route` is one of ``stt.per_language_models`` (a Whisper fine-tune, as a rule)."""
+    return route.kind == "whisper" and route.model in cfg.per_language_models.values()
+
+
+def _digit_route(cfg: SttConfig, route: Route) -> bool:
+    """Whether `route`'s spelled numbers become digits (``stt.spelled_numbers``)."""
+    if cfg.spelled_numbers == "all":
+        return route.kind == "whisper"
+    return cfg.spelled_numbers == "per_language_models" and _fine_tune_route(cfg, route)
+
+
+def _foreign_script(cfg: SttConfig, route: Route, out) -> str:
+    """Why a ``per_language_models`` route's transcript `out` is not kept: letters outside its
+    language's script (``stt.per_language_script_check``); "" when it is kept."""
+    if not (cfg.per_language_script_check and _fine_tune_route(cfg, route) and out.language):
+        return ""
+    lang = canonical_lang(str(out.language))
+    letters = numbers.foreign_letters(out.text, lang)
+    return f"wrote letters outside the {lang!r} script ({letters!r})" if letters else ""
 
 
 def _whisper_parts(
-    model, cfg: SttConfig, parts: list[Chunk], audio: np.ndarray, language: str
+    model, cfg: SttConfig, route: Route, parts: list[Chunk], audio: np.ndarray, language: str
 ) -> list[SttSegment] | None:
     """The parts decoded one by one in `language` (canonical), as Whisper segments; None
-    when one fails or looks like a decoding loop (the one decoding of the chunk stands)."""
+    when one fails, looks like a decoding loop or holds letters outside its script (the one
+    decoding of the chunk stands)."""
     out_segs: list[SttSegment] = []
     for part in parts:
         try:
             out = _whisper_decode(model, _clip(audio, part.start_sec, part.end_sec),
-                                  whisper_language(language), cfg)
+                                  whisper_language(language), cfg, _digit_route(cfg, route))
         except Exception:  # noqa: BLE001 - CUDA OOM, a model error: keep the one decoding
             _empty_cuda_cache()
             return None
-        if M.transcript_problem(out.text):
+        if M.transcript_problem(out.text) or _foreign_script(cfg, route, out):
             return None
         out_segs.extend(_whisper_segments(out, part, language))
     return out_segs

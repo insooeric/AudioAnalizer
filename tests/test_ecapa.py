@@ -478,3 +478,18 @@ def test_commonaccent_classifies_its_samples(torch):
     assert out_prob.shape == (len(wavs), 16)
     assert bool((out_prob.abs() <= 1.0 + 1e-6).all())  # cosine similarities
     assert all(lab in clf.labels for lab in text_lab)
+
+
+def test_read_calibration(tmp_path):
+    assert ecapa.read_calibration(tmp_path) is None  # no file: uncalibrated
+    f = tmp_path / ecapa.CALIBRATION_FILE
+    f.write_text('{"temperature": 2.5, "abstain_below": 0.5, "source": "dev"}', encoding="utf-8")
+    cal = ecapa.read_calibration(tmp_path)
+    assert cal["temperature"] == 2.5 and cal["abstain_below"] == 0.5 and cal["source"] == "dev"
+    f.write_text('{"temperature": 2}', encoding="utf-8")
+    assert ecapa.read_calibration(tmp_path)["abstain_below"] == 0.0
+    for bad in ('{"temperature": 0}', '{"temperature": 1, "abstain_below": 1.5}', '{"abstain_below": 0.5}',
+                "[1, 2]", "not json"):
+        f.write_text(bad, encoding="utf-8")
+        with pytest.raises(ecapa.EcapaLoadError):
+            ecapa.read_calibration(tmp_path)

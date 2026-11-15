@@ -1,6 +1,41 @@
 # Accent-aware affect: design proposal (2026-11-12)
 
-Status: proposal, nothing built. Training, where needed, runs on the second PC only.
+Status (2026-11-15): in stage 1 (the owner's decision, 2026-11-15). Built: part C in the
+pipeline (per-language accent models, calibrated probabilities with abstention,
+`speakers[].affect.group_relative`, schema 0.4.0), the part B norms for en / fr / de / es
+and their table (`data/norms/prosody_by_accent.json`, 38 groups), the part A label sets and
+training / calibration scripts, the fr / de / es accent models (adopted in
+`configs/finetuned.yaml`) and an end-to-end check on test conversations. Results:
+`ops/log/2026-11-15/results.md`. Training runs on the second PC only.
+
+Changes from the proposal below, from the results so far:
+- Part A trains CommonAccent's ECAPA whole with a new head per language
+  (`ecapa_finetune.py --locale`) rather than a head on the frozen VoxLingua107 encoder:
+  for English the whole-model fine-tune beat the head-only one (2026-11-14, clip accuracy
+  0.472 against 0.445). The frozen encoder with a nearest-class-mean head is the bar each
+  model has to clear. The CommonAccent XLS-R models for German / Spanish / Italian (MIT,
+  trained on Common Voice) are held back (main session, 2026-11-15, on the owner's "your
+  call"): they are tried for German and Spanish only if the ECAPA models with this
+  project's label sets miss the bar, since they need a wav2vec2 port (300 M parameters,
+  several times the ECAPA cost per window) and use other label sets; Italian cannot be
+  checked on held-out speakers (216 speakers with an accent field), so its model would
+  be adopted untested, which the adoption rule does not allow.
+- Italian and Japanese get no accent model: their accents field is free text with too few
+  speakers per value (Italian 216 speakers in 171 values).
+- Part B, all four languages (5,068 speakers): the raw delivery numbers differ between
+  accent groups (syllable rate p 3e-15 to 4e-5, intensity range p <= 0.004), the
+  speaker-relative arousal does not (every p >= 0.088): part C is needed. The effects are
+  small (epsilon^2 at most 0.054), so a group norm moves a z-score by part of a spread.
+- The own-group comparison needs a calibrated accent label (`calibration.json`): an
+  uncalibrated softmax is overconfident and would gate nothing.
+- The norms compare spreads, not ranges (2026-11-15, after the end-to-end test): the
+  p5-p95 pitch and intensity ranges moved by up to 7 st / 11 dB when the same speakers'
+  clips had their quiet edges trimmed, the f0 and syllable-peak MADs by at most 0.1 st /
+  0.4 dB; the monotony index is 0 for most speakers. The table now holds the f0 MAD, the
+  syllable-peak intensity MAD and the median syllable rate. Of the part B group
+  differences, the syllable rate holds in all four languages, the f0 spread in en and es,
+  the intensity spread in en and fr; the intensity-range difference may partly be
+  recording set-ups.
 
 ## The problem
 
@@ -112,3 +147,9 @@ delivery fairly, never reported as nationality, and stays switchable off
 | 4 | The Stage 2 contract | whether accent stays on by default; whether `listener_group` is wanted |
 
 Step 1 already answers whether the problem shows in numbers; training starts only after.
+
+Decided (2026-11-15): accent analysis stays on by default (the owner), with
+`affect.group_relative` from the shipped norms table. `text.listener_groups` stays empty
+by default (main session, on the owner's "your call"): who is listening is a fact about
+the deployment, not something the recording shows, so an integration sets it when it
+knows its audience.

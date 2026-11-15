@@ -61,3 +61,12 @@ def test_unreadable_media_is_a_one_line_error(tmp_path):
     fake.write_bytes(b"this is not audio at all" * 100)
     res = runner.invoke(app, ["analyze", str(fake), "-c", str(MODEL_FREE)])
     assert res.exit_code == 2 and res.output.startswith("error: ")
+
+
+@pytest.mark.parametrize("name", sorted(p.name for p in (ROOT / "configs").glob("*.yaml")))
+def test_shipped_configs_load(name):
+    from audioanalizer.config import Config
+
+    cfg = Config.load(ROOT / "configs" / name)
+    if name == "finetuned.yaml":  # every fine-tune route turns its spelled numbers into digits
+        assert cfg.stt.per_language_models and cfg.stt.spelled_numbers == "per_language_models"

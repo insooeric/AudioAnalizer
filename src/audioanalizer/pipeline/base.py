@@ -142,6 +142,9 @@ class Context:
     conversation: S.Conversation | None = None
     segment_flags: dict[int, dict[str, Any]] = field(default_factory=dict)  # stt idx -> flags
 
+    # audio_events (None: not computed)
+    audio_events: S.AudioEvents | None = None
+
     # main_speaker
     main_speaker_candidates: list[S.MainSpeakerCandidate] = field(default_factory=list)
 

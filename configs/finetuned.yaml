@@ -1,0 +1,68 @@
+# The default pipeline (configs/default.yaml) with the models fine-tuned by this project
+# (scripts/finetune; LICENSES.md, "Fine-tuned here"). The paths are the second PC's models
+# directory, where they were made: run it there with
+#   scripts\second_pc\analyze_on_msi.ps1 talk.mp4 -Config configs\finetuned.yaml
+# A fine-tune is listed only where it was clearly better than the model it replaces on
+# held-out speakers and no worse out of domain (ops/log/2026-11-14/results.md,
+# bench/RESULTS.md "Fine-tuned models"). A folder that is missing falls back to the default
+# model for that language (BACKEND_FALLBACK).
+device: auto
+offline: true
+
+stt:
+  backend: tiered
+  model: openai/whisper-large-v3
+  keywords: []
+  # Whisper large-v3 + LoRA, 300 h of Common Voice 27 each (Google Cloud A100, 2026-11-14).
+  # Common Voice word error rate, base -> fine-tune (1,000 test clips, unseen speakers):
+  # it 5.62 -> 3.81 %, de 5.77 -> 4.67 %, es 4.31 -> 3.19 %; Japanese (2026-11-15) CER 20.93 ->
+  # 17.21 %. These languages already went to Whisper; the fine-tune takes its place. Their
+  # numbers come out as words (Japanese: kanji numerals) and are turned into digits
+  # (stt.spelled_numbers; Japanese by text.numbers' own rules, FLEURS ja CER 6.54 -> 6.95 %,
+  # +0.40, CI -0.17 to +0.95, i.e. no worse out of domain).
+  # French went to Granite in the default; its fine-tune (CV 11.29 -> 7.53 %) replaces Granite
+  # there: the whole pipeline on 400 utterances each (bench_pipe.ps1, 2026-11-15), FLEURS fr
+  # 9.05 -> 7.49 % (-1.57, CI -2.25 to -0.92), VoxPopuli fr 12.19 -> 11.68 % (-0.51, CI -1.09
+  # to +0.04).
+  per_language_models:
+    it: D:/aa-models/finetuned/whisper-large-v3-full-it-r32
+    de: D:/aa-models/finetuned/whisper-large-v3-full-de-r32
+    es: D:/aa-models/finetuned/whisper-large-v3-full-es-r32
+    fr: D:/aa-models/finetuned/whisper-large-v3-full-fr-r32
+    ja: D:/aa-models/finetuned/whisper-large-v3-full-ja-r32
+  spelled_numbers: per_language_models
+  per_language_script_check: true
+
+diarization:
+  backend: pyannote
+  model: pyannote/speaker-diarization-community-1
+
+vad:
+  backend: silero
+
+language_id:
+  backend: ecapa
+
+text:
+  sentiment_backend: laya
+  accent_backend: ecapa
+  # CommonAccent ECAPA fine-tuned whole on Common Voice English accents (f3, 2026-11-14):
+  # held-out speakers, clip accuracy 0.418 -> 0.472 (+0.055, CI +0.040 to +0.069),
+  # balanced 0.232 -> 0.297, per speaker 0.509 -> 0.574. Its calibration.json (accent_calibrate.py,
+  # 2026-11-15: temperature 1.085, abstain below 0.5) gives a label to 59 % of held-out speakers, 71 % of
+  # them right; the others get "und".
+  accent_model: D:/aa-models/finetuned/accent-en-f3
+  accent_languages: [en]
+  # Accent models per language with this project's label sets (ecapa_finetune.py --locale, CommonAccent's ECAPA
+  # trained whole; docs/ACCENT_AFFECT_PLAN.md part A), each with its calibration.json. Held-out Common Voice
+  # speakers, against the frozen embedding's nearest-class-mean head:
+  # fr (9 labels, 212 speakers): per speaker 0.274 -> 0.453 (+0.179, CI +0.104 to +0.259), clip balanced
+  #   0.230 -> 0.354; calibrated (T 1.96), a label for 30 % of the speakers, 62 % of them right.
+  # de (4 labels, 295 speakers): per speaker 0.570 -> 0.763 (+0.193, CI +0.136 to +0.251), clip balanced
+  #   0.496 -> 0.647; calibrated (T 1.40), a label for 77 % of the speakers, 83 % of them right.
+  # es (10 labels, 843 speakers): per speaker 0.237 -> 0.384 (+0.147, CI +0.107 to +0.188), clip balanced
+  #   0.240 -> 0.354; calibrated (T 1.22), a label for 18 % of the speakers, 55 % of them right.
+  accent_models:
+    fr: D:/aa-models/finetuned/accent-fr-n1
+    de: D:/aa-models/finetuned/accent-de-n1
+    es: D:/aa-models/finetuned/accent-es-n1

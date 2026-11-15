@@ -14,6 +14,19 @@ policy and the inventory; `NOTICE.md` holds the attributions those licenses ask 
 | **Tolerated, vendor runtimes** | Binaries that ship inside the PyTorch wheels or that torch pulls in (NVIDIA CUDA / cuDNN on Linux, Intel OpenMP / MKL), under their vendors' redistribution terms. GPU inference is not possible without them; they are used as distributed. |
 | **Never** | GPL, LGPL, AGPL (in any version), non-commercial (CC-BY-NC, research-only), share-alike (CC-BY-SA), SSPL, unknown or unclear provenance |
 
+Training data (the owner, 2026-11-15). Weights trained by others are judged by their weights
+license. What they were trained on is the trainer's responsibility, but it is noted below where known,
+so a legal review sees it. Data this project trains on itself must allow commercial use (Common
+Voice: CC0-1.0). A "research only", non-commercial or share-alike set is never used for training
+here, whatever license the resulting model would carry: the data's terms bind whoever trains on it.
+Known cases:
+- pyannote/speaker-diarization-community-1: the card names no training data. Its predecessor's
+  segmentation paper (Plaquet & Bredin 2023) used meeting corpora that included CC BY-SA and LDC
+  sets.
+- BUT-FIT/DiCoW_v3_3 (CC-BY-4.0 weights; optional stage speaker_stt, off by default): trained on
+  AMI, NOTSOFAR-1, LibriMix and synthetic LibriSpeech mixtures; noisy LibriMix uses WHAM! noise,
+  which is CC BY-NC.
+
 A package also fails when its own metadata is permissive but what it ships or needs is
 not (`DENY_CONTENT` in the checker): `soundfile` bundles libsndfile (LGPL-2.1), `av`
 bundles an FFmpeg build with x264 / x265 (GPL), the `pythainlp` wheel ships CC-BY-SA
@@ -43,6 +56,7 @@ core + `ml` + fugashi, none in violation; `certifi` and `tqdm` are the only tole
 | pyannote.audio | MIT | diarization (`ml`) |
 | silero-vad | MIT (code and weights) | voice activity (`ml`) |
 | laya | Apache-2.0 | text sentiment (`ml`) |
+| text2num | MIT | spelled numbers to digits after the Whisper fine-tunes (`ml`) |
 | fugashi | MIT AND BSD-3-Clause (MeCab) | Japanese words (`cjk`) |
 | unidic-lite | MIT (UniDic data BSD-3-Clause) | Japanese dictionary (`cjk`) |
 | jieba | MIT | Chinese words (`cjk`) |
@@ -71,10 +85,25 @@ directory; none are redistributed with this project.
 | openai/whisper-large-v3 | Apache-2.0 | STT tier 3 (everything else) |
 | Qwen/Qwen3-ForcedAligner-0.6B-hf | Apache-2.0 | word timings |
 | pyannote/speaker-diarization-community-1 | CC-BY-4.0 | diarization (gated; attribution in `NOTICE.md`) |
+| BUT-FIT/DiCoW_v3_3 | CC-BY-4.0 | speaker-attributed English STT, optional (`stt.target_speaker`; attribution in `NOTICE.md`) |
 | speechbrain/lang-id-voxlingua107-ecapa | Apache-2.0 | spoken language ID (run by the in-house ECAPA port) |
 | Jzuluaga/accent-id-commonaccent_ecapa | MIT | English accent ID |
 | convaiinnovations/laya-multilingual | Apache-2.0 | text sentiment |
+| MIT/ast-finetuned-audioset-10-10-0.4593 | BSD-3-Clause | audio events: laughter, applause, music ... (`audio_events`; attribution in `NOTICE.md`) |
 | Silero VAD (inside the silero-vad package) | MIT | voice activity |
+
+### Fine-tuned here (`scripts/finetune`, trained on the second PC and on Google Cloud)
+
+Made by this project from the weights above and Common Voice 27 (CC0-1.0, downloaded by
+the owner from the Mozilla Data Collective, whose terms forbid trying to identify the
+speakers; the audio is never redistributed). Plugged in by `configs/finetuned.yaml`.
+
+| Folder (in the models directory) | Made from | Role |
+|---|---|---|
+| `finetuned/whisper-large-v3-full-<lang>-r32` | openai/whisper-large-v3 (Apache-2.0) with a LoRA adapter folded in; changed weights, so Apache-2.0 §4(b) applies: the folder's `FINETUNED.md` says how they were changed | `stt.per_language_models` |
+| `finetuned/lid-*` | speechbrain/lang-id-voxlingua107-ecapa (Apache-2.0), a retrained classifier head | `language_id.model` |
+| `finetuned/accent-en-*` | Jzuluaga/accent-id-commonaccent_ecapa (MIT), the whole model fine-tuned | `text.accent_model` |
+| `finetuned/accent-<lang>-n1` (fr, de, es) | the same model (MIT), trained whole with a new classifier head for that language's label set (`ecapa_head.ACCENT_RULES_BY_LOCALE`), plus `calibration.json` | `text.accent_models` |
 
 ## Data
 

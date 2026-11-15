@@ -808,6 +808,9 @@ class _FakeClassifier:
     load_calls: ClassVar[list] = []
     fail_load: ClassVar[Exception | None] = None
     fail_infer: ClassVar[Exception | None] = None
+    calibration: ClassVar[dict | None] = None
+    output_kind: ClassVar[str] = "cosine"
+    scores: ClassVar[np.ndarray] = _COS
 
     def __init__(self):
         self.batches: list[tuple[tuple[int, ...], np.ndarray]] = []
@@ -830,7 +833,7 @@ class _FakeClassifier:
             raise self.fail_infer
         wavs = np.asarray(wavs)
         self.batches.append((wavs.shape, np.asarray(wav_lens)))
-        return np.tile(_COS, (wavs.shape[0], 1)), None, None, None
+        return np.tile(self.scores, (wavs.shape[0], 1)), None, None, None
 
 
 @pytest.fixture
@@ -838,6 +841,8 @@ def fake_ecapa(monkeypatch):
     """Fakes the classifier at its seam (ecapa.load_classifier) and torch in sys.modules."""
     _FakeClassifier.instances, _FakeClassifier.load_calls = [], []
     _FakeClassifier.fail_load = _FakeClassifier.fail_infer = None
+    _FakeClassifier.calibration, _FakeClassifier.output_kind = None, "cosine"
+    _FakeClassifier.scores = _COS
     monkeypatch.setattr(ecapa, "load_classifier", _FakeClassifier.load)
     torch = types.ModuleType("torch")
     torch.from_numpy = lambda a: a
@@ -930,6 +935,138 @@ def test_accent_inference_errors_are_not_swallowed(fake_ecapa):
     fake_ecapa.fail_infer = ValueError("bad input")
     with pytest.raises(ValueError):
         TextMetrics()(_accent_ctx())
+
+
+def test_accent_model_per_language(fake_ecapa):
+    ctx = _accent_ctx()
+    ctx.config.text.accent_models = {"fr": "accent-fr-n1"}
+    tmx = TextMetrics()
+    support = tm._Support()
+    acc_fr = tmx._accent(ctx, "A", "fr", support)
+    acc_en = tmx._accent(ctx, "B", "en", support)
+    acc_de = tmx._accent(ctx, "B", "de", support)
+    assert [c[0] for c in fake_ecapa.load_calls] == ["accent-fr-n1", ctx.config.text.accent_model]
+    assert acc_fr.label == "acc0" and acc_en.label == "acc0"
+    assert acc_de.label is None and "no accent classifier for de" in acc_de.note
+    info = ctx.pipeline_info
+    assert [(m.model, m.languages) for m in info.accent_models] == [
+        ("accent-fr-n1", ["fr"]), (ctx.config.text.accent_model, ["en"])]
+    assert info.accent_id.model == "accent-fr-n1"
+    tmx._accent(ctx, "A", "fr", support)
+    assert len(fake_ecapa.load_calls) == 2  # each model loaded once
+
+
+def test_accent_calibration_and_abstain(fake_ecapa):
+    fake_ecapa.calibration = {"temperature": 4.0, "abstain_below": 0.6, "source": "dev split"}
+    fake_ecapa.scores = np.concatenate([[0.30, 0.28], np.zeros(14)])
+    ctx = _accent_ctx()
+    acc = TextMetrics()._accent(ctx, "A", "en", tm._Support())
+    z = 30.0 * fake_ecapa.scores / 4.0
+    expected = np.exp(z - z.max()) / np.exp(z - z.max()).sum()
+    assert acc.confidence == round(float(expected[0]), 4) < 0.6
+    assert acc.label == "und"  # abstained, the alternatives still say what it heard
+    assert acc.alternatives[0]["label"] == "acc0"
+    assert "/ 4)" in acc.note and "calibrated" in acc.note and "abstained" in acc.note
+    ctx.config.text.accent_min_confidence = 0.0  # config overrides the model's threshold
+    assert TextMetrics()._accent(ctx, "A", "en", tm._Support()).label == "acc0"
+
+
+def test_accent_xvector_head_log_posteriors(fake_ecapa):
+    fake_ecapa.output_kind = "log_posteriors"
+    p = np.array([0.7, 0.2, 0.1])
+    fake_ecapa.scores = np.log(p)
+    acc = TextMetrics()._accent(_accent_ctx(), "A", "en", tm._Support())
+    assert acc.label == "acc0" and acc.confidence == 0.7
+    assert acc.note.startswith("softmax(log p)")
+
+
+_NORMS = {
+    "note": "Common Voice 27 read speech",
+    "groups": {
+        "en:acc0": {"speakers": 120, "features": {
+            "f0_mad_st": {"median": 1.5, "spread": 0.25},
+            "intensity_mad_db": {"median": 2.5, "spread": 0.5},
+            "rate_syl_per_sec": {"median": 4.0, "spread": 0.5},
+            "monotony_index": {"median": 0.5, "spread": 0.2}}},  # not a table feature: ignored
+        "en:acc1": {"speakers": 80, "features": {"f0_mad_st": {"median": 1.25, "spread": 0.25}}},
+    },
+}
+
+
+def _group_ctx(monkeypatch, norms=_NORMS, calibrated=True) -> Context:
+    monkeypatch.setattr(tm, "_read_accent_norms", lambda path: norms)
+    if calibrated:
+        _FakeClassifier.calibration = {"temperature": 1.0, "abstain_below": 0.0}
+    ctx = _accent_ctx()
+    for spk in ("A", "B"):
+        ctx.voice_by_speaker[spk] = S.Voice(f0_range_semitones=12.0, intensity_range_db=18.0,
+                                            monotony_index=0.4)
+        ctx.affect_by_speaker[spk] = S.Affect(baseline=S.AffectBaseline(
+            f0_mad_semitones=2.0, intensity_mad_db=2.5, rate_median_syl_per_sec=5.0))
+    return ctx
+
+
+def test_group_relative_z_scores(fake_ecapa, monkeypatch):
+    ctx = _group_ctx(monkeypatch)
+    ctx.config.text.listener_groups = {"en": "acc1"}
+    TextMetrics()(ctx)
+    gr = ctx.affect_by_speaker["A"].group_relative
+    assert gr.accent == "en:acc0" and gr.accent_confidence > 0.99
+    assert gr.own_group.group == "en:acc0" and gr.own_group.speakers == 120
+    assert gr.own_group.z == {"f0_mad_semitones": 2.0, "intensity_mad_db": 0.0,
+                              "rate_median_syl_per_sec": 2.0}
+    assert gr.listener_group.group == "en:acc1"
+    assert gr.listener_group.z == {"f0_mad_semitones": 3.0}
+    assert gr.note == "Common Voice 27 read speech"
+
+
+def test_group_relative_needs_a_confident_accent(fake_ecapa, monkeypatch):
+    fake_ecapa.scores = np.concatenate([[0.10, 0.09], np.zeros(14)])  # top about 0.41
+    ctx = _group_ctx(monkeypatch)
+    TextMetrics()(ctx)
+    gr = ctx.affect_by_speaker["A"].group_relative
+    assert gr.own_group is None and gr.accent is None
+    assert "below 0.5: no own-group comparison" in gr.note
+    (ls,) = ctx.language_support
+    assert tm._GROUP_RELATIVE in ls.skipped_metrics
+
+
+def test_group_relative_needs_a_calibrated_accent(fake_ecapa, monkeypatch):
+    ctx = _group_ctx(monkeypatch, calibrated=False)
+    ctx.config.text.listener_groups = {"en": "acc1"}
+    TextMetrics()(ctx)
+    gr = ctx.affect_by_speaker["A"].group_relative
+    assert gr.own_group is None and "uncalibrated model" in gr.note
+    assert gr.listener_group.z == {"f0_mad_semitones": 3.0}  # needs no accent label
+
+
+def test_group_relative_without_norms_or_switched_off(fake_ecapa, monkeypatch):
+    ctx = _group_ctx(monkeypatch, norms=None)
+    TextMetrics()(ctx)
+    assert ctx.affect_by_speaker["A"].group_relative is None
+    (ls,) = ctx.language_support
+    assert tm._GROUP_RELATIVE in ls.skipped_metrics
+    assert any("no accent-group norms for en" in n for n in ls.notes)
+    ctx = _group_ctx(monkeypatch)
+    ctx.config.text.accent_norms = False
+    TextMetrics()(ctx)
+    assert ctx.affect_by_speaker["A"].group_relative is None
+
+
+def test_shipped_accent_norms_table_is_readable():
+    """data/norms/prosody_by_accent.json, when shipped: every group keyed language:label with
+    a speaker count and a median and positive spread per feature the pipeline knows."""
+    path = Config().data_dir / tm._ACCENT_NORMS_FILE
+    if not path.is_file():
+        pytest.skip("no accent norms table shipped yet")
+    norms = tm._read_accent_norms(str(path))
+    assert norms["groups"]
+    for key, g in norms["groups"].items():
+        lang, _, label = key.partition(":")
+        assert lang and label and g["speakers"] > 0
+        for feat, stats in g["features"].items():
+            assert feat in tm._NORM_FEATURES
+            assert stats["spread"] > 0 and stats["median"] is not None
 
 
 def test_one_untimed_utterance_does_not_cost_the_speaker_the_timing_metrics():

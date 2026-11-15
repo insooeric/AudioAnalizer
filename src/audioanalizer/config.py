@@ -81,6 +81,40 @@ def _default_tiers() -> list[SttTier]:
     ]
 
 
+class TargetSpeakerConfig(_Cfg):
+    # Speaker-attributed transcription of multi-speaker speech (stage speaker_stt, after stt):
+    # DiCoW (BUT-FIT/DiCoW_v3_3, CC-BY-4.0 weights: Whisper large-v3-turbo conditioned on the
+    # diarization) writes each diarized speaker's words, overlapped speech included, in place
+    # of the first-pass transcript, which lends them its casing and punctuation. On four AMI
+    # meetings: speaker-attributed WER (cpWER) 33.8 -> 20.7 % (bench/RESULTS.md). none: the
+    # first-pass transcript, each word given the speaker diarized under it (stage align).
+    backend: Literal["dicow", "none"] = "none"
+    model: str = "BUT-FIT/DiCoW_v3_3"  # HF repo id or local folder
+    # It runs when the first pass wrote at least `min_language_share` of its words in these
+    # languages and diarization found at least `min_speakers` speakers. DiCoW was trained
+    # on English only (AMI, NOTSOFAR-1, LibriMix).
+    languages: list[str] = Field(default_factory=lambda: ["en"])
+    min_language_share: float = Field(0.95, ge=0, le=1)
+    min_speakers: int = Field(2, ge=1)
+    # ... and the diarized speaker changes per minute of speech (a turn: one speaker's
+    # segments less than 0.5 s apart) reach this: conversation, not speeches. The four AMI
+    # meetings change speaker 14-24 times a minute (median turn 0.6-0.9 s), where DiCoW was
+    # better on every meeting; synthetic sessions of VoxPopuli speeches 3-7 times (median
+    # turn 3-16 s), where its words were worse than the first pass's (WER 6.1 -> 10.2 % on
+    # the clean ones). 0: whenever the other conditions hold.
+    min_changes_per_min: float = Field(10.0, ge=0)
+    # Per speaker, its diarized speech is decoded in windows of at most `max_window_sec`
+    # (Whisper's 30 s): segments less than `merge_gap_sec` apart share a window, `pad_sec`
+    # of audio is kept on each side, a longer stretch is cut at its quietest frame.
+    max_window_sec: float = Field(30.0, gt=1, le=30.0)
+    merge_gap_sec: float = Field(2.0, ge=0)
+    pad_sec: float = Field(0.3, ge=0, le=2.0)
+    beam_size: int = Field(1, ge=1)  # greedy, as in the trial
+    # A DiCoW word takes the cased, punctuated text of the first-pass word with the same
+    # letters closest in time, within this many seconds; 0: DiCoW's lower-case text.
+    format_max_shift_sec: float = Field(1.0, ge=0)
+
+
 class SttConfig(_Cfg):
     # tiered: Whisper / Qwen3-ASR / IBM Granite Speech, chosen per piece of speech by its
     # language (see `tiers`); whisper: one model for everything.
@@ -133,6 +167,14 @@ class SttConfig(_Cfg):
     # dominate it, the label moves to that language; the text stays as it is. Whisper forced
     # to a German span writes the English it hears in English, labelled German. False: off.
     text_language_check: bool = True
+    # A language with under 10 % of the transcribed speech (no code switch, as in
+    # language.code_switching_detected) in a file one language holds 80 % of is decoded
+    # again in that language, run of segments by run, when Whisper's detection on it still
+    # gives that language min_forced_language_prob (STT_MINORITY_REDECODED). Forced to the
+    # classifier's Dutch or Welsh, Whisper translates accented English ("First I will
+    # introduce myself" -> "bestel introduceer mezelf"); all 36 such segments of three AMI
+    # meetings were English. A short switch Whisper hears clearly stays. False: off.
+    redecode_minority: bool = True
     # Unload a tier's model before the next tier loads (8 GB VRAM holds one at a time).
     unload_between_tiers: bool = True
     # Word timings for tiers that return plain text (granite, qwen3-asr): forced alignment.
@@ -200,6 +242,17 @@ class SttConfig(_Cfg):
     # language code -> Whisper model (HF repo id or local folder, e.g. a fine-tune) preferred
     # for that language. Tried before the tiers for a piece in that language.
     per_language_models: dict[str, str] = Field(default_factory=dict)
+    # Whisper fine-tuned on Common Voice writes numbers as words ("centocinquanta" for
+    # "150": Common Voice's sentences hold no digits). Spelled numbers are turned into
+    # digits (audioanalizer.text.numbers, text2num: en fr es pt de nl it da) on the routes of
+    # `per_language_models` ("per_language_models"), on every Whisper route ("all") or on
+    # none ("off"). Without text2num nothing is converted (STT_NUMBERS_NOT_CONVERTED).
+    spelled_numbers: Literal["per_language_models", "all", "off"] = "per_language_models"
+    # A chunk a `per_language_models` model writes with letters outside its language's
+    # script (the French fine-tune once wrote "deux милли-cinq") goes to the chunk's next
+    # route (BACKEND_FALLBACK). False keeps it.
+    per_language_script_check: bool = True
+    target_speaker: TargetSpeakerConfig = Field(default_factory=TargetSpeakerConfig)
 
 
 class DiarizationConfig(_Cfg):
@@ -259,10 +312,24 @@ class TextConfig(_Cfg):
     accent_backend: Literal["ecapa", "none"] = "ecapa"  # audioanalizer.ecapa, no SpeechBrain
     accent_model: str = "Jzuluaga/accent-id-commonaccent_ecapa"  # MIT weights
     accent_languages: list[str] = Field(default_factory=lambda: ["en"])
+    # language -> accent model (HF id or a local folder) for that language, ahead of
+    # accent_model / accent_languages; e.g. {"fr": "D:/aa-models/finetuned/accent-fr-n1"}
+    # (scripts/finetune/ecapa_finetune.py --locale, docs/ACCENT_AFFECT_PLAN.md part A)
+    accent_models: dict[str, str] = Field(default_factory=dict)
+    # Below this top probability the accent label is "und" (abstained). None: the model's
+    # own calibration.json (abstain_below; 0 for a model without one).
+    accent_min_confidence: float | None = Field(None, ge=0, le=1)
     # Accent ID classifies fixed windows of a speaker's speech and averages them
     # (bounded memory however long the speaker talks).
     accent_window_sec: float = Field(10.0, gt=0)
     accent_max_windows: int = Field(12, ge=1)
+    # speakers[].affect.group_relative: delivery against the accent group's norm
+    # (data/norms/prosody_by_accent.json), for an accent label at least this probable
+    accent_norms: bool = True
+    group_relative_min_confidence: float = Field(0.5, ge=0, le=1)
+    # language -> accent label of a listener group, e.g. {"en": "us"}: the same z-scores
+    # against that group's norm as well (empty: none)
+    listener_groups: dict[str, str] = Field(default_factory=dict)
     keywords_top_k: int = Field(15, ge=0)
 
 
@@ -279,6 +346,50 @@ class ProsodyConfig(_Cfg):
     def _f0_bounds(self) -> ProsodyConfig:
         if self.f0_max_hz <= self.f0_min_hz:
             raise ValueError("prosody.f0_max_hz must be > f0_min_hz")
+        return self
+
+
+def _default_event_types() -> dict[str, list[str]]:
+    # AudioSet class names (the AST model's id2label) per reported event type
+    return {
+        "laughter": ["Laughter", "Baby laughter", "Giggle", "Snicker", "Belly laugh", "Chuckle, chortle"],
+        "applause": ["Applause", "Clapping"],
+        "cheering": ["Cheering"],
+        "music": ["Music"],
+        "cough": ["Cough", "Throat clearing", "Sneeze"],
+        "crying": ["Crying, sobbing"],
+        "phone": ["Telephone bell ringing", "Ringtone"],
+    }
+
+
+class AudioEventsConfig(_Cfg):
+    # Sounds other than speech (stage audio_events): laughter, applause, cheering, music,
+    # coughs, crying, phone rings, with their times. ast: the Audio Spectrogram Transformer
+    # fine-tuned on AudioSet (527 classes, BSD-3-Clause weights), run on windows of
+    # `window_sec` every `hop_sec`; a moment is an event when every window around it scores
+    # the type's threshold (a window says whether a sound is in it, not where).
+    backend: Literal["ast", "none"] = "ast"
+    model: str = "MIT/ast-finetuned-audioset-10-10-0.4593"
+    window_sec: float = Field(10.24, gt=0, le=10.24)  # the model's input is 10.24 s
+    # one window costs about 1.3 s on a desktop CPU (the second PC): an hour of audio at a 2 s
+    # hop is some 40 min there; a GPU takes a small share of that
+    hop_sec: float = Field(2.0, gt=0)
+    batch_size: int = Field(8, ge=1)
+    types: dict[str, list[str]] = Field(default_factory=_default_event_types)
+    # event type -> threshold on its score (the highest sigmoid of its classes); a type
+    # missing here uses `threshold`
+    thresholds: dict[str, float] = Field(default_factory=dict)
+    threshold: float = Field(0.3, gt=0, lt=1)
+    # positive moments less than this far apart are one event
+    merge_gap_sec: float = Field(2.0, ge=0)
+    # speakers[].interaction.events_in_turns: an event in a speaker's turn or starting
+    # within this long after it ends
+    response_window_sec: float = Field(2.0, ge=0)
+
+    @model_validator(mode="after")
+    def _hop_in_window(self) -> AudioEventsConfig:
+        if self.hop_sec > self.window_sec:
+            raise ValueError("audio_events.hop_sec must be <= window_sec")
         return self
 
 
@@ -328,6 +439,7 @@ class Config(_Cfg):
     language_id: LanguageIdConfig = Field(default_factory=LanguageIdConfig)
     text: TextConfig = Field(default_factory=TextConfig)
     prosody: ProsodyConfig = Field(default_factory=ProsodyConfig)
+    audio_events: AudioEventsConfig = Field(default_factory=AudioEventsConfig)
     thresholds: ThresholdsConfig = Field(default_factory=ThresholdsConfig)
     main_speaker_weights: MainSpeakerWeights = Field(default_factory=MainSpeakerWeights)
 
@@ -356,6 +468,7 @@ class Config(_Cfg):
         cfg.stt.backend = "none"
         cfg.text.sentiment_backend = "none"
         cfg.text.accent_backend = "none"
+        cfg.audio_events.backend = "none"
         return cfg
 
     def apply_env(self) -> None:

@@ -14,7 +14,8 @@ built-in defaults), so this fetches what `analyze` with that config loads, to th
 loads it from. `--models-dir` overrides the config's `models_dir`. Layout:
 
 - Hugging Face repos (pyannote, the ECAPA language-ID and accent checkpoints, Granite
-  Speech, Qwen3-ASR, the forced aligner, Whisper, laya): the HF cache `<models_dir>/hub`.
+  Speech, Qwen3-ASR, the forced aligner, Whisper, laya, the AST audio-event tagger): the HF
+  cache `<models_dir>/hub`.
   Whisper repos are fetched through an allow-list (configs, tokenizer files and the
   safetensors weights), so the duplicate pytorch_model.bin, flax, TensorFlow, ONNX and
   fp32-shard copies of the weights are never downloaded.
@@ -104,11 +105,19 @@ KNOWN_MODELS: dict[str, tuple[int, str]] = {
     "openai/whisper-large-v3-turbo": (
         1620, "faster Whisper, slightly worse on non-English; MIT"
     ),
+    "BUT-FIT/DiCoW_v3_3": (
+        3400, "speaker-attributed English STT (stt.target_speaker, off by default); CC-BY-4.0"
+    ),
     "convaiinnovations/laya-multilingual": (680, "text sentiment; Apache-2.0"),
     "Jzuluaga/accent-id-commonaccent_ecapa": (
         85, "English accent classifier (16 accents), run by audioanalizer.ecapa; MIT"
     ),
+    "MIT/ast-finetuned-audioset-10-10-0.4593": (
+        347, "audio events (laughter, applause, music ...): AudioSet tagger; BSD-3-Clause"
+    ),
 }
+# The AST repo holds its weights twice (model.safetensors and pytorch_model.bin): one copy.
+AST_ALLOW_PATTERNS = ("*.json", "model.safetensors")
 
 
 @dataclass(frozen=True)
@@ -236,9 +245,17 @@ def model_specs(cfg: Config) -> list[ModelSpec]:
         _spec(k, "hf", m, "required", WHISPER_ALLOW_PATTERNS)
         for k, m in whisper_models(cfg).items()
     ]
+    ts = cfg.stt.target_speaker
+    if cfg.stt.backend != "none" and ts.backend == "dicow" and not _is_local(ts.model):
+        # its *.py (model code for transformers 4.55) is never run: not fetched
+        specs.append(_spec("stt-target-speaker", "hf", ts.model, "required", WHISPER_ALLOW_PATTERNS))
     specs += [
         _spec("laya", "hf", cfg.text.laya_model, "required"),
         _spec("accent", "hf", cfg.text.accent_model, "optional"),
+    ]
+    if cfg.audio_events.backend == "ast" and not _is_local(cfg.audio_events.model):
+        specs.append(_spec("audio-events", "hf", cfg.audio_events.model, "required", AST_ALLOW_PATTERNS))
+    specs += [
         ModelSpec("thai-words", "file", thai.WORDS_URL, "optional", 2,
                   note="Thai word list (PyThaiNLP words_th.txt); CC0-1.0"),
     ]

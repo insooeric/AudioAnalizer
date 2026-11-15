@@ -1347,6 +1347,87 @@ The table is the 2026-11-10 run with the VAD second pass on. Clean, pink 10 dB a
 5 dB had run the day before with it off, and their WER is identical: the rescan of
 silent stretches adds no false speech in noise.
 
+## Fine-tuned models (2026-11-14 to 2026-11-15)
+
+Whisper large-v3 with a rank-32 LoRA per language (`scripts/finetune/whisper_lora.py`),
+300 h of Common Voice 27 each, one epoch on a Google Cloud A100, number words dropped from
+the training text (`--drop-number-words`); folded into a plain model folder by
+`lora_export.py`. Common Voice has no digits, so these models write numbers as words; the
+pipeline turns spelled numbers back into digits on their routes (`stt.spelled_numbers`,
+text2num). Logs: `ops/log/2026-11-14/results.md`.
+
+In domain: Common Voice test, 1,000 clips of speakers in no training set, WER, paired
+95 % bootstrap interval of the difference:
+
+| Language | Base | Fine-tuned | Difference |
+|---|---|---|---|
+| Italian | 5.62 | 3.81 | -1.81 (-2.26 to -1.37) |
+| French | 11.29 | 7.53 | -3.75 (-4.55 to -2.96) |
+| German | 5.77 | 4.67 | -1.11 (-1.53 to -0.71) |
+| Spanish | 4.31 | 3.19 | -1.13 (-1.44 to -0.83) |
+| Japanese (CER) | 20.93 | 17.21 | -3.72 (-4.55 to -2.94) |
+| English | 11.58 | 10.73 | -0.85 (-1.66 to -0.02) |
+
+Out of domain: FLEURS and VoxPopuli, 400 utterances each, Whisper alone (no routing),
+difference fine-tuned minus base. "Raw" scores the hypotheses as written; "digits" turns
+spelled numbers into digits in both hypotheses first, as the pipeline does:
+
+| Language | FLEURS raw | FLEURS digits | VoxPopuli raw | VoxPopuli digits |
+|---|---|---|---|---|
+| Italian | +0.90 (+0.40 to +1.45) | +0.29 (-0.05 to +0.65) | +0.00 (-0.37 to +0.40) | -0.09 (-0.44 to +0.28) |
+| French | +0.08 (-0.99 to +0.98) | **-0.89 (-1.94 to -0.04)** | +0.44 (+0.04 to +0.89) | +0.04 (-0.31 to +0.40) |
+| German | +0.96 (+0.39 to +1.51) | +0.14 (-0.33 to +0.58) | -0.40 (-0.95 to +0.15) | **-0.79 (-1.29 to -0.31)** |
+| Spanish | +1.11 (+0.50 to +1.78) | +0.28 (-0.19 to +0.88) | +0.31 (-0.11 to +0.76) | +0.06 (-0.31 to +0.45) |
+
+The raw losses are number style: on sentences whose reference has no digit the fine-tunes
+are even or better (FLEURS: it -0.19, fr -1.22, de -0.47, es +0.09), and nearly all of the
+loss sits in the 43-81 sentences per set with a digit ("centocinquanta" for 150). With the digit
+step, which is what the pipeline runs, no language is worse out of domain, French FLEURS
+and German VoxPopuli are better. What the step does not undo: decimals and large numbers
+("due miliardi" for "2,2 miliardi", "veintinueve tres cuartos" for 29¾), and an odd stray
+number word at a sentence end. `configs/finetuned.yaml` routes Italian, German, Spanish (and
+Japanese, below) to their fine-tunes (they went to Whisper already); French goes to Granite in the default
+routing, so its fine-tune was compared through the whole pipeline (`bench_pipe.ps1`: VAD, language ID,
+routing, forced alignment, the same 400 utterances, paired): FLEURS fr 9.05 -> 7.49 % (-1.57, -2.25 to
+-0.92; with a digit in the reference 14.87 -> 11.53), VoxPopuli fr 12.19 -> 11.68 % (-0.51, -1.09 to
++0.04). Clearly better on one set, no worse on the other: French is routed to its fine-tune too.
+
+Japanese (FLEURS ja, 400 utterances, CER, Whisper alone): the fine-tune writes kanji
+numerals ("二十パーセント", "千年") where FLEURS and the base model write digits, and text2num
+has no Japanese, so `text.numbers` got its own rules for it (newspaper style: digits for
+quantities, dates and times, kanji kept in words such as 一緒, 十分 or 二酸化; set before the
+test output was read, except the fraction rule, added after one hypothesis showed "3分の一").
+Raw 6.54 -> 8.01 (+1.47, +0.81 to +2.09); with the digit step 6.54 -> 6.95 (+0.40, -0.17 to
++0.95): on sentences without a digit 6.07 -> 5.68, with one 7.40 -> 9.23 (years the model
+writes digit by digit with a unit, "一九九十年", are not well-formed numbers and stay). Adopted
+like Spanish: clearly better in domain, no worse out of domain. English improves only
+marginally in domain (interval up to -0.02) and goes to Granite by default; the whole-pipeline
+comparison decides it.
+
+The English accent model (CommonAccent's ECAPA trained whole on Common Voice English
+accents, `ecapa_finetune.py`, run f3): on 4,206 test clips of 1,111 held-out speakers, clip
+accuracy over 16 accents 0.418 -> 0.472 (+0.055, +0.040 to +0.069), balanced accuracy
+0.232 -> 0.297, per speaker 0.509 -> 0.574. Calibrated (temperature 1.085 on dev
+speakers), it labels 59 % of the test speakers at a probability of 0.5 or more, 71 % of
+them right.
+
+Accent models for French, German and Spanish with label sets made here from Common
+Voice's accents field (`ecapa_finetune.py --locale`, the same model trained whole with a
+new head; speaker-disjoint splits by `cv_accent_subset.py`). The bar is the frozen
+model's embedding with a nearest-class-mean head; accuracy per held-out speaker (windows
+pooled), interval by speaker bootstrap; coverage = speakers labelled at a calibrated
+probability of 0.5 or more:
+
+| Language | Labels | Test speakers | Bar | Fine-tuned | Difference | Balanced | Coverage, right |
+|---|---|---|---|---|---|---|---|
+| French | 9 | 212 | 0.274 | 0.453 | +0.179 (+0.104 to +0.259) | 0.243 -> 0.368 | 30 %, 62 % |
+| German | 4 | 295 | 0.570 | 0.763 | +0.193 (+0.136 to +0.251) | 0.540 -> 0.713 | 77 %, 83 % |
+| Spanish | 10 | 843 | 0.237 | 0.384 | +0.147 (+0.107 to +0.188) | 0.258 -> 0.422 | 18 %, 55 % |
+
+Neighbouring varieties stay hard (Belgian / Swiss French, Mexican / Central American
+Spanish, northern / central Spain), so the pipeline reports most Spanish speakers as
+`"und"` rather than guess.
+
 ## Caveats
 
 - **Small samples.** 30 to 300 utterances per set, two meetings. Every rate has its

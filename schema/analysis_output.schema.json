@@ -171,6 +171,17 @@
           ],
           "default": null,
           "title": "Model Emotion"
+        },
+        "group_relative": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GroupRelative"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "title": "Affect",
@@ -412,6 +423,95 @@
         "t_sec"
       ],
       "title": "ArousalFrame",
+      "type": "object"
+    },
+    "AudioEvent": {
+      "additionalProperties": false,
+      "description": "A sound other than speech. Times are on the detector's grid (audio_events.hop_sec).",
+      "properties": {
+        "start_sec": {
+          "title": "Start Sec",
+          "type": "number"
+        },
+        "end_sec": {
+          "title": "End Sec",
+          "type": "number"
+        },
+        "type": {
+          "title": "Type",
+          "type": "string"
+        },
+        "confidence": {
+          "title": "Confidence",
+          "type": "number"
+        },
+        "speakers_active": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Speakers Active",
+          "type": "array"
+        },
+        "turn_speaker_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Turn Speaker Id"
+        }
+      },
+      "required": [
+        "start_sec",
+        "end_sec",
+        "type",
+        "confidence"
+      ],
+      "title": "AudioEvent",
+      "type": "object"
+    },
+    "AudioEvents": {
+      "additionalProperties": false,
+      "properties": {
+        "window_sec": {
+          "title": "Window Sec",
+          "type": "number"
+        },
+        "hop_sec": {
+          "title": "Hop Sec",
+          "type": "number"
+        },
+        "events": {
+          "items": {
+            "$ref": "#/$defs/AudioEvent"
+          },
+          "title": "Events",
+          "type": "array"
+        },
+        "count_by_type": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Count By Type",
+          "type": "object"
+        },
+        "total_sec_by_type": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "title": "Total Sec By Type",
+          "type": "object"
+        }
+      },
+      "required": [
+        "window_sec",
+        "hop_sec"
+      ],
+      "title": "AudioEvents",
       "type": "object"
     },
     "AudioExtraction": {
@@ -1238,6 +1338,111 @@
       "title": "Formants",
       "type": "object"
     },
+    "GroupNorm": {
+      "additionalProperties": false,
+      "description": "The speaker's delivery against one accent group's norm (data/norms/prosody_by_accent.json).",
+      "properties": {
+        "group": {
+          "title": "Group",
+          "type": "string"
+        },
+        "speakers": {
+          "title": "Speakers",
+          "type": "integer"
+        },
+        "z": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": "Z",
+          "type": "object"
+        }
+      },
+      "required": [
+        "group",
+        "speakers"
+      ],
+      "title": "GroupNorm",
+      "type": "object"
+    },
+    "GroupRelative": {
+      "additionalProperties": false,
+      "description": "Delivery read against accent-group norms (docs/ACCENT_AFFECT_PLAN.md part C): a\ndistance in acoustic features from read speech, not a model of how listeners hear it.",
+      "properties": {
+        "method": {
+          "default": "robust z-scores of the speaker's delivery against accent-group norms (Common Voice read speech, one speaker per recording)",
+          "title": "Method",
+          "type": "string"
+        },
+        "accent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Accent"
+        },
+        "accent_confidence": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Accent Confidence"
+        },
+        "own_group": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GroupNorm"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "listener_group": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GroupNorm"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        }
+      },
+      "title": "GroupRelative",
+      "type": "object"
+    },
     "HighArousalSegment": {
       "additionalProperties": false,
       "properties": {
@@ -1518,6 +1723,21 @@
             }
           ],
           "title": "Held Turn Through Overlap Count"
+        },
+        "events_in_turns": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Events In Turns"
         }
       },
       "required": [
@@ -2116,6 +2336,13 @@
           ],
           "default": null
         },
+        "accent_models": {
+          "items": {
+            "$ref": "#/$defs/ModelInfo"
+          },
+          "title": "Accent Models",
+          "type": "array"
+        },
         "prosody": {
           "anyOf": [
             {
@@ -2128,6 +2355,17 @@
           "default": null
         },
         "emotion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "audio_events": {
           "anyOf": [
             {
               "$ref": "#/$defs/ModelInfo"
@@ -2848,7 +3086,7 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "default": "0.3.0",
+      "default": "0.5.0",
       "title": "Schema Version",
       "type": "string"
     },
@@ -2893,6 +3131,17 @@
     },
     "timeline": {
       "$ref": "#/$defs/Timeline"
+    },
+    "audio_events": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AudioEvents"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     }
   },
   "required": [

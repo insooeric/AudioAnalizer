@@ -1,0 +1,773 @@
+{
+ "note": "Common Voice 27 read speech (CC0-1.0), one speaker per recording; norms are for relative positions only, spontaneous speech varies more",
+ "source": "scripts/accent_norms.py --table",
+ "created": "2026-11-15",
+ "min_group": 15,
+ "features": {
+  "f0_mad_st": "affect.baseline.f0_mad_semitones",
+  "intensity_mad_db": "affect.baseline.intensity_mad_db",
+  "rate_syl_per_sec": "affect.baseline.rate_median_syl_per_sec"
+ },
+ "groups": {
+  "de:austria": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.892,
+     "spread": 0.5656,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.49,
+     "spread": 0.6538,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 3.582,
+     "spread": 0.5901,
+     "speakers": 200
+    }
+   }
+  },
+  "de:germany": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.913,
+     "spread": 0.6286,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.47,
+     "spread": 0.7739,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 3.9165,
+     "spread": 0.553,
+     "speakers": 200
+    }
+   }
+  },
+  "de:non_native": {
+   "speakers": 111,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.915,
+     "spread": 0.679,
+     "speakers": 111
+    },
+    "intensity_mad_db": {
+     "median": 2.296,
+     "spread": 0.7665,
+     "speakers": 111
+    },
+    "rate_syl_per_sec": {
+     "median": 3.497,
+     "spread": 0.6375,
+     "speakers": 111
+    }
+   }
+  },
+  "de:switzerland": {
+   "speakers": 165,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.973,
+     "spread": 0.6449,
+     "speakers": 165
+    },
+    "intensity_mad_db": {
+     "median": 2.391,
+     "spread": 0.6998,
+     "speakers": 165
+    },
+    "rate_syl_per_sec": {
+     "median": 3.804,
+     "spread": 0.4759,
+     "speakers": 165
+    }
+   }
+  },
+  "en:african": {
+   "speakers": 175,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.907,
+     "spread": 0.7369,
+     "speakers": 175
+    },
+    "intensity_mad_db": {
+     "median": 2.43,
+     "spread": 0.8184,
+     "speakers": 175
+    },
+    "rate_syl_per_sec": {
+     "median": 3.483,
+     "spread": 0.5723,
+     "speakers": 175
+    }
+   }
+  },
+  "en:australia": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.8375,
+     "spread": 0.6093,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.536,
+     "spread": 0.7317,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 3.483,
+     "spread": 0.5738,
+     "speakers": 200
+    }
+   }
+  },
+  "en:bermuda": {
+   "speakers": 27,
+   "features": {
+    "f0_mad_st": {
+     "median": 2.583,
+     "spread": 1.0126,
+     "speakers": 27
+    },
+    "intensity_mad_db": {
+     "median": 2.735,
+     "spread": 0.7902,
+     "speakers": 27
+    },
+    "rate_syl_per_sec": {
+     "median": 3.483,
+     "spread": 0.7369,
+     "speakers": 27
+    }
+   }
+  },
+  "en:canada": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.9515,
+     "spread": 0.6027,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.558,
+     "spread": 0.5938,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 3.515,
+     "spread": 0.6227,
+     "speakers": 200
+    }
+   }
+  },
+  "en:england": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.9535,
+     "spread": 0.6694,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.5715,
+     "spread": 0.6894,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 3.483,
+     "spread": 0.5708,
+     "speakers": 200
+    }
+   }
+  },
+  "en:hongkong": {
+   "speakers": 78,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.9125,
+     "spread": 0.5686,
+     "speakers": 78
+    },
+    "intensity_mad_db": {
+     "median": 2.454,
+     "spread": 0.7798,
+     "speakers": 78
+    },
+    "rate_syl_per_sec": {
+     "median": 3.183,
+     "spread": 0.4448,
+     "speakers": 78
+    }
+   }
+  },
+  "en:indian": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.621,
+     "spread": 0.5945,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.316,
+     "spread": 0.9259,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 3.729,
+     "spread": 0.387,
+     "speakers": 200
+    }
+   }
+  },
+  "en:ireland": {
+   "speakers": 132,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.727,
+     "spread": 0.493,
+     "speakers": 132
+    },
+    "intensity_mad_db": {
+     "median": 2.5665,
+     "spread": 0.6798,
+     "speakers": 132
+    },
+    "rate_syl_per_sec": {
+     "median": 3.483,
+     "spread": 0.622,
+     "speakers": 132
+    }
+   }
+  },
+  "en:malaysia": {
+   "speakers": 59,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.85,
+     "spread": 0.4018,
+     "speakers": 59
+    },
+    "intensity_mad_db": {
+     "median": 2.433,
+     "spread": 0.7546,
+     "speakers": 59
+    },
+    "rate_syl_per_sec": {
+     "median": 3.483,
+     "spread": 0.4566,
+     "speakers": 59
+    }
+   }
+  },
+  "en:newzealand": {
+   "speakers": 112,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.8235,
+     "spread": 0.8243,
+     "speakers": 112
+    },
+    "intensity_mad_db": {
+     "median": 2.6045,
+     "spread": 0.679,
+     "speakers": 112
+    },
+    "rate_syl_per_sec": {
+     "median": 3.483,
+     "spread": 0.636,
+     "speakers": 112
+    }
+   }
+  },
+  "en:philippines": {
+   "speakers": 84,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.893,
+     "spread": 0.7124,
+     "speakers": 84
+    },
+    "intensity_mad_db": {
+     "median": 2.3825,
+     "spread": 0.5478,
+     "speakers": 84
+    },
+    "rate_syl_per_sec": {
+     "median": 3.5,
+     "spread": 0.4388,
+     "speakers": 84
+    }
+   }
+  },
+  "en:scotland": {
+   "speakers": 110,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.726,
+     "spread": 0.6101,
+     "speakers": 110
+    },
+    "intensity_mad_db": {
+     "median": 2.685,
+     "spread": 0.7213,
+     "speakers": 110
+    },
+    "rate_syl_per_sec": {
+     "median": 3.483,
+     "spread": 0.5434,
+     "speakers": 110
+    }
+   }
+  },
+  "en:singapore": {
+   "speakers": 53,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.84,
+     "spread": 0.6879,
+     "speakers": 53
+    },
+    "intensity_mad_db": {
+     "median": 2.611,
+     "spread": 0.7443,
+     "speakers": 53
+    },
+    "rate_syl_per_sec": {
+     "median": 3.483,
+     "spread": 0.4329,
+     "speakers": 53
+    }
+   }
+  },
+  "en:us": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.942,
+     "spread": 0.7124,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.466,
+     "spread": 0.699,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 3.5165,
+     "spread": 0.6649,
+     "speakers": 200
+    }
+   }
+  },
+  "en:wales": {
+   "speakers": 48,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.8405,
+     "spread": 0.4655,
+     "speakers": 48
+    },
+    "intensity_mad_db": {
+     "median": 2.4415,
+     "spread": 0.8117,
+     "speakers": 48
+    },
+    "rate_syl_per_sec": {
+     "median": 3.4855,
+     "spread": 0.5634,
+     "speakers": 48
+    }
+   }
+  },
+  "es:andean": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.8425,
+     "spread": 0.5478,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.247,
+     "spread": 0.6464,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 3.99,
+     "spread": 0.7235,
+     "speakers": 200
+    }
+   }
+  },
+  "es:canary_islands": {
+   "speakers": 80,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.7165,
+     "spread": 0.4729,
+     "speakers": 80
+    },
+    "intensity_mad_db": {
+     "median": 2.111,
+     "spread": 0.4856,
+     "speakers": 80
+    },
+    "rate_syl_per_sec": {
+     "median": 4.478,
+     "spread": 0.6798,
+     "speakers": 80
+    }
+   }
+  },
+  "es:caribbean": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.9015,
+     "spread": 0.7228,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.2315,
+     "spread": 0.6761,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 4.167,
+     "spread": 0.4611,
+     "speakers": 200
+    }
+   }
+  },
+  "es:central_america": {
+   "speakers": 178,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.809,
+     "spread": 0.6405,
+     "speakers": 178
+    },
+    "intensity_mad_db": {
+     "median": 2.1565,
+     "spread": 0.6775,
+     "speakers": 178
+    },
+    "rate_syl_per_sec": {
+     "median": 4.0655,
+     "spread": 0.6116,
+     "speakers": 178
+    }
+   }
+  },
+  "es:chile": {
+   "speakers": 140,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.7655,
+     "spread": 0.6071,
+     "speakers": 140
+    },
+    "intensity_mad_db": {
+     "median": 2.1875,
+     "spread": 0.7487,
+     "speakers": 140
+    },
+    "rate_syl_per_sec": {
+     "median": 4.2345,
+     "spread": 0.3788,
+     "speakers": 140
+    }
+   }
+  },
+  "es:mexico": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.7845,
+     "spread": 0.5612,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.273,
+     "spread": 0.619,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 4.36,
+     "spread": 0.5634,
+     "speakers": 200
+    }
+   }
+  },
+  "es:rioplatense": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.8565,
+     "spread": 0.5886,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.1775,
+     "spread": 0.6827,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 4.242,
+     "spread": 0.4099,
+     "speakers": 200
+    }
+   }
+  },
+  "es:spain_centre_south": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.888,
+     "spread": 0.5552,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.125,
+     "spread": 0.6494,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 4.36,
+     "spread": 0.5634,
+     "speakers": 200
+    }
+   }
+  },
+  "es:spain_north": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.988,
+     "spread": 0.5411,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.2215,
+     "spread": 0.6138,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 4.3775,
+     "spread": 0.5893,
+     "speakers": 200
+    }
+   }
+  },
+  "es:spain_south": {
+   "speakers": 142,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.793,
+     "spread": 0.6598,
+     "speakers": 142
+    },
+    "intensity_mad_db": {
+     "median": 2.1385,
+     "spread": 0.4982,
+     "speakers": 142
+    },
+    "rate_syl_per_sec": {
+     "median": 4.3845,
+     "spread": 0.5997,
+     "speakers": 142
+    }
+   }
+  },
+  "fr:belgium": {
+   "speakers": 190,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.8495,
+     "spread": 0.5686,
+     "speakers": 190
+    },
+    "intensity_mad_db": {
+     "median": 2.3025,
+     "spread": 0.6138,
+     "speakers": 190
+    },
+    "rate_syl_per_sec": {
+     "median": 4.0475,
+     "spread": 0.5886,
+     "speakers": 190
+    }
+   }
+  },
+  "fr:canada": {
+   "speakers": 200,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.771,
+     "spread": 0.507,
+     "speakers": 200
+    },
+    "intensity_mad_db": {
+     "median": 2.2705,
+     "spread": 0.6916,
+     "speakers": 200
+    },
+    "rate_syl_per_sec": {
+     "median": 3.98,
+     "spread": 0.6635,
+     "speakers": 200
+    }
+   }
+  },
+  "fr:caribbean": {
+   "speakers": 24,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.861,
+     "spread": 0.6509,
+     "speakers": 24
+    },
+    "intensity_mad_db": {
+     "median": 2.193,
+     "spread": 0.3825,
+     "speakers": 24
+    },
+    "rate_syl_per_sec": {
+     "median": 3.98,
+     "spread": 0.5115,
+     "speakers": 24
+    }
+   }
+  },
+  "fr:france": {
+   "speakers": 71,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.844,
+     "spread": 0.4685,
+     "speakers": 71
+    },
+    "intensity_mad_db": {
+     "median": 2.552,
+     "spread": 0.7428,
+     "speakers": 71
+    },
+    "rate_syl_per_sec": {
+     "median": 4.138,
+     "spread": 0.5041,
+     "speakers": 71
+    }
+   }
+  },
+  "fr:indian_ocean": {
+   "speakers": 22,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.649,
+     "spread": 0.275,
+     "speakers": 22
+    },
+    "intensity_mad_db": {
+     "median": 2.136,
+     "spread": 0.8777,
+     "speakers": 22
+    },
+    "rate_syl_per_sec": {
+     "median": 4.2035,
+     "spread": 0.407,
+     "speakers": 22
+    }
+   }
+  },
+  "fr:maghreb": {
+   "speakers": 31,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.674,
+     "spread": 0.6405,
+     "speakers": 31
+    },
+    "intensity_mad_db": {
+     "median": 2.209,
+     "spread": 0.4463,
+     "speakers": 31
+    },
+    "rate_syl_per_sec": {
+     "median": 3.98,
+     "spread": 0.725,
+     "speakers": 31
+    }
+   }
+  },
+  "fr:non_native": {
+   "speakers": 79,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.668,
+     "spread": 0.4418,
+     "speakers": 79
+    },
+    "intensity_mad_db": {
+     "median": 2.371,
+     "spread": 0.5219,
+     "speakers": 79
+    },
+    "rate_syl_per_sec": {
+     "median": 3.822,
+     "spread": 0.4596,
+     "speakers": 79
+    }
+   }
+  },
+  "fr:switzerland": {
+   "speakers": 123,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.683,
+     "spread": 0.5456,
+     "speakers": 123
+    },
+    "intensity_mad_db": {
+     "median": 2.512,
+     "spread": 0.6968,
+     "speakers": 123
+    },
+    "rate_syl_per_sec": {
+     "median": 4.0,
+     "spread": 0.7087,
+     "speakers": 123
+    }
+   }
+  },
+  "fr:west_central_africa": {
+   "speakers": 34,
+   "features": {
+    "f0_mad_st": {
+     "median": 1.85,
+     "spread": 0.8525,
+     "speakers": 34
+    },
+    "intensity_mad_db": {
+     "median": 2.8915,
+     "spread": 0.9318,
+     "speakers": 34
+    },
+    "rate_syl_per_sec": {
+     "median": 3.733,
+     "spread": 0.3706,
+     "speakers": 34
+    }
+   }
+  }
+ }
+}

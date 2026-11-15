@@ -147,7 +147,7 @@ def test_specs_include_the_models_the_config_routes_to(dm, tmp_path):
                      SttTier(backend="whisper", model="openai/whisper-large-v3-turbo"),
                      SttTier(backend="whisper")]  # None: stt.model
     specs = _specs(dm, cfg)
-    whisper = {k: s.repo for k, s in specs.items() if s.allow_patterns is not None}
+    whisper = {k: s.repo for k, s in specs.items() if s.allow_patterns == dm.WHISPER_ALLOW_PATTERNS}
     assert whisper == {"whisper": "openai/whisper-large-v3",
                        "stt-whisper-2": "openai/whisper-large-v3-turbo",
                        "whisper-ko": "org/whisper-ko"}
@@ -435,3 +435,27 @@ def test_token_saved_by_hf_auth_login_is_still_found(tmp_path, monkeypatch):
     Config(models_dir=tmp_path / "models").apply_env()
     assert os.environ["HF_HOME"] == str(tmp_path / "mine")
     assert "HF_TOKEN_PATH" not in os.environ
+
+
+def test_target_speaker_model_only_when_on(dm, tmp_path):
+    cfg = _cfg(tmp_path)
+    assert "stt-target-speaker" not in _specs(dm, cfg)
+    cfg.stt.target_speaker.backend = "dicow"
+    spec = _specs(dm, cfg)["stt-target-speaker"]
+    assert (spec.repo, spec.group, spec.approx_mb) == ("BUT-FIT/DiCoW_v3_3", "required", 3400)
+    assert not dm.allowed(spec, "modeling_dicow.py")  # its model code is never fetched
+    assert dm.allowed(spec, "model.safetensors")
+    cfg.stt.target_speaker.model = str(tmp_path)  # a local folder: nothing to download
+    assert "stt-target-speaker" not in _specs(dm, cfg)
+
+
+def test_audio_event_tagger_only_when_on_and_one_copy_of_its_weights(dm, tmp_path):
+    cfg = _cfg(tmp_path)
+    spec = _specs(dm, cfg)["audio-events"]
+    assert (spec.repo, spec.group, spec.approx_mb) == (
+        "MIT/ast-finetuned-audioset-10-10-0.4593", "required", 347)
+    assert "BSD-3-Clause" in spec.note
+    assert dm.allowed(spec, "model.safetensors") and dm.allowed(spec, "preprocessor_config.json")
+    assert not dm.allowed(spec, "pytorch_model.bin")
+    cfg.audio_events.backend = "none"
+    assert "audio-events" not in _specs(dm, cfg)

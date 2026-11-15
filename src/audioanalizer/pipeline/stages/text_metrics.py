@@ -78,15 +78,27 @@ Definitions (kept in sync with schema/SCHEMA.md):
                      single-token filler / backchannel entries are excluded; a keyword is
                      shown in its most frequent transcribed form.
 - accent           = up to text.accent_max_windows windows of text.accent_window_sec spread
-                     over the speaker's non-overlapped speech, classified in small batches;
-                     the classifier outputs cosine similarities, turned into probabilities with
-                     softmax(_ACCENT_AAM_SCALE * cosine) and averaged over the windows
-                     (weighted by length). Uncalibrated.
+                     over the speaker's non-overlapped speech, classified in small batches by
+                     the language's model (text.accent_models, else text.accent_model for
+                     text.accent_languages); a cosine head's similarities are turned into
+                     probabilities with softmax(_ACCENT_AAM_SCALE * cosine / T), an x-vector
+                     head's log-posteriors with softmax(log p / T), and averaged over the
+                     windows (weighted by length). T is the model's calibration.json
+                     temperature (held-out speakers), else 1 (uncalibrated). Below the
+                     abstain threshold the label is "und".
+- group_relative   = speakers[].affect.group_relative: the speaker's f0 spread, syllable-peak
+                     intensity spread (affect.baseline MADs) and median syllable rate as
+                     robust z-scores against the norm of their accent group (data/norms/prosody_by_accent.json, Common
+                     Voice read speech) when the accent label is calibrated and reaches
+                     text.group_relative_min_confidence, and against text.listener_groups'
+                     group of their language.
 """
 
 from __future__ import annotations
 
 import bisect
+import functools
+import json
 import math
 import re
 import statistics
@@ -94,6 +106,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -143,6 +156,16 @@ _ACCENT_TOP_K = 3
 _ERROR_DETAIL_MAX_CHARS = 120
 
 _ACCENT = "speakers[].accent"
+_GROUP_RELATIVE = "speakers[].affect.group_relative"
+_ACCENT_NORMS_FILE = Path("norms") / "prosody_by_accent.json"
+# norms table feature -> (speaker field holder, field): the z-score is keyed by the field name
+# Spreads around the speaker's own median rather than p5-p95 ranges: a range moves with how
+# much quiet material sits at the utterance edges (scripts/accent_norms.py, TABLE_FEATURES).
+_NORM_FEATURES = {
+    "f0_mad_st": ("baseline", "f0_mad_semitones"),
+    "intensity_mad_db": ("baseline", "intensity_mad_db"),
+    "rate_syl_per_sec": ("baseline", "rate_median_syl_per_sec"),
+}
 _WPM = "speakers[].delivery.speaking_rate_wpm"
 _CURVE = "speakers[].delivery.rate_curve_wpm"
 _RATE_CV = "speakers[].delivery.rate_variability_cv"
@@ -321,10 +344,10 @@ class TextMetrics:
     )
 
     def __init__(self) -> None:
-        # the accent classifier is loaded once per run (key: model id, device)
-        self._accent_key: tuple[str, str] | None = None
-        self._accent_clf: Any = None
-        self._accent_error: str | None = None
+        # accent classifiers, loaded once per run: (model id, device) -> (classifier, None)
+        # or (None, why it failed)
+        self._accent_cache: dict[tuple[str, str], tuple[Any, str | None]] = {}
+        self._accent_calibrated: dict[str, bool] = {}  # speaker -> their label came calibrated
 
     def __call__(self, ctx: Context) -> None:
         cfg = ctx.config
@@ -336,10 +359,16 @@ class TextMetrics:
         for spk in ctx.speaker_ids:
             ctx.speaker_language[spk] = _speaker_language(ctx, spk, primary)
 
-        # F. accent (model-backed for configured languages only)
+        # F. accent (model-backed for configured languages only), then the delivery against
+        # the accent group's norm
         for spk in ctx.speaker_ids:
             lang = ctx.speaker_language[spk].primary
             ctx.accent_by_speaker[spk] = self._accent(ctx, spk, lang, support)
+            affect = ctx.affect_by_speaker.get(spk)
+            if affect is not None:
+                affect.group_relative = _group_relative(
+                    ctx, spk, lang, support, self._accent_calibrated.get(spk, False)
+                )
 
         # D/E. delivery + content, only when there is a transcript
         if ctx.has_transcript:
@@ -366,7 +395,8 @@ class TextMetrics:
         if tcfg.accent_backend != "ecapa":
             support.skip(lang, _ACCENT, f"accent backend is '{tcfg.accent_backend}'")
             return S.Accent(language=lang, note=f"no accent classifier for {lang} (backend off)")
-        if lang not in {norm_lang(a) for a in tcfg.accent_languages}:
+        model = accent_model_for(tcfg, lang)
+        if model is None:
             support.skip(lang, _ACCENT, f"no accent classifier for {lang}")
             return S.Accent(language=lang, note=f"no accent classifier for {lang}")
         if ctx.audio is None:
@@ -382,44 +412,55 @@ class TextMetrics:
                 note=f"no non-overlapped speech piece of {_ACCENT_MIN_WINDOW_SEC:g} s or more "
                 "for the accent classifier",
             )
-        clf, error = self._accent_classifier(ctx)
+        clf, error = self._accent_classifier(ctx, model)
         if clf is None:
             note = error or "accent classifier unavailable"
             support.skip(lang, _ACCENT, note)
             return S.Accent(language=lang, note=note)
-        probs = _accent_posteriors(clf, windows)
+        cal = getattr(clf, "calibration", None) or {}
+        self._accent_calibrated[spk] = bool(cal)
+        temperature = float(cal.get("temperature", 1.0))
+        probs = _accent_posteriors(clf, windows, temperature)
         order = [int(i) for i in np.argsort(-probs)[:_ACCENT_TOP_K]]
         labels = [str(x) for x in clf.hparams.label_encoder.decode_ndim(order)]
-        if ctx.pipeline_info.accent_id is None:
-            ctx.pipeline_info.accent_id = S.ModelInfo(
-                name="ecapa", model=tcfg.accent_model, languages=list(tcfg.accent_languages)
-            )
+        _note_accent_model(ctx, model, lang)
+        abstain = tcfg.accent_min_confidence
+        if abstain is None:
+            abstain = float(cal.get("abstain_below", 0.0))
+        top = float(probs[order[0]])
+        kind = getattr(clf, "output_kind", "cosine")
+        how = (f"softmax({_ACCENT_AAM_SCALE:g} x cosine" if kind == "cosine" else "softmax(log p")
+        how += f" / {temperature:g})" if cal else ")"
+        note = (
+            f"{how} averaged over {len(windows)} window(s) of up to "
+            f"{tcfg.accent_window_sec:g} s; "
+            + (f"temperature calibrated on held-out speakers ({cal.get('source', 'calibration.json')})"
+               if cal else "uncalibrated probabilities")
+        )
+        if top < abstain:
+            note += f"; abstained: top probability {top:.2f} below {abstain:g}"
         return S.Accent(
             language=lang,
-            label=labels[0],
-            confidence=round(float(probs[order[0]]), 4),
+            label=labels[0] if top >= abstain else "und",
+            confidence=round(top, 4),
             alternatives=[
                 {"label": label, "confidence": round(float(probs[i]), 4)}
                 for label, i in zip(labels, order, strict=True)
             ],
-            note=(
-                f"softmax({_ACCENT_AAM_SCALE:g} x cosine) averaged over {len(windows)} "
-                f"window(s) of up to {tcfg.accent_window_sec:g} s; uncalibrated probabilities"
-            ),
+            note=note,
         )
 
-    def _accent_classifier(self, ctx: Context) -> tuple[Any, str | None]:
+    def _accent_classifier(self, ctx: Context, model: str) -> tuple[Any, str | None]:
         """(classifier, None), loaded once per (model, device), or (None, why it failed)."""
-        key = (ctx.config.text.accent_model, ctx.device)
-        if key != self._accent_key:
-            self._accent_key, self._accent_clf, self._accent_error = key, None, None
+        key = (model, ctx.device)
+        if key not in self._accent_cache:
             try:
-                self._accent_clf = _load_accent_classifier(ctx.config, ctx.device)
+                self._accent_cache[key] = (_load_accent_classifier(ctx.config, model, ctx.device), None)
             # torch missing, model not cached / files partial, broken checkpoint or
             # unsupported hparams (ecapa.EcapaLoadError is a RuntimeError)
             except (ImportError, OSError, RuntimeError) as e:
-                self._accent_error = f"accent classifier unavailable: {_brief(e)}"
-        return self._accent_clf, self._accent_error
+                self._accent_cache[key] = (None, f"accent classifier unavailable: {_brief(e)}")
+        return self._accent_cache[key]
 
 
 # ============================================================================ helpers
@@ -761,13 +802,37 @@ def _speaker_language(ctx: Context, spk: str, primary: str) -> S.SpeakerLanguage
 # ============================================================================ F. accent
 
 
-def _load_accent_classifier(cfg: Config, device: str) -> Any:
-    """The accent classifier, read in place from the HF cache (models_dir/hub)."""
+def accent_model_for(tcfg: Any, lang: str) -> str | None:
+    """The accent model of a language: text.accent_models, else text.accent_model when the
+    language is in text.accent_languages, else None."""
+    for key, model in tcfg.accent_models.items():
+        if norm_lang(key) == lang:
+            return model
+    if lang in {norm_lang(a) for a in tcfg.accent_languages}:
+        return tcfg.accent_model
+    return None
+
+
+def _note_accent_model(ctx: Context, model: str, lang: str) -> None:
+    """pipeline_info.accent_models (each model once, with the languages it classified) and
+    accent_id (the first one)."""
+    info = ctx.pipeline_info
+    for m in info.accent_models:
+        if m.model == model:
+            if lang not in (m.languages or []):
+                m.languages = [*(m.languages or []), lang]
+            break
+    else:
+        info.accent_models.append(S.ModelInfo(name="ecapa", model=model, languages=[lang]))
+    if info.accent_id is None:
+        info.accent_id = info.accent_models[0]
+
+
+def _load_accent_classifier(cfg: Config, model: str, device: str) -> Any:
+    """An accent classifier, read in place from the HF cache (models_dir/hub) or a folder."""
     from audioanalizer import ecapa  # no torch import until a model is loaded
 
-    return ecapa.load_classifier(
-        cfg.text.accent_model, cfg.models_dir, device, offline=cfg.offline
-    )
+    return ecapa.load_classifier(model, cfg.models_dir, device, offline=cfg.offline)
 
 
 def _accent_windows(
@@ -803,9 +868,12 @@ def _resample_16k(x: np.ndarray, sr: int) -> np.ndarray:
     return resample_poly(x, _ACCENT_SAMPLE_RATE_HZ // g, sr // g).astype(np.float32)
 
 
-def _accent_posteriors(clf: Any, windows: list[np.ndarray]) -> np.ndarray:
-    """Length-weighted mean over the windows of softmax(_ACCENT_AAM_SCALE * cosine)."""
+def _accent_posteriors(clf: Any, windows: list[np.ndarray], temperature: float = 1.0) -> np.ndarray:
+    """Length-weighted mean over the windows of softmax(_ACCENT_AAM_SCALE * cosine / T) (a
+    cosine head) or softmax(log p / T) (an x-vector head's log-posteriors)."""
     import torch  # type: ignore[import-not-found]
+
+    cosine = getattr(clf, "output_kind", "cosine") == "cosine"
 
     total: np.ndarray | None = None
     weight = 0.0
@@ -820,8 +888,8 @@ def _accent_posteriors(clf: Any, windows: list[np.ndarray]) -> np.ndarray:
             out_prob, _score, _index, _labels = clf.classify_batch(
                 torch.from_numpy(wavs), torch.from_numpy(rel_lens)
             )
-        cos = _to_numpy(out_prob).astype(np.float64).reshape(len(batch), -1)
-        z = _ACCENT_AAM_SCALE * cos
+        out = _to_numpy(out_prob).astype(np.float64).reshape(len(batch), -1)
+        z = (_ACCENT_AAM_SCALE * out if cosine else out) / temperature
         probs = np.exp(z - z.max(axis=1, keepdims=True))
         probs /= probs.sum(axis=1, keepdims=True)
         lens = np.array([len(x) for x in batch], dtype=np.float64)
@@ -1530,4 +1598,82 @@ def _language_support(
                 notes=notes,
             )
         )
+    return out
+
+
+# ============================================================================ F2. group norms
+
+
+@functools.lru_cache(maxsize=4)
+def _read_accent_norms(path: str) -> dict[str, Any] | None:
+    """data/norms/prosody_by_accent.json (scripts/accent_norms.py --export), or None when
+    there is none."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _group_norm(group: str, entry: dict[str, Any], voice: Any, baseline: Any) -> S.GroupNorm:
+    src = {"voice": voice, "baseline": baseline}
+    z: dict[str, float | None] = {}
+    for feat, (holder, fld) in _NORM_FEATURES.items():
+        stats = (entry.get("features") or {}).get(feat)
+        if not stats:
+            continue
+        x = getattr(src[holder], fld, None) if src[holder] is not None else None
+        med, spread = stats.get("median"), stats.get("spread")
+        z[fld] = (round((float(x) - med) / spread, 2)
+                  if x is not None and med is not None and spread else None)
+    return S.GroupNorm(group=group, speakers=int(entry.get("speakers", 0)), z=z)
+
+
+def _group_relative(
+    ctx: Context, spk: str, lang: str, support: _Support, calibrated: bool
+) -> S.GroupRelative | None:
+    """The speaker's delivery against their accent group's norm and the listener group's of
+    their language; None without norms for the language (or text.accent_norms off). The own
+    group needs a calibrated accent label (an uncalibrated softmax is overconfident, so its
+    probability gates nothing)."""
+    tcfg = ctx.config.text
+    if not tcfg.accent_norms:
+        return None
+    norms = _read_accent_norms(str(ctx.config.data_dir / _ACCENT_NORMS_FILE))
+    groups = (norms or {}).get("groups", {})
+    if not any(k.split(":", 1)[0] == lang for k in groups):
+        support.skip(lang, _GROUP_RELATIVE, f"no accent-group norms for {lang}")
+        return None
+    voice = ctx.voice_by_speaker.get(spk)
+    affect = ctx.affect_by_speaker.get(spk)
+    baseline = affect.baseline if affect is not None else None
+    acc = ctx.accent_by_speaker.get(spk)
+    out = S.GroupRelative(note=(norms or {}).get("note"))
+    notes = []
+    if acc is not None and acc.label and acc.label != "und" and acc.confidence is not None:
+        group = f"{lang}:{acc.label}"
+        if not calibrated:
+            notes.append(f"accent {group} from an uncalibrated model: no own-group comparison")
+        elif acc.confidence < tcfg.group_relative_min_confidence:
+            notes.append(f"accent {group} at {acc.confidence:.2f}, below "
+                         f"{tcfg.group_relative_min_confidence:g}: no own-group comparison")
+        elif group not in groups:
+            notes.append(f"no norm for the accent group {group}")
+        else:
+            out.accent, out.accent_confidence = group, acc.confidence
+            out.own_group = _group_norm(group, groups[group], voice, baseline)
+    else:
+        notes.append("no accent label: no own-group comparison")
+    listener = None
+    for key, label in tcfg.listener_groups.items():
+        if norm_lang(key) == lang:
+            listener = f"{lang}:{label}"
+    if listener is not None:
+        if listener in groups:
+            out.listener_group = _group_norm(listener, groups[listener], voice, baseline)
+        else:
+            notes.append(f"no norm for the listener group {listener}")
+    if out.own_group is None and out.listener_group is None:
+        support.skip(lang, _GROUP_RELATIVE, notes[0] if notes else "no accent group")
+    if notes:
+        out.note = "; ".join([n for n in (out.note, *notes) if n])
     return out

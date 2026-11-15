@@ -43,6 +43,9 @@ ml = [
   # Laya typed-decision model (text sentiment), Apache-2.0. The weights are fetched by
   # scripts/download_models.py, not by pip.
   "laya>=0.4,<0.5",
+  # Spelled numbers to digits after the Whisper fine-tunes (stt.spelled_numbers;
+  # audioanalizer.text.numbers), MIT, a Rust extension with wheels for CPython 3.11-3.14.
+  "text2num>=3.1,<4",
 ]
 # Word segmenters for Japanese and Chinese; without them ja / zh fall back to per-character
 # counts. Licenses: fugashi MIT + BSD-3-Clause (MeCab), unidic-lite MIT (UniDic data

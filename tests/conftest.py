@@ -4,7 +4,7 @@
 never open a connection at runtime (zero-cost, local-only requirement), so the
 end-to-end test runs under it.
 
-`_restore_environ` (autouse) undoes what a test wrote to os.environ: Config.apply_env()
+`_restore_environ` (autouse, per test and per module) undoes what a test wrote to os.environ: Config.apply_env()
 sets HF_HUB_OFFLINE, HF_HOME and friends process-wide, which would otherwise leak into
 the tests that run after it.
 """
@@ -17,13 +17,19 @@ import socket
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def _restore_environ():
+def _restored_environ():
     saved = dict(os.environ)
     yield
     if dict(os.environ) != saved:
         os.environ.clear()
         os.environ.update(saved)
+
+
+# Per module too: a module-scoped fixture (test_e2e_model_free runs the pipeline once per
+# module) is set up before the per-test guard saves os.environ; autouse fixtures of a scope
+# run before the other fixtures of that scope, so this one saves it first.
+_restore_environ_module = pytest.fixture(autouse=True, scope="module")(_restored_environ)
+_restore_environ = pytest.fixture(autouse=True)(_restored_environ)
 
 
 class _NetworkBlocked(RuntimeError):

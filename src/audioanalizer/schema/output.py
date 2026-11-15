@@ -14,7 +14,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-SCHEMA_VERSION = "0.3.0"
+SCHEMA_VERSION = "0.5.0"
 
 SpeakerId = str  # opaque, e.g. "SPK_00"
 LangCode = str  # ISO 639-1, e.g. "ko"
@@ -75,9 +75,11 @@ class PipelineInfo(_Model):
     # it transcribed (the tiered router may use several in one file).
     stt_models: list[ModelInfo] = Field(default_factory=list)
     language_id: ModelInfo | None = None
-    accent_id: ModelInfo | None = None
+    accent_id: ModelInfo | None = None  # the first accent model used
+    accent_models: list[ModelInfo] = Field(default_factory=list)  # every one, with its languages
     prosody: ModelInfo | None = None
     emotion: ModelInfo | None = None
+    audio_events: ModelInfo | None = None
 
 
 class AnalysisInfo(_Model):
@@ -361,6 +363,10 @@ class Interaction(_Model):
     mean_response_latency_sec: float | None = None
     yielded_turn_count: int | None
     held_turn_through_overlap_count: int | None
+    # audio_events per type (laughter, applause ...) that fell in one of this speaker's turns
+    # or started within audio_events.response_window_sec after it, whoever made the sound;
+    # None when audio events or turns were not computed
+    events_in_turns: dict[str, int] | None = None
 
 
 class Keyword(_Model):
@@ -421,6 +427,34 @@ class HighArousalSegment(TimeSpan):
     rate_z_global: float | None = None
 
 
+class GroupNorm(_Model):
+    """The speaker's delivery against one accent group's norm (data/norms/prosody_by_accent.json)."""
+
+    group: str  # "<language>:<accent label>", e.g. "fr:canada"
+    speakers: int  # speakers behind the norm
+    # robust z-scores, (speaker value - group median) / group spread (1.4826 x MAD across
+    # the group's speakers), keyed by the field they compare: f0_mad_semitones,
+    # intensity_mad_db, rate_median_syl_per_sec (speakers[].affect.baseline); None where
+    # either side has no value
+    z: dict[str, float | None] = Field(default_factory=dict)
+
+
+class GroupRelative(_Model):
+    """Delivery read against accent-group norms (docs/ACCENT_AFFECT_PLAN.md part C): a
+    distance in acoustic features from read speech, not a model of how listeners hear it."""
+
+    method: str = (
+        "robust z-scores of the speaker's delivery against accent-group norms "
+        "(Common Voice read speech, one speaker per recording)"
+    )
+    accent: str | None = None  # the speaker's group, "<language>:<label>"; None: not confident
+    accent_confidence: float | None = None
+    own_group: GroupNorm | None = None
+    # text.listener_groups: the same features against another group of the speaker's language
+    listener_group: GroupNorm | None = None
+    note: str | None = None
+
+
 class Affect(_Model):
     method: str = "speaker-relative prosodic arousal (no trained emotion model)"
     baseline: AffectBaseline = Field(default_factory=AffectBaseline)
@@ -433,6 +467,8 @@ class Affect(_Model):
     arousal_timeline: list[ArousalFrame] = Field(default_factory=list)
     # Optional output of a trained SER model if one is enabled in config. Off by default.
     model_emotion: dict[str, float] | None = None
+    # None: no accent norms for the speaker's language, or text.accent_norms off
+    group_relative: GroupRelative | None = None
 
 
 class Speaker(_Model):
@@ -507,6 +543,30 @@ class Timeline(_Model):
     f0_hz_by_speaker: dict[SpeakerId, list[float | None]] = Field(default_factory=dict)
 
 
+# --------------------------------------------------------------------------- audio events
+
+
+class AudioEvent(TimeSpan):
+    """A sound other than speech. Times are on the detector's grid (audio_events.hop_sec)."""
+
+    type: str  # laughter, applause, cheering, music, cough, crying, phone (audio_events.types)
+    confidence: float  # the event's highest score (a moment's score: the lowest of the windows around it)
+    # diarized speakers active during it, most overlap first (a laugh is often diarized as
+    # its laugher's speech; a listener's laugh may not be diarized at all)
+    speakers_active: list[SpeakerId] = Field(default_factory=list)
+    # whose conversation turn it fell in, or who ended a turn within response_window_sec before it
+    turn_speaker_id: SpeakerId | None = None
+
+
+class AudioEvents(_Model):
+    window_sec: float
+    hop_sec: float
+    events: list[AudioEvent] = Field(default_factory=list)
+    # every configured type the model has a class for, 0 included
+    count_by_type: dict[str, int] = Field(default_factory=dict)
+    total_sec_by_type: dict[str, float] = Field(default_factory=dict)
+
+
 # --------------------------------------------------------------------------- root
 
 
@@ -522,3 +582,4 @@ class AnalysisOutput(_Model):
     speakers: list[Speaker]
     transcript: Transcript
     timeline: Timeline
+    audio_events: AudioEvents | None = None  # None when not computed (backend none or no model)

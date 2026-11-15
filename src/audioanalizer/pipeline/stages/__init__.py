@@ -3,6 +3,7 @@
 from audioanalizer.pipeline.stages import (
     align,
     assemble,
+    audio_events,
     audio_quality,
     diarization,
     ingest,
@@ -10,6 +11,7 @@ from audioanalizer.pipeline.stages import (
     language_id,
     main_speaker,
     prosody,
+    speaker_stt,
     stt,
     text_metrics,
     vad,
@@ -22,9 +24,11 @@ DEFAULT_STAGES = (
     diarization.Diarization(),
     language_id.LanguageId(),
     stt.Stt(),
+    speaker_stt.SpeakerStt(),  # stt.target_speaker: DiCoW per speaker (off by default)
     align.Align(),
     prosody.Prosody(),
     interaction.InteractionStage(),  # flags questions/backchannels used by text_metrics
+    audio_events.AudioEventsStage(),  # laughter, applause ...; counted in the turns just built
     text_metrics.TextMetrics(),
     main_speaker.MainSpeaker(),
 )

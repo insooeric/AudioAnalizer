@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import json
 import math
 import operator
 import re
@@ -78,6 +79,7 @@ else:
     _TORCH_IMPORT_ERROR = None
 
 __all__ = [
+    "CALIBRATION_FILE",
     "HPARAMS_FILE",
     "MODULES_NEEDED",
     "EcapaClassifier",
@@ -92,10 +94,13 @@ __all__ = [
     "load_hparams",
     "module_entries",
     "parse_hparams",
+    "read_calibration",
     "resolve_snapshot",
 ]
 
 HPARAMS_FILE = "hyperparams.yaml"
+# Optional, written by scripts/finetune/accent_calibrate.py: {"temperature": T, "abstain_below": p}
+CALIBRATION_FILE = "calibration.json"
 # The modules EncoderClassifier runs, in order (SpeechBrain's MODULES_NEEDED).
 MODULES_NEEDED = ("compute_features", "mean_var_norm", "embedding_model", "classifier")
 # What an online snapshot_download fetches (not the sample audio or the README).
@@ -1286,6 +1291,8 @@ class EcapaClassifier:
         ns["modules"] = dict(modules)
         ns["label_encoder"] = label_encoder
         self.hparams = SimpleNamespace(**ns)
+        # the snapshot's calibration.json (temperature, abstain_below), or None
+        self.calibration: dict[str, Any] | None = None
 
     @property
     def labels(self) -> list[Any]:
@@ -1362,7 +1369,27 @@ def load_from_snapshot(snapshot: str | Path, device: Any = "cpu") -> EcapaClassi
             raise EcapaLoadError(f"pretrainer loadable {name!r} is not one of the modules")
     if label_encoder is None:
         raise EcapaLoadError(f"{HPARAMS_FILE} names no label encoder file")
-    return EcapaClassifier(modules, label_encoder, hparams, device)
+    clf = EcapaClassifier(modules, label_encoder, hparams, device)
+    clf.calibration = read_calibration(snapshot)
+    return clf
+
+
+def read_calibration(snapshot: str | Path) -> dict[str, Any] | None:
+    """The snapshot's calibration.json: a positive ``temperature`` (divides the logits before
+    the softmax) and an optional ``abstain_below`` in [0, 1]. None when there is no file;
+    EcapaLoadError when it is unreadable or out of range."""
+    path = Path(snapshot) / CALIBRATION_FILE
+    if not path.is_file():
+        return None
+    try:
+        cal = json.loads(_read_text(path))
+        temperature = float(cal["temperature"])
+        abstain = float(cal.get("abstain_below", 0.0))
+    except (ValueError, KeyError, TypeError) as e:
+        raise EcapaLoadError(f"{CALIBRATION_FILE}: {type(e).__name__}: {e}") from e
+    if not (temperature > 0 and math.isfinite(temperature)) or not 0.0 <= abstain <= 1.0:
+        raise EcapaLoadError(f"{CALIBRATION_FILE}: temperature {temperature}, abstain_below {abstain}")
+    return {**cal, "temperature": temperature, "abstain_below": abstain}
 
 
 def load_classifier(
