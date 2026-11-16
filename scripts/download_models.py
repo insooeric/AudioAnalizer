@@ -21,6 +21,10 @@ loads it from. `--models-dir` overrides the config's `models_dir`. Layout:
   fp32-shard copies of the weights are never downloaded.
 - The Thai word list (PyThaiNLP's words_th.txt, CC0-1.0, for audioanalizer.text.thai):
   `<models_dir>/lexicons/`.
+- The conversational-laughter detector (jrgillick/laughter-detection, MIT, for
+  audioanalizer.laughter; only when `audio_events.laughter_backend` is `jrgillick`, off by
+  default): its checkpoint from a pinned commit, SHA-256 checked, unpickled
+  with torch's weights_only loader and stored as `<models_dir>/laughter/*.safetensors`.
 
 Whisper used to run on faster-whisper, from `<models_dir>/faster-whisper/`. Nothing reads
 that folder any more: delete it by hand to reclaim its ~3 GB. This script deletes nothing.
@@ -59,6 +63,7 @@ try:
 except ModuleNotFoundError:  # a checkout without `pip install -e .`
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from audioanalizer.config import Config
+from audioanalizer import laughter
 from audioanalizer.text import thai
 
 GROUPS = ("required", "optional", "stage2")
@@ -106,7 +111,7 @@ KNOWN_MODELS: dict[str, tuple[int, str]] = {
         1620, "faster Whisper, slightly worse on non-English; MIT"
     ),
     "BUT-FIT/DiCoW_v3_3": (
-        3400, "speaker-attributed English STT (stt.target_speaker, off by default); CC-BY-4.0"
+        3400, "speaker-attributed English STT for conversation (stt.target_speaker); CC-BY-4.0"
     ),
     "convaiinnovations/laya-multilingual": (680, "text sentiment; Apache-2.0"),
     "Jzuluaga/accent-id-commonaccent_ecapa": (
@@ -255,6 +260,12 @@ def model_specs(cfg: Config) -> list[ModelSpec]:
     ]
     if cfg.audio_events.backend == "ast" and not _is_local(cfg.audio_events.model):
         specs.append(_spec("audio-events", "hf", cfg.audio_events.model, "required", AST_ALLOW_PATTERNS))
+    if cfg.audio_events.laughter_backend == "jrgillick":
+        specs.append(ModelSpec(
+            "laughter", "file", laughter.CHECKPOINT_URL, "required", 10,
+            note=("conversational laughter (audio_events): jrgillick/laughter-detection, MIT; "
+                  "its checkpoint pinned to a commit and stored as safetensors"),
+        ))
     specs += [
         ModelSpec("thai-words", "file", thai.WORDS_URL, "optional", 2,
                   note="Thai word list (PyThaiNLP words_th.txt); CC0-1.0"),
@@ -271,9 +282,20 @@ def hf_repo_dir(models_dir: Path, repo: str) -> Path:
     return models_dir / "hub" / ("models--" + repo.replace("/", "--"))
 
 
+def pinned_file(spec: ModelSpec) -> tuple[Callable[[Path], Path], int, str,
+                                           Callable[[bytes, Path], None] | None]:
+    """A "file" spec's (where it is stored, bytes, SHA-256 of the download, converter: the
+    downloaded bytes -> the stored file; None: stored as downloaded). Read from the
+    modules each time (the tests patch them)."""
+    if spec.repo == laughter.CHECKPOINT_URL:
+        return (laughter.weights_path, laughter.CHECKPOINT_BYTES, laughter.CHECKPOINT_SHA256,
+                laughter.convert_checkpoint)
+    return thai.words_path, thai.WORDS_BYTES, thai.WORDS_SHA256, None
+
+
 def file_path(spec: ModelSpec, models_dir: Path) -> Path:
-    """Where a "file" spec is stored (only the Thai word list so far)."""
-    return thai.words_path(models_dir)
+    """Where a "file" spec is stored."""
+    return pinned_file(spec)[0](models_dir)
 
 
 def allowed(spec: ModelSpec, filename: str) -> bool:
@@ -324,10 +346,13 @@ def _hf_status(spec: ModelSpec, models_dir: Path) -> str:
 
 
 def _file_status(spec: ModelSpec, models_dir: Path) -> str:
-    path = file_path(spec, models_dir)
+    where, nbytes, _sha, convert = pinned_file(spec)
+    path = where(models_dir)
     if not path.is_file():
         return MISSING
-    return CACHED if path.stat().st_size == thai.WORDS_BYTES else INCOMPLETE
+    if convert is not None:  # written whole through a .part file by the converter
+        return CACHED if path.stat().st_size > 0 else INCOMPLETE
+    return CACHED if path.stat().st_size == nbytes else INCOMPLETE
 
 
 def model_status(spec: ModelSpec, models_dir: Path) -> str:
@@ -380,18 +405,24 @@ def _download_hf(spec: ModelSpec, models_dir: Path, token: str | None) -> None:
 
 
 def _download_file(spec: ModelSpec, models_dir: Path, token: str | None) -> None:
-    """Fetch a plain file (the Thai word list, from a pinned GitHub release tag) through a
-    .part file, so an interrupted download never looks complete."""
-    path = file_path(spec, models_dir)
+    """Fetch a pinned file (the Thai word list from a release tag, the laughter detector's
+    checkpoint from a commit), check its size and SHA-256, then store it through a .part
+    file (or have its converter write the stored file), so an interrupted download never
+    looks complete."""
+    where, nbytes, sha256, convert = pinned_file(spec)
+    path = where(models_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_name(path.name + ".part")
     with urllib.request.urlopen(spec.repo, timeout=60) as response:  # a pinned https URL
         data = response.read()
-    if len(data) != thai.WORDS_BYTES:
-        raise RuntimeError(f"expected {thai.WORDS_BYTES} bytes from {spec.repo}, got {len(data)}")
+    if len(data) != nbytes:
+        raise RuntimeError(f"expected {nbytes} bytes from {spec.repo}, got {len(data)}")
     digest = hashlib.sha256(data).hexdigest()
-    if digest != thai.WORDS_SHA256:
-        raise RuntimeError(f"sha256 of {spec.repo} is {digest}, expected {thai.WORDS_SHA256}")
+    if digest != sha256:
+        raise RuntimeError(f"sha256 of {spec.repo} is {digest}, expected {sha256}")
+    if convert is not None:
+        convert(data, path)
+        return
+    part = path.with_name(path.name + ".part")
     part.write_bytes(data)
     os.replace(part, path)
 

@@ -23,7 +23,7 @@ Known cases:
 - pyannote/speaker-diarization-community-1: the card names no training data. Its predecessor's
   segmentation paper (Plaquet & Bredin 2023) used meeting corpora that included CC BY-SA and LDC
   sets.
-- BUT-FIT/DiCoW_v3_3 (CC-BY-4.0 weights; optional stage speaker_stt, off by default): trained on
+- BUT-FIT/DiCoW_v3_3 (CC-BY-4.0 weights; stage speaker_stt, on by default for English conversation): trained on
   AMI, NOTSOFAR-1, LibriMix and synthetic LibriSpeech mixtures; noisy LibriMix uses WHAM! noise,
   which is CC BY-NC.
 
@@ -85,11 +85,12 @@ directory; none are redistributed with this project.
 | openai/whisper-large-v3 | Apache-2.0 | STT tier 3 (everything else) |
 | Qwen/Qwen3-ForcedAligner-0.6B-hf | Apache-2.0 | word timings |
 | pyannote/speaker-diarization-community-1 | CC-BY-4.0 | diarization (gated; attribution in `NOTICE.md`) |
-| BUT-FIT/DiCoW_v3_3 | CC-BY-4.0 | speaker-attributed English STT, optional (`stt.target_speaker`; attribution in `NOTICE.md`) |
+| BUT-FIT/DiCoW_v3_3 | CC-BY-4.0 | speaker-attributed English STT for conversation (`stt.target_speaker`; attribution in `NOTICE.md`) |
 | speechbrain/lang-id-voxlingua107-ecapa | Apache-2.0 | spoken language ID (run by the in-house ECAPA port) |
 | Jzuluaga/accent-id-commonaccent_ecapa | MIT | English accent ID |
 | convaiinnovations/laya-multilingual | Apache-2.0 | text sentiment |
 | MIT/ast-finetuned-audioset-10-10-0.4593 | BSD-3-Clause | audio events: laughter, applause, music ... (`audio_events`; attribution in `NOTICE.md`) |
+| jrgillick/laughter-detection `resnet_with_augmentation` (GitHub, pinned commit) | MIT | conversational laughter (`audio_events.laughter_backend`; attribution in `NOTICE.md`) |
 | Silero VAD (inside the silero-vad package) | MIT | voice activity |
 
 ### Fine-tuned here (`scripts/finetune`, trained on the second PC and on Google Cloud)

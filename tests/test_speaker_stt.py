@@ -227,8 +227,9 @@ def test_stage_without_the_model_warns_and_keeps_the_first_pass(monkeypatch):
     assert [w.code for w in ctx.warnings] == ["TARGET_SPEAKER_UNAVAILABLE"]
 
 
-def test_target_speaker_is_off_by_default():
-    assert Config().stt.target_speaker.backend == "none"
+def test_target_speaker_is_on_by_default_for_english_conversation():
+    ts = Config().stt.target_speaker
+    assert ts.backend == "dicow" and ts.languages == ["en"] and ts.min_changes_per_min == 10.0
 
 
 # --------------------------------------------------------------------------- FDDT

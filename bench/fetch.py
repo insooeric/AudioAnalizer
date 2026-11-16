@@ -3,7 +3,8 @@
     python bench/fetch.py [--data D:\\aa-bench] [--sets librispeech ami fleurs ...]
 
 - ESB test sets (Open ASR Leaderboard): hf-audio/esb-datasets-test-only-sorted parquet
-- FLEURS test for the languages the pipeline routes (google/fleurs)
+- FLEURS test for the languages the pipeline routes (google/fleurs; --fleurs picks others, e.g.
+  ka_ge ta_in gl_es, the out-of-domain set of the Georgian, Tamil and Galician fine-tunes)
 - VoxPopuli test in German, Spanish, French and Italian (facebook/voxpopuli parquet, about
   1 GB each): European Parliament speeches, the non-English sets that are not read text
 - AMI meetings (Mix-Headset wav) and the AMI manual annotations 1.6.2 (University of
@@ -86,12 +87,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--data", type=Path, default=Path(r"D:\aa-bench"))
     ap.add_argument("--sets", nargs="*", default=["esb", "fleurs", "voxpopuli", "ami"])
     ap.add_argument("--esb", nargs="*", default=ESB)
+    ap.add_argument("--fleurs", nargs="*", default=FLEURS)
     args = ap.parse_args(argv)
     os.environ.pop("HF_HUB_OFFLINE", None)
     if "esb" in args.sets:
         fetch_esb(args.data, args.esb)
     if "fleurs" in args.sets:
-        fetch_fleurs(args.data, FLEURS)
+        fetch_fleurs(args.data, args.fleurs)
     if "voxpopuli" in args.sets:
         fetch_voxpopuli(args.data, VOXPOPULI)
     if "ami" in args.sets:

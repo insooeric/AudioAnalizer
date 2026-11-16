@@ -24,7 +24,7 @@ DEFAULT_STAGES = (
     diarization.Diarization(),
     language_id.LanguageId(),
     stt.Stt(),
-    speaker_stt.SpeakerStt(),  # stt.target_speaker: DiCoW per speaker (off by default)
+    speaker_stt.SpeakerStt(),  # stt.target_speaker: DiCoW per speaker (English conversation)
     align.Align(),
     prosody.Prosody(),
     interaction.InteractionStage(),  # flags questions/backchannels used by text_metrics

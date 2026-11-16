@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import runpy
@@ -150,7 +151,8 @@ def test_specs_include_the_models_the_config_routes_to(dm, tmp_path):
     whisper = {k: s.repo for k, s in specs.items() if s.allow_patterns == dm.WHISPER_ALLOW_PATTERNS}
     assert whisper == {"whisper": "openai/whisper-large-v3",
                        "stt-whisper-2": "openai/whisper-large-v3-turbo",
-                       "whisper-ko": "org/whisper-ko"}
+                       "whisper-ko": "org/whisper-ko",
+                       "stt-target-speaker": "BUT-FIT/DiCoW_v3_3"}  # DiCoW is a Whisper too
     assert specs["whisper-ko"].approx_mb is None
     assert specs["stt-whisper-2"].note.endswith("MIT")
 
@@ -162,9 +164,10 @@ def test_specs_include_the_stt_tiers_and_the_aligner(dm, tmp_path):
         "stt-granite": ("ibm-granite/granite-speech-5.0-2b", "required"),
         "stt-qwen3-asr": ("Qwen/Qwen3-ASR-1.7B-hf", "required"),
         "stt-aligner": ("Qwen/Qwen3-ForcedAligner-0.6B-hf", "required"),
+        "stt-target-speaker": ("BUT-FIT/DiCoW_v3_3", "required"),  # on by default
     }
     whisper_only = _specs(dm, _cfg(tmp_path, backend="whisper"))
-    assert not [k for k in whisper_only if k.startswith("stt-")]
+    assert [k for k in whisper_only if k.startswith("stt-")] == ["stt-target-speaker"]
     assert whisper_only["whisper"].repo == "openai/whisper-large-v3"
 
 
@@ -439,8 +442,9 @@ def test_token_saved_by_hf_auth_login_is_still_found(tmp_path, monkeypatch):
 
 def test_target_speaker_model_only_when_on(dm, tmp_path):
     cfg = _cfg(tmp_path)
+    cfg.stt.target_speaker.backend = "none"
     assert "stt-target-speaker" not in _specs(dm, cfg)
-    cfg.stt.target_speaker.backend = "dicow"
+    cfg.stt.target_speaker.backend = "dicow"  # the default
     spec = _specs(dm, cfg)["stt-target-speaker"]
     assert (spec.repo, spec.group, spec.approx_mb) == ("BUT-FIT/DiCoW_v3_3", "required", 3400)
     assert not dm.allowed(spec, "modeling_dicow.py")  # its model code is never fetched
@@ -459,3 +463,45 @@ def test_audio_event_tagger_only_when_on_and_one_copy_of_its_weights(dm, tmp_pat
     assert not dm.allowed(spec, "pytorch_model.bin")
     cfg.audio_events.backend = "none"
     assert "audio-events" not in _specs(dm, cfg)
+
+
+def test_laughter_checkpoint_is_pinned_checked_and_converted(dm, tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    cfg.audio_events.laughter_backend = "jrgillick"  # off by default
+    spec = _specs(dm, cfg)["laughter"]
+    assert (spec.kind, spec.group) == ("file", "required")
+    assert dm.laughter.COMMIT in spec.repo  # a pinned commit, not a branch
+    path = dm.file_path(spec, cfg.models_dir)
+    assert path == dm.laughter.weights_path(cfg.models_dir) and path.suffix == ".safetensors"
+    assert dm.model_status(spec, cfg.models_dir) == dm.MISSING
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(dm.urllib.request, "urlopen", lambda url, timeout: _Resp(b"ckpt"))
+    monkeypatch.setattr(dm.laughter, "CHECKPOINT_BYTES", 4)
+    monkeypatch.setattr(dm.laughter, "CHECKPOINT_SHA256", hashlib.sha256(b"ckpt").hexdigest())
+    seen = []
+
+    def convert(data, dst):
+        seen.append(data)
+        dst.write_bytes(b"safetensors")
+
+    monkeypatch.setattr(dm.laughter, "convert_checkpoint", convert)
+    assert dm.download_models([spec], cfg, token=None) == 0
+    assert seen == [b"ckpt"] and dm.model_status(spec, cfg.models_dir) == dm.CACHED
+    # a download that does not match the pinned hash is refused before conversion
+    path.unlink()
+    monkeypatch.setattr(dm.laughter, "CHECKPOINT_SHA256", "0" * 64)
+    assert dm.download_models([spec], cfg, token=None) != 0
+    assert seen == [b"ckpt"] and not path.exists()
+
+
+def test_laughter_detector_only_when_on(dm, tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg.audio_events.laughter_backend = "none"
+    assert "laughter" not in _specs(dm, cfg)

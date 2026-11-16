@@ -18,8 +18,13 @@ speaker whose conversation turn it fell in, or who ended a turn at most
 events per type for each speaker: laughter or applause in or right after their turns,
 whoever laughed.
 
-The backend ``none``, or a model that cannot be loaded (BACKEND_FALLBACK), leaves
-``audio_events`` null.
+Laughter also comes from a conversational-laughter detector (``laughter_backend``
+``jrgillick``, audioanalizer.laughter): AST misses one person's short chuckle among others'
+speech, which is most of a meeting's laughter. Its runs over ``laughter_threshold`` join
+AST's laughter events (``merge_gap_sec``); either model alone still gives laughter.
+
+Both backends ``none``, or no model that loads (BACKEND_FALLBACK), leave ``audio_events``
+null.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
+from audioanalizer import laughter
 from audioanalizer.config import AudioEventsConfig
 from audioanalizer.pipeline.base import Context, DiarSegment, Turn
 from audioanalizer.schema import output as S
@@ -79,27 +85,53 @@ class AudioEventsStage:
     def __init__(self) -> None:
         self._tagger: AstTagger | None = None
         self._key: tuple[str, str] | None = None
+        self._laughter = None
+        self._laughter_device: str | None = None
 
     def __call__(self, ctx: Context) -> None:
         cfg = ctx.config.audio_events
         ctx.audio_events = None
-        if cfg.backend == "none" or ctx.audio is None or not len(ctx.audio):
+        use_ast, use_laughter = cfg.backend == "ast", cfg.laughter_backend == "jrgillick"
+        if not (use_ast or use_laughter) or ctx.audio is None or not len(ctx.audio):
             return
-        try:
-            tagger = self._load(ctx, cfg)
-        except _LOAD_ERRORS as exc:
-            ctx.warn("BACKEND_FALLBACK", f"audio_events: model {cfg.model!r} unavailable "
-                                         f"({type(exc).__name__}: {exc}); no audio events")
-            return
-        names, columns, unknown = type_columns(tagger.labels, cfg.types)
-        if unknown:
-            ctx.warn("AUDIO_EVENTS_UNKNOWN_CLASS", "audio_events: not classes of the model: "
-                     + ", ".join(sorted(unknown)))
+        tagger = detector = None
+        if use_ast:
+            try:
+                tagger = self._load(ctx, cfg)
+            except _LOAD_ERRORS as exc:
+                ctx.warn("BACKEND_FALLBACK", f"audio_events: model {cfg.model!r} unavailable "
+                                             f"({type(exc).__name__}: {exc}); no AST events")
+        if use_laughter:
+            try:
+                detector = self._load_laughter(ctx)
+            except _LOAD_ERRORS as exc:
+                ctx.warn("BACKEND_FALLBACK", "audio_events: laughter detector unavailable "
+                                             f"({type(exc).__name__}: {exc}); laughter from AST alone")
+        names: list[str] = []
+        columns: list[list[int]] = []
+        if tagger is not None:
+            names, columns, unknown = type_columns(tagger.labels, cfg.types)
+            if unknown:
+                ctx.warn("AUDIO_EVENTS_UNKNOWN_CLASS", "audio_events: not classes of the model: "
+                         + ", ".join(sorted(unknown)))
+            if names:
+                ctx.pipeline_info.audio_events = S.ModelInfo(name="ast", model=cfg.model,
+                                                             dtype=_dtype_name(tagger))
+        extra: dict[str, list[tuple[float, float, float]]] = {}
+        if detector is not None:
+            probs, times = detector.probabilities(ctx.audio, ctx.sample_rate, cfg.laughter_stride,
+                                                  speech_ref_db=cfg.laughter_speech_ref_db)
+            dur = ctx.duration_sec
+            extra["laughter"] = [(s, min(e, dur), c) for s, e, c in laughter.instances(
+                probs, times, cfg.laughter_threshold, cfg.laughter_min_sec) if s < dur]
+            ctx.pipeline_info.laughter = S.ModelInfo(
+                name="jrgillick-laughter", model=laughter.MODEL_ID,
+                dtype="float16" if str(detector.device).startswith("cuda") else "float32")
+            if "laughter" not in names:
+                names.append("laughter")
         if not names:
             return
-        ctx.pipeline_info.audio_events = S.ModelInfo(name="ast", model=cfg.model,
-                                                     dtype=_dtype_name(tagger))
-        ctx.audio_events = detect(ctx, cfg, tagger, names, columns)
+        ctx.audio_events = detect(ctx, cfg, tagger, names, columns, extra)
         _count_in_turns(ctx, ctx.audio_events, names)
 
     def _load(self, ctx: Context, cfg: AudioEventsConfig) -> AstTagger:
@@ -110,6 +142,13 @@ class AudioEventsStage:
                                           offline=ctx.config.offline)
             self._key = key
         return self._tagger
+
+    def _load_laughter(self, ctx: Context):
+        if self._laughter is None or self._laughter_device != ctx.device:
+            self._laughter = laughter.LaughterDetector.load(
+                laughter.weights_path(ctx.config.models_dir), device=ctx.device)
+            self._laughter_device = ctx.device
+        return self._laughter
 
 
 def _dtype_name(tagger) -> str | None:
@@ -189,26 +228,49 @@ def turn_speaker(start: float, turns: Sequence[Turn], response_window_sec: float
     return max(before, key=lambda t: t.end_sec).speaker_id if before else None
 
 
+def join_spans(spans: Sequence[tuple[float, float, float]], merge_gap_sec: float
+               ) -> list[tuple[float, float, float]]:
+    """(start, end, confidence) spans of one type, overlapping or at most merge_gap_sec
+    apart joined (the highest confidence kept)."""
+    out: list[tuple[float, float, float]] = []
+    for s, e, c in sorted(spans):
+        if out and s - out[-1][1] <= merge_gap_sec + _EPS:
+            ps, pe, pc = out[-1]
+            out[-1] = (ps, max(pe, e), max(pc, c))
+        else:
+            out.append((s, e, c))
+    return out
+
+
 def detect(ctx: Context, cfg: AudioEventsConfig, tagger, names: list[str],
-           columns: list[list[int]]) -> S.AudioEvents:
+           columns: list[list[int]],
+           extra: dict[str, list[tuple[float, float, float]]] | None = None) -> S.AudioEvents:
+    """Events of `names`: the tagger's (types names[:len(columns)], scored on its windows)
+    and the spans of `extra` (per type: the laughter detector's), joined per type."""
     assert ctx.audio is not None
     sr, dur = ctx.sample_rate, ctx.duration_sec
-    n_cells, per_window, n_windows = grid(dur, cfg.window_sec, cfg.hop_sec)
-    win = round(cfg.window_sec * sr)
-    scores = np.zeros((n_windows, len(names)), dtype=np.float32)
-    for b0 in range(0, n_windows, cfg.batch_size):
-        ks = range(b0, min(n_windows, b0 + cfg.batch_size))
-        clips = [ctx.audio[round(k * cfg.hop_sec * sr):][:win] for k in ks]
-        probs = np.asarray(tagger.probabilities(clips, sr), dtype=np.float32)
-        for t, cols in enumerate(columns):
-            scores[b0:b0 + len(clips), t] = probs[:, cols].max(axis=1)
-    cells = cell_scores(scores, n_cells, per_window)
+    spans: dict[str, list[tuple[float, float, float]]] = {n: [] for n in names}
+    if tagger is not None and columns:
+        n_cells, per_window, n_windows = grid(dur, cfg.window_sec, cfg.hop_sec)
+        win = round(cfg.window_sec * sr)
+        scores = np.zeros((n_windows, len(columns)), dtype=np.float32)
+        for b0 in range(0, n_windows, cfg.batch_size):
+            ks = range(b0, min(n_windows, b0 + cfg.batch_size))
+            clips = [ctx.audio[round(k * cfg.hop_sec * sr):][:win] for k in ks]
+            probs = np.asarray(tagger.probabilities(clips, sr), dtype=np.float32)
+            for t, cols in enumerate(columns):
+                scores[b0:b0 + len(clips), t] = probs[:, cols].max(axis=1)
+        cells = cell_scores(scores, n_cells, per_window)
+        for t, name in enumerate(names[:len(columns)]):
+            threshold = cfg.thresholds.get(name, cfg.threshold)
+            spans[name] += events_from_cells(cells[:, t], threshold, cfg.hop_sec, dur,
+                                             cfg.merge_gap_sec)
+    for name, more in (extra or {}).items():
+        spans.setdefault(name, []).extend(more)
 
     events: list[S.AudioEvent] = []
-    for t, name in enumerate(names):
-        threshold = cfg.thresholds.get(name, cfg.threshold)
-        for s, e, conf in events_from_cells(cells[:, t], threshold, cfg.hop_sec, dur,
-                                            cfg.merge_gap_sec):
+    for name in names:
+        for s, e, conf in join_spans(spans[name], cfg.merge_gap_sec):
             events.append(S.AudioEvent(
                 type=name, start_sec=round(s, 3), end_sec=round(e, 3), confidence=round(conf, 4),
                 speakers_active=speakers_active(s, e, ctx.diar_segments),

@@ -14,6 +14,12 @@ Output folder: utts.tsv (path, ref, hyp, units, sub, del, ins), summary.json (er
 Compare two outputs on the same clips (paired bootstrap of the difference):
 
     python scripts/finetune/whisper_eval.py --compare D:/aa-train/eval/ka-base D:/aa-train/eval/ka-r32
+
+Score an output again from its stored ref / hyp with the current scoring units (after a scoring
+change; no decoding). The old counts stay in utts.before_rescore.tsv and summary["before_rescore"];
+rescored.json says what changed:
+
+    python scripts/finetune/whisper_eval.py --rescore D:/aa-train/eval/ta-base
 """
 
 from __future__ import annotations
@@ -24,8 +30,6 @@ import json
 import sys
 import time
 from pathlib import Path
-
-import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -50,9 +54,55 @@ def compare(a: Path, b: Path) -> None:
     (b / f"compare_vs_{a.name}.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
 
 
+def write_utts(path: Path, rows: list[dict]) -> None:
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]), delimiter="\t", quoting=csv.QUOTE_NONE,
+                           escapechar="\\")
+        w.writeheader()
+        for row in rows:
+            row = {k: (str(v).replace("\t", " ").replace("\n", " ") if isinstance(v, str) else v)
+                   for k, v in row.items()}
+            w.writerow(row)
+
+
+def rescore(out: Path, models_dir: Path) -> dict:
+    """out's utts.tsv and summary.json scored again from the stored ref / hyp (see the module doc)."""
+    from audioanalizer.evaluation.metrics import Errors, bootstrap_rate_ci, word_errors
+    from audioanalizer.evaluation.text import english_normalizer, scoring_units
+
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    lang = summary["whisper_lang"]
+    eng = english_normalizer(models_dir) if lang == "en" else None
+    with open(out / "utts.tsv", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter="\t", quoting=csv.QUOTE_NONE, escapechar="\\"))
+    errs, changed = [], 0
+    for r in rows:
+        e = word_errors(scoring_units(r["ref"], lang, eng), scoring_units(r["hyp"], lang, eng))
+        new = {"units": e.ref, "sub": e.sub, "del": e.dele, "ins": e.ins}
+        changed += any(int(r[k]) != v for k, v in new.items())
+        r.update(new)
+        errs.append(e)
+    keys = ("rate", "ci95", "sub", "del", "ins", "ref_units")
+    before = summary.get("before_rescore") or {k: summary[k] for k in keys}
+    if not (out / "utts.before_rescore.tsv").exists():
+        (out / "utts.tsv").replace(out / "utts.before_rescore.tsv")
+    write_utts(out / "utts.tsv", rows)
+    tot = Errors.sum(errs)
+    lo, hi = bootstrap_rate_ci(errs)
+    summary.update({"rate": round(tot.rate, 4), "ci95": [round(lo, 4), round(hi, 4)], "sub": tot.sub,
+                    "del": tot.dele, "ins": tot.ins, "ref_units": tot.ref, "before_rescore": before})
+    (out / "summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
+    report = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "clips": len(rows), "clips_changed": changed,
+              "before": before, "after": {k: summary[k] for k in keys}}
+    (out / "rescored.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
+    print(json.dumps(report, indent=1))
+    return report
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("BASE_OUT", "NEW_OUT"))
+    ap.add_argument("--rescore", type=Path, metavar="OUT")
     ap.add_argument("--data", type=Path)
     ap.add_argument("--split", default="test")
     ap.add_argument("--out", type=Path)
@@ -66,8 +116,11 @@ def main() -> None:
     if args.compare:
         compare(*args.compare)
         return
+    if args.rescore:
+        rescore(args.rescore, args.models_dir)
+        return
     if not (args.data and args.out):
-        ap.error("--data and --out are needed (or --compare)")
+        ap.error("--data and --out are needed (or --compare, --rescore)")
 
     from whisper_lora import decode_mp3, read_manifest, whisper_lang
 
@@ -110,14 +163,7 @@ def main() -> None:
         if (i + 1) % 50 == 0:
             print(f"{time.strftime('%H:%M:%S')} {i + 1}/{len(recs)} running rate {Errors.sum(errs).rate:.4f}", flush=True)
     dec_s = time.time() - t1
-    with open(args.out / "utts.tsv", "w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]), delimiter="\t", quoting=csv.QUOTE_NONE,
-                           escapechar="\\")
-        w.writeheader()
-        for row in rows:
-            row = {k: (str(v).replace("\t", " ").replace("\n", " ") if isinstance(v, str) else v)
-                   for k, v in row.items()}
-            w.writerow(row)
+    write_utts(args.out / "utts.tsv", rows)
     tot = Errors.sum(errs)
     lo, hi = bootstrap_rate_ci(errs)
     unit = "cer" if lang in {"ja", "zh", "ko", "th", "yue", "lo", "my", "km"} else "wer"

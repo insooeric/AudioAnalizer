@@ -79,7 +79,8 @@ class PipelineInfo(_Model):
     accent_models: list[ModelInfo] = Field(default_factory=list)  # every one, with its languages
     prosody: ModelInfo | None = None
     emotion: ModelInfo | None = None
-    audio_events: ModelInfo | None = None
+    audio_events: ModelInfo | None = None  # the AudioSet tagger (AST)
+    laughter: ModelInfo | None = None  # the conversational-laughter detector of audio_events
 
 
 class AnalysisInfo(_Model):

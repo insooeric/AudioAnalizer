@@ -16,8 +16,8 @@ downloaded by the user from the gated repository and are not redistributed here.
 target-speaker speech recognition, by Brno University of Technology, Speech@FIT (Alexander
 Polok and co-authors), <https://huggingface.co/BUT-FIT/DiCoW_v3_3>, licensed under the
 Creative Commons Attribution 4.0 International License (CC-BY-4.0),
-<https://creativecommons.org/licenses/by/4.0/>. Optional (`stt.target_speaker`, off by
-default); used unmodified, loaded as a plain Whisper model plus its FDDT weights, downloaded
+<https://creativecommons.org/licenses/by/4.0/>. Used by default for English conversation
+(`stt.target_speaker`); used unmodified, loaded as a plain Whisper model plus its FDDT weights, downloaded
 by the user and not redistributed here.
 
 **MIT/ast-finetuned-audioset-10-10-0.4593** — Audio Spectrogram Transformer fine-tuned
@@ -25,6 +25,15 @@ on AudioSet, by Yuan Gong, Yu-An Chung and James Glass (MIT Computer Science and
 Artificial Intelligence Laboratory), <https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593>,
 <https://github.com/YuanGongND/ast>, licensed under the BSD 3-Clause License. Used
 unmodified for the audio events (`audio_events`); downloaded by the user and not
+redistributed here.
+
+**jrgillick/laughter-detection** — the `resnet_with_augmentation` laughter detector by
+Jon Gillick, Wesley Deng, Kimiko Ryokai and David Bamman ("Robust Laughter Detection in
+Noisy Environments", Interspeech 2021), <https://github.com/jrgillick/laughter-detection>,
+Copyright (c) 2018 jrgillick, licensed under the MIT License; its weights were trained on
+the Switchboard corpus. `src/audioanalizer/laughter.py` re-implements its network
+(`ResNetBigger`), feature extraction and smoothing for inference; the checkpoint is
+downloaded by the user from a pinned commit, converted to safetensors unchanged, and not
 redistributed here.
 
 The other weights (IBM Granite Speech 5.0 2B, Qwen3-ASR 1.7B, Qwen3 forced aligner 0.6B,

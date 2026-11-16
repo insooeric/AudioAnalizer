@@ -113,6 +113,12 @@ def test_basic_normalize_drops_punctuation_and_brackets_keeps_letters():
     assert basic_normalize("ＡＢＣ　ｄｅｆ") == "abc def"
 
 
+def test_basic_normalize_keeps_combining_marks_in_the_word():
+    # x + combining tilde has no precomposed form: the mark stays on its letter, one word
+    assert basic_normalize("ax\u0303a") == "ax\u0303a"
+    assert basic_normalize("தமிழ் நாடு") == "தமிழ் நாடு"
+
+
 @pytest.mark.parametrize(
     ("text", "lang", "units"),
     [
@@ -120,6 +126,11 @@ def test_basic_normalize_drops_punctuation_and_brackets_keeps_letters():
         ("안녕 하세요!", "ko", list("안녕하세요")),
         ("Bonjour, le monde !", "fr", ["bonjour", "le", "monde"]),
         ("Hello, World.", "en", ["hello", "world"]),
+        # vowel signs and viramas are combining marks: they stay in their word
+        ("பகைவனுடைய இயல்புகள் யாவை?", "ta", ["பகைவனுடைய", "இயல்புகள்", "யாவை"]),
+        ("हिन्दी भाषा।", "hi", ["हिन्दी", "भाषा"]),
+        ("ภาษาไทย", "th", list("ภาษาไทย")),
+        ("e\u0301te\u0301", "fr", ["\u00e9t\u00e9"]),  # decomposed accents: NFKC composes them
     ],
 )
 def test_scoring_units_by_language(text, lang, units):

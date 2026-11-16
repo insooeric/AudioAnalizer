@@ -13,7 +13,8 @@ Example: `analysis_output.example.json`. JSON Schema: `analysis_output.schema.js
 Changes in 0.5.0 (sounds other than speech): new `audio_events` (laughter, applause,
 cheering, music, coughs, crying and phone rings with their times, the diarized speakers
 active during each and whose turn it fell in; `null` when not computed),
-`speakers[].interaction.events_in_turns` and `analysis.pipeline.audio_events`. See
+`speakers[].interaction.events_in_turns`, `analysis.pipeline.audio_events` (the AudioSet
+tagger) and `analysis.pipeline.laughter` (the conversational-laughter detector). See
 "Audio events".
 
 Changes in 0.4.0 (accent-aware affect, fine-tuned STT): new `speakers[].affect.group_relative`
@@ -91,7 +92,8 @@ is nullable (words timed by the forced aligner have no score).
   | `audio_quality.stereo_correlation` | the file is mono, or one channel is digital silence |
   | `voice.*`, `affect.*` | too few of the speaker's own non-overlapped voiced frames (f0 statistics, intensity, voice quality: under 0.5 s voiced, intensity then taking all the speaker's non-silent frames; jitter / shimmer: under 10 period pairs) |
   | `transcript.segments[].avg_logprob`, `no_speech_prob` | the STT backend does not expose them: Granite / Qwen3-ASR never give `no_speech_prob` (only Whisper does) |
-  | `audio_events` | `audio_events.backend` is `none`, or its model is missing (warning `BACKEND_FALLBACK`) |
+  | `audio_events` | `audio_events.backend` and `laughter_backend` are both `none`, or neither model loads (warning `BACKEND_FALLBACK`) |
+  | `analysis.pipeline.audio_events` / `laughter` | that model is off or did not load (the other may still give events) |
   | `interaction.events_in_turns` | no audio events, or no conversation turns were built |
   | `audio_events.events[].turn_speaker_id` | the event is in nobody's turn and not within `audio_events.response_window_sec` after one |
   | `transcript.segments[].speaker_id` (`"SPK_UNK"`, never `null`; not in `speakers[]`) | alignment could not decide (warnings `ALIGN_SPEAKER_AMBIGUOUS`, `ALIGN_UNASSIGNED`) |
@@ -122,7 +124,7 @@ is nullable (words timed by the forced aligner have no score).
 | `speakers[]` | Everything about one speaker: voice, delivery, interaction, content, affect | all of the above |
 | `transcript` | Speaker-attributed, word-timed text with STT confidences | Granite Speech / Qwen3-ASR / Whisper (routed per piece of speech) + forced aligner + alignment |
 | `timeline` | Fixed-resolution arrays for plotting / windowed analysis | all |
-| `audio_events` | Laughter, applause, music and other sounds that are not speech, with their times | AST (AudioSet) + diarization + turns |
+| `audio_events` | Laughter, applause, music and other sounds that are not speech, with their times | AST (AudioSet) + a laughter detector + diarization + turns |
 
 ## Video input
 
@@ -585,7 +587,7 @@ picks its STT model by language; there is no file-level language and no sticky f
 - `transcript.segments[].stt_model` names the model of each segment;
   `analysis.pipeline.stt_models` lists every model used with its languages, and
   `analysis.pipeline.stt` is the one that transcribed the most speech.
-- Speaker-attributed STT (`stt.target_speaker.backend: dicow`, off by default; stage
+- Speaker-attributed STT (`stt.target_speaker.backend: dicow`, the default; stage
   `speaker_stt`, after `stt`): for multi-speaker English conversation (at least
   `min_speakers` diarized speakers who change at least `min_changes_per_min` times a minute,
   `min_language_share` of the first-pass words in `languages`) DiCoW
@@ -713,6 +715,22 @@ BSD-3-Clause weights, 527 classes). Each reported type is a set of AudioSet clas
   else `threshold`), joined across gaps of at most `merge_gap_sec`. `confidence` is its
   highest cell score. `count_by_type` and `total_sec_by_type` cover every type the model
   has a class for, zeros included.
+- Laughter can also come from a conversational-laughter detector (`laughter_backend`
+  `jrgillick`, off by default: jrgillick/laughter-detection's `resnet_with_augmentation`, MIT, trained on
+  Switchboard telephone conversations). AudioSet's laughter is mostly laughter that fills
+  a clip; a meeting's is mostly one person's short chuckle among others' speech, which AST
+  scores near zero. The detector scores 1 s windows of an 8 kHz mel spectrogram every
+  `laughter_stride` frames (186 ms at 8), its track is low-passed at 0.215 Hz, and a run
+  over `laughter_threshold` (0.3) longer than `laughter_min_sec` (0.2 s) is a laugh; its
+  `confidence` is the run's highest smoothed probability. Its laughs and AST's are joined
+  (overlapping or at most `merge_gap_sec` apart). On AMI's four test meetings (274
+  annotated laughs) it finds half at precision 0.64, where AST finds a fifth at its best
+  threshold. It is off by default because on speeches it hears laughter in speech: 232
+  laughs an hour on parliament speeches (VoxPopuli) that hold none, where AST reports none,
+  and about 210 an hour on podcasts (GigaSpeech) and earnings calls (Earnings-22); on
+  ICSI's meetings, held out, its F1 is 0.21. Setting its dB reference from the speech level
+  instead of the file's peak (`laughter_speech_ref_db`) does not remove those false laughs.
+  Either model alone still reports laughter.
 - `speakers_active`: the diarized speakers during the event, most overlap first. A laugh
   is often diarized as its laugher's speech; a listener's laugh may not be diarized at all.
 - `turn_speaker_id`: whose conversation turn the event's start fell in (the latest such

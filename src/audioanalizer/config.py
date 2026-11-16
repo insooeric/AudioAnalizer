@@ -85,10 +85,13 @@ class TargetSpeakerConfig(_Cfg):
     # Speaker-attributed transcription of multi-speaker speech (stage speaker_stt, after stt):
     # DiCoW (BUT-FIT/DiCoW_v3_3, CC-BY-4.0 weights: Whisper large-v3-turbo conditioned on the
     # diarization) writes each diarized speaker's words, overlapped speech included, in place
-    # of the first-pass transcript, which lends them its casing and punctuation. On four AMI
-    # meetings: speaker-attributed WER (cpWER) 33.8 -> 20.7 % (bench/RESULTS.md). none: the
-    # first-pass transcript, each word given the speaker diarized under it (stage align).
-    backend: Literal["dicow", "none"] = "none"
+    # of the first-pass transcript, which lends them its casing and punctuation. With the gate
+    # below, on four AMI test meetings speaker-attributed WER (cpWER) 30.9 -> 20.9 % and WER
+    # 24.9 -> 24.6 %; on four ICSI meetings (held out) cpWER 24.9 -> 20.1 %, WER 19.9 -> 19.2 %;
+    # speeches (VoxPopuli) gated out, unchanged (bench/RESULTS.md, "Speaker-attributed STT").
+    # On by default since 2026-11-16. none: the first-pass transcript, each word given the
+    # speaker diarized under it (stage align).
+    backend: Literal["dicow", "none"] = "dicow"
     model: str = "BUT-FIT/DiCoW_v3_3"  # HF repo id or local folder
     # It runs when the first pass wrote at least `min_language_share` of its words in these
     # languages and diarization found at least `min_speakers` speakers. DiCoW was trained
@@ -101,7 +104,9 @@ class TargetSpeakerConfig(_Cfg):
     # meetings change speaker 14-24 times a minute (median turn 0.6-0.9 s), where DiCoW was
     # better on every meeting; synthetic sessions of VoxPopuli speeches 3-7 times (median
     # turn 3-16 s), where its words were worse than the first pass's (WER 6.1 -> 10.2 % on
-    # the clean ones). 0: whenever the other conditions hold.
+    # the clean ones). Set before ICSI was run and kept: ICSI's Bro021 (7.9) and Bns001 (4.7)
+    # fall under it, though DiCoW's cpWER was better there too (its WER on Bns001 0.1 worse).
+    # 0: whenever the other conditions hold.
     min_changes_per_min: float = Field(10.0, ge=0)
     # Per speaker, its diarized speech is decoded in windows of at most `max_window_sec`
     # (Whisper's 30 s): segments less than `merge_gap_sec` apart share a window, `pad_sec`
@@ -385,6 +390,26 @@ class AudioEventsConfig(_Cfg):
     # speakers[].interaction.events_in_turns: an event in a speaker's turn or starting
     # within this long after it ends
     response_window_sec: float = Field(2.0, ge=0)
+    # Laughter also from a conversational-laughter detector (audioanalizer.laughter:
+    # jrgillick/laughter-detection, MIT, trained on Switchboard), its events joined with
+    # AST's laughter: AST misses a person's short chuckle among others' speech. On AMI's
+    # four test meetings (274 laughs) at threshold 0.3: precision 0.64, recall 0.52 (AST
+    # at its best 0.93 / 0.20). Off by default: on parliament speeches (VoxPopuli) it
+    # reports 232 laughs an hour where there are none (AST: 0), on podcasts (GigaSpeech)
+    # 208 and on earnings calls 216, and on ICSI's meetings (held out) its F1 is 0.21.
+    # none: AST alone.
+    laughter_backend: Literal["jrgillick", "none"] = "none"
+    laughter_threshold: float = Field(0.3, gt=0, lt=1)
+    laughter_min_sec: float = Field(0.2, ge=0)
+    # its 1 s windows every `laughter_stride` frames of 23 ms: 8 (186 ms) scores as 1 does
+    # on AMI at an eighth of the cost
+    laughter_stride: int = Field(8, ge=1, le=44)
+    # its dB reference: None, the file's loudest mel bin (the original: speech in normalised
+    # audio then sits close to it and reads as laughter); a number, that many dB over the
+    # 99th percentile of the mel power (audioanalizer.laughter.features). Tried against
+    # those false laughs, it does not remove them: at 35-60 dB VoxPopuli still gets 238-289
+    # an hour and AMI's F1 drops to 0.51-0.55 (laugh-cal-0116a, 2026-11-16)
+    laughter_speech_ref_db: float | None = None
 
     @model_validator(mode="after")
     def _hop_in_window(self) -> AudioEventsConfig:
@@ -469,6 +494,7 @@ class Config(_Cfg):
         cfg.text.sentiment_backend = "none"
         cfg.text.accent_backend = "none"
         cfg.audio_events.backend = "none"
+        cfg.audio_events.laughter_backend = "none"
         return cfg
 
     def apply_env(self) -> None:

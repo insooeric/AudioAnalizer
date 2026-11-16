@@ -2375,6 +2375,17 @@
             }
           ],
           "default": null
+        },
+        "laughter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "title": "PipelineInfo",

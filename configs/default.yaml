@@ -9,6 +9,8 @@ stt:
   model: openai/whisper-large-v3 # the Whisper tier (transformers)
   keywords: []                   # names / jargon to bias recognition towards
   per_language_models: {}        # e.g. { "sw": "<a Whisper fine-tune repo or folder>" }
+  target_speaker:
+    backend: dicow               # DiCoW per diarized speaker, English conversation (CC-BY-4.0)
 
 diarization:
   backend: pyannote
@@ -27,3 +29,4 @@ text:
 
 audio_events:
   backend: ast                   # laughter, applause, music ...: AudioSet tagger (BSD-3-Clause)
+  laughter_backend: none         # jrgillick: conversational laughter (MIT); off: false laughs on speeches

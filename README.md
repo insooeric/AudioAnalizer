@@ -61,8 +61,14 @@ one stretch of it (it skips whole sentences inside its 30 s window), the chunk i
 again in shorter parts. Words from Granite / Qwen3-ASR
 are timed by the Qwen3 forced aligner, and so are Whisper's in the aligner's 11 languages
 (Whisper's own word starts run early). Details: "STT routing" in `schema/SCHEMA.md`.
+In English conversation (diarized speakers taking turns at least 10 times a minute, as in
+meetings; not speeches) `speaker_stt` then transcribes each speaker on its own with DiCoW,
+overlapped speech included, and its words replace the first pass's: on held-out ICSI
+meetings speaker-attributed WER 24.9 -> 20.1 %.
 `audio_events` finds laughter, applause, cheering, music, coughs, crying and phone rings
-(an AudioSet tagger on 10 s windows every 2 s), each with the speakers active during it and
+(an AudioSet tagger on 10 s windows every 2 s; optionally laughter also from a
+conversational-laughter detector, which finds a meeting's short chuckles but hears laughter in
+speeches, so it is off by default), each with the speakers active during it and
 whose turn it fell in; `speakers[].interaction.events_in_turns` counts the reactions to a
 speaker's turns ("Audio events" in `schema/SCHEMA.md`). `assemble` turns the context into
 `AnalysisOutput` (see `schema/output.py`). Every model backend is loaded lazily and
@@ -128,6 +134,9 @@ Voice quality (jitter, shimmer, HNR, formants) is computed in-house: praat-parse
 - STT tiers: `ibm-granite/granite-speech-5.0-2b` (~5.1 GB), `Qwen/Qwen3-ASR-1.7B-hf`
   (~4.1 GB), `Qwen/Qwen3-ForcedAligner-0.6B-hf` (~1.9 GB) and `openai/whisper-large-v3`
   (~3.1 GB: only the fp16 safetensors are fetched), all Apache-2.0, all on transformers.
+- Speaker-attributed English STT: `BUT-FIT/DiCoW_v3_3` (~3.4 GB, CC-BY-4.0, attribution in
+  `NOTICE.md`), Whisper large-v3-turbo conditioned on the diarization; its model code is
+  never fetched.
   The `qwen-asr` package is not used (it pins transformers 4.57 and pulls soynlp, LGPL /
   GPL), nor faster-whisper (PyAV bundles a GPL FFmpeg build). Laya's multilingual
   weights are about 650 MB.
@@ -135,7 +144,10 @@ Voice quality (jitter, shimmer, HNR, formants) is computed in-house: praat-parse
   deleted by hand; so can `<models_dir>/speechbrain/` (ECAPA now reads the HF cache).
 - The Thai word list (1.5 MB, CC0) is an optional item of its own.
 - Audio events use `MIT/ast-finetuned-audioset-10-10-0.4593` (BSD-3-Clause, ~350 MB; only
-  the safetensors copy of its weights is fetched).
+  the safetensors copy of its weights is fetched) and, when `audio_events.laughter_backend`
+  is `jrgillick` (off by default), the checkpoint of
+  jrgillick/laughter-detection (MIT, ~10 MB), fetched from a pinned commit, checked against
+  its SHA-256, unpickled with torch's weights-only loader and stored as safetensors.
 
 At runtime `offline: true` (default) sets `HF_HUB_OFFLINE=1` and points every cache
 (Hugging Face, pyannote) at the models dir, and pyannote telemetry is switched off, so

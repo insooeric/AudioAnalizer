@@ -142,3 +142,65 @@ def test_off_or_without_the_model_the_section_is_null(monkeypatch, backend):
 def test_hop_longer_than_the_window_is_rejected():
     with pytest.raises(ValueError, match="hop_sec"):
         Config.model_validate({"audio_events": {"window_sec": 2.0, "hop_sec": 3.0}})
+
+
+class _FakeLaughter:
+    """A laughter detector whose probability is 0.9 wherever the audio holds the laughter
+    marker (0.5) and 0.02 elsewhere, one value per window centre."""
+
+    device = "cpu"
+
+    def __init__(self, step=0.186):
+        self.step = step
+        self.calls = []
+
+    def probabilities(self, audio, sample_rate, stride, speech_ref_db=None):
+        self.calls.append(stride)
+        times = np.arange(0.51, len(audio) / sample_rate, self.step)
+        probs = np.array([0.9 if np.any(np.isclose(audio[max(0, round((t - 0.1) * sample_rate)):
+                                                         round((t + 0.1) * sample_rate)], 0.5))
+                          else 0.02 for t in times])
+        return probs, times
+
+
+def test_the_laughter_detector_finds_what_ast_misses_and_both_join():
+    # a chuckle at 20.5-21.5 s that AST does not score (its fake sees no marker in the clips
+    # here: AST is off for laughter), and AST's applause; then both models on one laugh
+    diar = [("A", 0.0, 30.0), ("B", 31.0, 60.0)]
+    ctx = _ctx(60, marks=[(0.5, 20.5, 21.5), (0.25, 58.0, 59.0)], diar=diar)
+    ctx.config.audio_events.laughter_backend = "jrgillick"
+    InteractionStage()(ctx)
+    stage = _stage(_FakeTagger())
+    fake = _FakeLaughter()
+    stage._laughter, stage._laughter_device = fake, ctx.device
+    stage(ctx)
+    ev = ctx.audio_events
+    laughs = [e for e in ev.events if e.type == "laughter"]
+    # AST's laugh (20-22 s) and the detector's (about 20.3-21.7 s, smoothed) are one event
+    assert len(laughs) == 1
+    assert 19.0 < laughs[0].start_sec <= 20.0 and laughs[0].end_sec >= 21.5
+    assert laughs[0].turn_speaker_id == "A"
+    assert fake.calls == [8]  # laughter_stride
+    assert ctx.pipeline_info.laughter.name == "jrgillick-laughter"
+    assert ev.count_by_type["laughter"] == 1 and ev.count_by_type["applause"] == 1
+
+
+def test_laughter_alone_when_ast_cannot_load(monkeypatch):
+    monkeypatch.setattr(A.AstTagger, "load", classmethod(lambda cls, *a, **k: (_ for _ in ()).throw(OSError("x"))))
+    ctx = _ctx(30, marks=[(0.5, 10.0, 11.0)], diar=[("A", 0.0, 30.0)])
+    ctx.config.audio_events.laughter_backend = "jrgillick"
+    stage = A.AudioEventsStage()
+    stage._laughter, stage._laughter_device = _FakeLaughter(), ctx.device
+    stage(ctx)
+    ev = ctx.audio_events
+    assert ev.count_by_type == {"laughter": 1}
+    (laugh,) = ev.events
+    assert 9.5 < laugh.start_sec < 10.5 and 10.5 < laugh.end_sec < 11.5
+    assert ctx.pipeline_info.audio_events is None
+    assert "BACKEND_FALLBACK" in {w.code for w in ctx.warnings}
+
+
+def test_join_spans_merges_overlaps_and_short_gaps():
+    spans = [(5.0, 6.0, 0.4), (0.0, 2.0, 0.9), (1.5, 3.0, 0.5), (8.5, 9.0, 0.6)]
+    assert A.join_spans(spans, 2.0) == [(0.0, 6.0, 0.9), (8.5, 9.0, 0.6)]  # 3.0 -> 5.0: 2 s
+    assert A.join_spans(spans, 0.0) == [(0.0, 3.0, 0.9), (5.0, 6.0, 0.4), (8.5, 9.0, 0.6)]

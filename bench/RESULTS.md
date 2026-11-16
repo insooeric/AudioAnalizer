@@ -1259,6 +1259,46 @@ same story (segments c0.25: miss 0.145, confusion 0.018, false alarm 0.006): who
 is rarely wrong, overlapped second voices are missed. No Scribe number on these meetings
 has been published; `run_scribe.py meeting:ES2004a` gives one with a key.
 
+## Speaker-attributed STT: DiCoW per diarized speaker (on by default since 2026-11-16)
+
+Stage `speaker_stt` (`stt.target_speaker`): BUT-FIT/DiCoW_v3_3 (Whisper large-v3-turbo
+conditioned on the diarization, CC-BY-4.0) transcribes each diarized speaker on its own,
+overlapped speech included, where the first pass was English and the diarized speakers
+change at least 10 times a minute. The gate was set on AMI and VoxPopuli before ICSI was
+run. "Pipeline" is the same code with the stage off; WER after Whisper's English normaliser,
+cpWER with the best speaker mapping; MSI, RTX 3060.
+
+AMI test meetings (Mix-Headset; the gate's tuning set), 2026-11-15:
+
+| Meeting | Changes a minute | Pipeline WER / cpWER | DiCoW WER / cpWER | Deletions in overlap |
+|---|---|---|---|---|
+| ES2004a | 15.9 | 17.95 / 21.29 | 17.43 / 13.98 | 278 -> 136 |
+| IS1009a | 16.5 | 21.66 / 26.71 | 22.22 / 20.64 | 241 -> 119 |
+| TS3003a | 14.2 | 17.20 / 20.79 | 19.72 / 20.59 | 121 -> 74 |
+| EN2002a | 24.4 | 30.52 / 38.44 | 29.20 / 23.36 | 1589 -> 772 |
+| All, word-weighted | | 24.88 / 30.87 | 24.59 / 20.86 | 2229 -> 1101 |
+
+ICSI meetings (headset mixes, CC BY 4.0; not in DiCoW's training data and not used to set
+the gate), 2026-11-15/16. Untranscribed spans (pre-meeting chatter, digit reading) are
+removed from every system's output before scoring.
+
+| Meeting | Minutes | Changes a minute | Pipeline WER / cpWER | DiCoW WER / cpWER | Gated |
+|---|---|---|---|---|---|
+| Bmr013 | 48.5 | 10.7 | 19.68 / 26.94 | 17.36 / 17.41 | DiCoW |
+| Bro021 | 60.5 | 7.9 | 19.08 / 23.56 | 17.45 / 16.49 | pipeline |
+| Bmr018 | 57.0 | 14.0 | 22.48 / 28.90 | 21.80 / 18.98 | DiCoW |
+| Bns001 | 99.7 | 4.7 | 18.15 / 20.86 | 18.27 / 17.83 | pipeline |
+| All, gated | | | 19.87 / 24.88 | 19.20 / 20.10 | |
+
+Speeches: twelve synthetic VoxPopuli English sessions (2-3 speakers, clean and overlapped)
+change speaker 2.8-7.0 times a minute, so the gate leaves them to the first pass
+(WER 7.47, cpWER 9.66). Run ungated, DiCoW's cpWER there is lower (8.71) but its words
+worse (WER 9.71; 8.31 against 6.06 on the clean sessions), which is what the gate is for.
+On ICSI the gate leaves cpWER gains unused on Bro021 and Bns001; moving it would need
+meetings not used to judge it. DiCoW writes lower case without punctuation: each word takes
+the cased, punctuated form of the first-pass word it matches. It adds about 4-6 minutes per
+hour of meeting on the RTX 3060 (294-612 s on the ICSI meetings).
+
 ## Overlapped speech: separation by signal analysis, no learned separator
 
 `audioanalizer.separation` (not used by the analyzer yet) splits a two-speaker overlap
@@ -1347,7 +1387,7 @@ The table is the 2026-11-10 run with the VAD second pass on. Clean, pink 10 dB a
 5 dB had run the day before with it off, and their WER is identical: the rescan of
 silent stretches adds no false speech in noise.
 
-## Fine-tuned models (2026-11-14 to 2026-11-15)
+## Fine-tuned models (2026-11-14 to 2026-11-16)
 
 Whisper large-v3 with a rank-32 LoRA per language (`scripts/finetune/whisper_lora.py`),
 300 h of Common Voice 27 each, one epoch on a Google Cloud A100, number words dropped from
@@ -1367,6 +1407,7 @@ In domain: Common Voice test, 1,000 clips of speakers in no training set, WER, p
 | Spanish | 4.31 | 3.19 | -1.13 (-1.44 to -0.83) |
 | Japanese (CER) | 20.93 | 17.21 | -3.72 (-4.55 to -2.94) |
 | English | 11.58 | 10.73 | -0.85 (-1.66 to -0.02) |
+| Portuguese (81 h, 2026-11-16) | 7.06 | 5.11 | -1.94 (-2.81 to -0.99) |
 
 Out of domain: FLEURS and VoxPopuli, 400 utterances each, Whisper alone (no routing),
 difference fine-tuned minus base. "Raw" scores the hypotheses as written; "digits" turns
@@ -1403,6 +1444,15 @@ writes digit by digit with a unit, "一九九十年", are not well-formed number
 like Spanish: clearly better in domain, no worse out of domain. English improves only
 marginally in domain (interval up to -0.02) and goes to Granite by default; the whole-pipeline
 comparison decides it.
+
+Portuguese (2026-11-16; Common Voice 27 has 81 h of it, all used) goes to Qwen3-ASR by default.
+Its rule, written before the results: FLEURS through the pipeline better than Qwen3-ASR (paired
+interval below 0), and Whisper alone on FLEURS at most 0.5 points worse than base Whisper. Whisper
+alone, 400 FLEURS pt_br utterances: raw +1.82 (+1.17 to +2.49), with the digit step +0.21 (-0.10 to
++0.52); no digit in the reference -0.17. Through the pipeline against Qwen3-ASR: 6.93 -> 6.41 %
+(-0.51, -1.12 to +0.12; with a digit in the reference 11.66 -> 9.75). Level or a little better,
+but neither condition holds, so Portuguese stays on Qwen3-ASR and the fine-tune is not in
+`configs/finetuned.yaml`.
 
 The English accent model (CommonAccent's ECAPA trained whole on Common Voice English
 accents, `ecapa_finetune.py`, run f3): on 4,206 test clips of 1,111 held-out speakers, clip

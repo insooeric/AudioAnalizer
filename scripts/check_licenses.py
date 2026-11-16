@@ -114,6 +114,12 @@ MODELS = {
     "MIT/ast-finetuned-audioset-10-10-0.4593": "BSD-3-Clause",  # attribution: NOTICE.md
 }
 MODEL_ALLOWED = ALLOWED | {"CC-BY-4.0"}  # attribution only, recorded in NOTICE.md
+# Files fetched from a pinned URL (download_models.py) -> license of the source, read by hand
+# (no model card to compare against)
+PINNED_FILES = {
+    "jrgillick/laughter-detection resnet_with_augmentation": "MIT",  # attribution: NOTICE.md
+    "PyThaiNLP words_th.txt": "CC0-1.0",
+}
 
 
 def canonical(token: str) -> str | None:
@@ -253,12 +259,16 @@ def check_models(models_dir: Path) -> int:
         if cards:
             m = re.search(r"^license:\s*(\S+)", cards[-1].read_text(encoding="utf-8",
                                                                      errors="replace"), re.MULTILINE)
-            found = m.group(1) if m else None
+            found = m.group(1).strip("\"'") if m else None
         if found and found.lower() != expected.lower():
             ok = False
         bad += not ok
         state = "not cached" if not snap.is_dir() else f"card says {found or '?'}"
         print(f"{'  ' if ok else 'X '}{repo:<45} {expected:<11} {state}")
+    for name, expected in PINNED_FILES.items():
+        ok = expected in MODEL_ALLOWED
+        bad += not ok
+        print(f"{'  ' if ok else 'X '}{name:<45} {expected:<11} pinned file (license read by hand)")
     return bad
 
 

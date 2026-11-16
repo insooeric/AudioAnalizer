@@ -4,7 +4,11 @@
   most published English WERs use: numbers spelled as digits, British / American spellings
   unified, fillers ("uh", "um") and bracketed tags dropped.
 - Other languages: the rules of Whisper's basic normaliser, written here: lower case,
-  bracketed spans dropped, every mark / symbol / punctuation character a space.
+  bracketed spans dropped, every symbol / punctuation character a space. Combining marks
+  stay in their word: Whisper's normaliser makes them spaces too, which cuts the words of
+  Indic and other abugida scripts into pieces (Tamil "யாவை" counted as two units, "யா"
+  and "வை"; a Tamil CV sentence of 3 words as 9) and so understates their error rate
+  (Tamil CV, base Whisper: 17.0 % over pieces, 51.4 % over words; changed 2026-11-16).
 - Languages written without spaces between words (ja, zh, th) and Korean are scored per
   character (CER): word splits there depend on a segmenter, not on what was said.
 """
@@ -24,9 +28,10 @@ _BRACKETS = re.compile(r"[<\[][^>\]]*[>\]]|\([^)]*\)")
 
 
 def basic_normalize(text: str) -> str:
-    """Whisper's basic-normaliser rules (diacritics kept, no word splitting)."""
+    """Whisper's basic-normaliser rules, except that combining marks (vowel signs, viramas,
+    diacritics NFKC leaves apart) stay in their word."""
     text = _BRACKETS.sub(" ", unicodedata.normalize("NFKC", text).lower())
-    text = "".join(" " if unicodedata.category(c)[0] in "MSP" else c for c in text)
+    text = "".join(" " if unicodedata.category(c)[0] in "SP" else c for c in text)
     return " ".join(text.split())
 
 

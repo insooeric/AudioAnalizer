@@ -41,7 +41,8 @@
       },
       "prosody": {"name": "audioanalizer.dsp"},
       "emotion": null,
-      "audio_events": {"name": "ast", "model": "MIT/ast-finetuned-audioset-10-10-0.4593", "dtype": "float16"}
+      "audio_events": {"name": "ast", "model": "MIT/ast-finetuned-audioset-10-10-0.4593", "dtype": "float16"},
+      "laughter": null
     },
     "warnings": [
       {
