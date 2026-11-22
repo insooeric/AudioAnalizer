@@ -409,10 +409,17 @@ Every piece of speech (a speech region, or part of one longer than `stt.max_chun
 picks its STT model by language; there is no file-level language and no sticky fallback.
 
 - Routes, best first: `stt.per_language_models` entries, then `stt.tiers`, then the
-  default Whisper model. Default tiers: Whisper large-v3 for es de it ja -> Qwen3-ASR 1.7B
+  default Whisper model. Default tiers: Whisper large-v3 for es de it ja el sv tr mk -> Qwen3-ASR 1.7B
   for pt -> IBM Granite Speech 5.0 2B for en fr de es pt ja -> Qwen3-ASR 1.7B for its 30
   languages incl. ko zh -> Whisper for anything. Whisper is the model measured best on
-  Spanish, German, Italian and Japanese (Italian since sparse chunks are decoded again:
+  Spanish, German, Italian, Japanese, Greek, Swedish, Turkish and Macedonian
+  (Greek since 400 FLEURS utterances through the whole STT path: Qwen3-ASR 35.46 %, Whisper
+  15.53 %; Swedish, Turkish and Macedonian the same way, assignment-blind
+  2.8 to 11.2 points better each; Dutch, 2.7 better there, stays on Qwen3-ASR because
+  language ID hears Dutch-accented English as Dutch and Whisper forced to Dutch wrote Dutch;
+  Romanian, 11.0 better there, stays on Qwen3-ASR because Italian pieces with part of their
+  posterior on Romanian then went to Whisper and lost words at session joins (FLEURS Italian
+  0.21 points worse); Italian since sparse chunks are decoded again:
   before, Whisper skipped whole sentences of parliament speech; German since short
   misplaced pieces take their span's language and sentences skipped beside well-decoded
   speech are decoded again; Japanese since 650 FLEURS utterances showed the speech LLMs
@@ -420,7 +427,7 @@ picks its STT model by language; there is no file-level language and no sticky f
   decoded again), Qwen3-ASR on Portuguese (level with Whisper on read speech; Whisper
   dropped whole utterances in speech mixed with English). Because a route needs 80 % of a
   piece's posterior on its languages, only speech clearly in Spanish, German, Italian,
-  Japanese or Portuguese goes to those tiers; mixed Spanish, German, Portuguese or
+  Japanese, Greek, Swedish, Turkish, Macedonian or Portuguese goes to those tiers; mixed Spanish, German, Portuguese or
   Japanese with English stays with Granite, mixed Italian and English goes to Qwen3-ASR.
   The two Qwen3-ASR tiers share one loaded model, and the two Whisper tiers one Whisper.
 - A piece's evidence is the overlap-weighted mean posterior of the language-ID windows

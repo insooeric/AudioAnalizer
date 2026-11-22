@@ -8,8 +8,11 @@ off Windows.
 
 from __future__ import annotations
 
+import contextlib
+import random
 import shutil
 import struct
+import threading
 import wave
 from pathlib import Path
 
@@ -17,7 +20,7 @@ import numpy as np
 import pytest
 from scipy.signal import resample_poly
 
-from audioanalizer import media, mediainfo, winmf
+from audioanalizer import dsp, media, mediainfo, winmf
 from audioanalizer.config import Config
 from audioanalizer.pipeline.base import Context
 from audioanalizer.pipeline.runner import run
@@ -228,6 +231,21 @@ def test_flac_vorbis_comment_tags(tmp_path):
     p = tmp_path / "t.flac"
     p.write_bytes(data)
     assert mediainfo.read_tags(p).as_dict() == {"title": "Seminar", "artist": "최", "date": "2023"}
+
+
+def test_wav_tags_after_an_odd_sized_list_chunk(tmp_path):
+    """Review MED-15: a RIFF chunk of odd size is followed by a pad byte; the INFO list
+    after an odd-sized LIST (here an `adtl` one) is still found."""
+    p = tmp_path / "odd.wav"
+    _write_wav(p, _noise(16000, 6), sr=16000)
+    adtl = b"adtl" + b"x" * 5  # 9 bytes
+    raw = "강의".encode() + b"\0"  # 7 bytes, padded
+    info = b"INFO" + b"INAM" + struct.pack("<I", len(raw)) + raw + b"\0"
+    data = bytearray(p.read_bytes() + b"LIST" + struct.pack("<I", len(adtl)) + adtl + b"\0"
+                     + b"LIST" + struct.pack("<I", len(info)) + info)
+    data[4:8] = struct.pack("<I", len(data) - 8)
+    p.write_bytes(bytes(data))
+    assert mediainfo.wav_tags(p).title == "강의"
 
 
 def test_wav_list_info_tags_and_probe(tmp_path):
@@ -479,3 +497,267 @@ def test_dialogue_in_the_centre_channel_survives_the_downmix(tmp_path, n):
     _write_wav(p, x, sr=48000)
     got = media.decode(p, 16000, channels=1)
     assert np.abs(got).max() > 0.05
+
+
+# --------------------------------------- decoding ahead, threaded resampling (2026-11-19)
+
+
+def _fake_open(blocks, fail_at=None, opened=None):
+    """A stand-in for media._open_audio: yields (48000, the blocks), raising MediaError before
+    block `fail_at` (or on opening when fail_at is -1); `opened` logs entry and exit."""
+    @contextlib.contextmanager
+    def fake(path, audio_index, channels):
+        if fail_at == -1:
+            raise media.MediaError(f"could not decode {path.name}: unopenable")
+        if opened is not None:
+            opened.append("open")
+
+        def gen():
+            for i, b in enumerate(blocks):
+                if i == fail_at:
+                    raise media.MediaError(f"could not decode {path.name}: damaged")
+                yield b
+
+        try:
+            yield 48000, gen()
+        finally:
+            if opened is not None:
+                opened.append("close")
+    return fake
+
+
+def _decoding_threads():
+    return [t for t in threading.enumerate() if t.name == "audioanalizer-decode"]
+
+
+@pytest.mark.parametrize("sizes", ["mf", "miniaudio", "mixed"])
+def test_decoding_ahead_gives_the_decoder_s_samples_joined_at_its_block_ends(monkeypatch, sizes):
+    rng = random.Random(len(sizes))
+    n = {"mf": [1024] * 300, "miniaudio": [media.DECODE_BLOCK_FRAMES] * 7 + [5000],
+         "mixed": [rng.randrange(1, 70000) for _ in range(60)]}[sizes]
+    blocks = [np.full((k, 2), i, np.float32) for i, k in enumerate(n)]
+    ends = set(np.cumsum(n).tolist())
+    monkeypatch.setattr(media, "_open_audio", _fake_open(blocks))
+    with media._open_audio_ahead(Path("x.m4a"), 0, 2) as (sr, got):
+        got = list(got)
+    assert sr == 48000
+    assert np.array_equal(np.concatenate(got), np.concatenate(blocks))
+    assert all(len(g) >= media.DECODE_AHEAD_FRAMES for g in got[:-1])
+    assert set(np.cumsum([len(g) for g in got]).tolist()) <= ends  # joined, never cut
+    assert not _decoding_threads()
+
+
+def test_the_decoding_joins_blocks_to_the_level_meter_s_least_block():
+    # so the meter measures the same arrays as when it held the decoder's blocks itself
+    assert media.DECODE_AHEAD_FRAMES == dsp._METER_MIN_BLOCK
+
+
+def test_decoding_errors_reach_the_caller_where_it_meets_them(monkeypatch):
+    blocks = [np.zeros((40000, 2), np.float32)] * 5
+    monkeypatch.setattr(media, "_open_audio", _fake_open(blocks, fail_at=-1))
+    with pytest.raises(media.MediaError, match="unopenable"),             media._open_audio_ahead(Path("x.m4a"), 0, 2):
+        pass
+    opened = []
+    monkeypatch.setattr(media, "_open_audio", _fake_open(blocks, fail_at=3, opened=opened))
+    took = 0
+    with pytest.raises(media.MediaError, match="damaged"),             media._open_audio_ahead(Path("x.m4a"), 0, 2) as (_, got):
+        for _ in got:
+            took += 1
+    assert took == 3 and opened == ["open", "close"]
+    assert not _decoding_threads()
+
+
+def test_leaving_early_stops_the_decoding_thread(monkeypatch):
+    opened = []
+
+    def endless():
+        while True:
+            yield np.zeros((media.DECODE_AHEAD_FRAMES, 2), np.float32)
+
+    @contextlib.contextmanager
+    def fake(path, audio_index, channels):
+        opened.append("open")
+        try:
+            yield 48000, endless()
+        finally:
+            opened.append("close")
+
+    monkeypatch.setattr(media, "_open_audio", fake)
+    with pytest.raises(RuntimeError, match="caller"),             media._open_audio_ahead(Path("x.m4a"), 0, 2) as (_, got):
+        next(got)
+        raise RuntimeError("the caller's own error")
+    assert opened == ["open", "close"] and not _decoding_threads()
+
+
+@pytest.mark.parametrize(("sr_in", "sr_out"), [(44100, 16000), (48000, 16000), (22050, 16000),
+                                               (8000, 16000), (32000, 48000)])
+def test_a_threaded_stereo_resampler_equals_the_two_channel_call(sr_in, sr_out):
+    rng = np.random.default_rng(sr_in)
+    x = rng.standard_normal((sr_in * 3 + 17, 2)).astype(np.float32)
+    x[:, 1] *= 0.3
+    cuts = sorted(random.Random(sr_in).sample(range(1, len(x)), 40))
+    outs = []
+    for threaded in (False, True):
+        rs = media.StreamResampler(sr_in, sr_out, 2, block_sec=0.25, threaded=threaded)
+        assert (rs._pool is not None) == threaded
+        pieces = [y for a, b in zip([0, *cuts], [*cuts, len(x)], strict=True) for y in rs.push(x[a:b])]
+        pieces += rs.finish()
+        rs.close()
+        outs.append(np.concatenate(pieces))
+    assert outs[1].dtype == outs[0].dtype and np.array_equal(outs[1], outs[0])
+    assert np.array_equal(outs[0], resample_poly(x, *_ratio(sr_in, sr_out), axis=0).astype(np.float32))
+
+
+def _ratio(sr_in, sr_out):
+    import math
+
+    g = math.gcd(sr_in, sr_out)
+    return sr_out // g, sr_in // g
+
+
+def test_mono_and_unresampled_audio_take_no_resampling_thread():
+    assert media.StreamResampler(44100, 16000, 1, threaded=True)._pool is None
+    assert media.StreamResampler(16000, 16000, 2, threaded=True)._pool is None
+
+
+def test_the_hash_read_beside_the_decoding_is_the_file_s(tmp_path):
+    p = tmp_path / "a.bin"
+    p.write_bytes(bytes(range(256)) * 9000)
+    assert media.Sha256Ahead(p).result() == media.sha256_of(p)
+    with pytest.raises(FileNotFoundError):
+        media.Sha256Ahead(tmp_path / "missing.bin").result()
+
+
+@needs_mf
+@pytest.mark.parametrize(("sr", "channels"), [(48000, 2), (44100, 1)])
+def test_a_video_s_mp3_keeps_the_end_of_its_audio(tmp_path, sr, channels):
+    """Media Foundation's AAC decoder gives 1,024-frame blocks, and Windows' MP3 encoder fed
+    samples of exactly 1,024 frames leaves out the last 1,201 frames of the signal; the
+    extraction hands it MP3_WRITE_FRAMES at a time."""
+    src = tmp_path / "v.mp4"
+    _clicks_mp4(src, sr, channels, [1.0], dur=3.0)
+    stream = media.probe(src).audio
+    with media._open_audio(src, stream.audio_index, channels) as (_, blocks):
+        source = np.concatenate(list(blocks))
+    dst = tmp_path / "v.mp3"
+    media.extract_mp3(src, dst, stream)
+    y = media.decode(dst, sr, channels=channels, skip_frames=media.MP3_ENCODER_DELAY_FRAMES)
+    y = y.reshape(len(y), -1)
+    assert len(y) >= len(source)
+    # the end of the source's audio is there: its last 50 ms of silence-and-AAC-padding
+    # decode as such, not as the mp3's own padding cut short
+    assert np.max(np.abs(y[len(source) - round(0.05 * sr):len(source)])) < 0.01
+
+
+@needs_mf
+def test_the_mp3_reports_the_frames_of_audio_it_was_given(tmp_path):
+    src = tmp_path / "v.mp4"
+    _clicks_mp4(src, 48000, 2, [1.0], dur=2.0)
+    stream = media.probe(src).audio
+    with media._open_audio(src, stream.audio_index, 2) as (_, blocks):
+        n = sum(len(b) for b in blocks)
+    written = media.extract_mp3(src, tmp_path / "v.mp3", stream)
+    assert written.sample_rate_hz == 48000 and written.frames == n
+
+
+@needs_mf
+def test_a_video_longer_than_its_audio_keeps_the_audio_s_length(tmp_path, monkeypatch):
+    """Review MED-16: the container's duration is the longest track's; a video track that
+    runs on past the audio must not leave the mp3's padding in the analysis signal."""
+    src = tmp_path / "long_video.mp4"
+    _clicks_mp4(src, 48000, 1, [1.0], dur=3.0)
+    exact = _ingest(src).input_info.duration_sec
+    real = media.probe
+
+    def longer(path, *a, **k):
+        p = real(path, *a, **k)
+        if Path(path) == src:
+            for s in p.audio_streams:
+                s.duration_sec = (s.duration_sec or 0.0) + 5.0
+        return p
+
+    monkeypatch.setattr(media, "probe", longer)
+    assert media.probe(src).audio.duration_sec > 7.5
+    assert _ingest(src).input_info.duration_sec == exact
+    assert exact == pytest.approx(3.0, abs=0.05)
+
+# review MED-03: decode into one array when the frames to expect are known -------------
+
+
+def _decode_both(p: Path, sr: int, channels: int, expect: int | None) -> tuple[np.ndarray, np.ndarray]:
+    return (media.decode(p, sr, channels=channels),
+            media.decode(p, sr, channels=channels, expect_frames=expect))
+
+
+@pytest.mark.parametrize("sr_file,channels", [(16000, 1), (44100, 2), (48000, 1), (8000, 2)])
+@pytest.mark.parametrize("guess", ["exact", "short", "long", "tiny"])
+def test_decode_into_one_array_gives_the_same_samples(tmp_path, sr_file, channels, guess):
+    n = sr_file * 7 + 123
+    rng = np.random.default_rng(sr_file + channels)
+    audio = rng.normal(0, 0.1, (n, channels)).astype(np.float32)
+    p = tmp_path / "x.wav"
+    _write_wav(p, audio[:, 0] if channels == 1 else audio, sr=sr_file)
+    frames = round(n * 16000 / sr_file)
+    expect = {"exact": frames, "short": frames * 7 // 10, "long": frames * 2, "tiny": 100}[guess]
+    ref, got = _decode_both(p, 16000, channels, expect)
+    assert got.dtype == np.float32 and got.shape == ref.shape
+    assert got.flags.c_contiguous
+    np.testing.assert_array_equal(got, ref)
+
+
+def test_decode_into_one_array_holds_only_the_frames_decoded(tmp_path):
+    n = 16000 * 9
+    p = tmp_path / "x.wav"
+    _write_wav(p, np.random.default_rng(1).normal(0, 0.1, (n, 2)).astype(np.float32))
+    got = media.decode(p, 16000, channels=2, expect_frames=n * 2)
+    owner = got if got.base is None else got.base
+    assert owner.nbytes == got.nbytes == n * 2 * 4
+    mono = media.decode(p, 16000, channels=1, expect_frames=n)
+    owner = mono if mono.base is None else mono.base
+    assert owner.nbytes == mono.nbytes == n * 4
+
+
+def test_decode_without_memory_for_the_guess_uses_pieces(tmp_path, monkeypatch):
+    n = 16000 * 5
+    p = tmp_path / "x.wav"
+    _write_wav(p, np.random.default_rng(2).normal(0, 0.1, n).astype(np.float32))
+    ref = media.decode(p, 16000)
+    real = np.empty
+
+    def empty(shape, *a, **k):
+        if isinstance(shape, tuple) and shape and shape[0] > 10**8:
+            raise MemoryError
+        return real(shape, *a, **k)
+
+    monkeypatch.setattr(media.np, "empty", empty)
+    np.testing.assert_array_equal(media.decode(p, 16000, expect_frames=2 * 10**8), ref)
+
+
+def test_the_ingest_gives_decode_the_probe_s_frames(tmp_path, monkeypatch):
+    n = 16000 * 6
+    p = tmp_path / "x.wav"
+    _write_wav(p, np.random.default_rng(3).normal(0, 0.1, n).astype(np.float32))
+    seen = []
+    real = media.decode
+
+    def decode(*a, **k):
+        seen.append(k.get("expect_frames"))
+        return real(*a, **k)
+
+    monkeypatch.setattr(media, "decode", decode)
+    ctx = _ingest(p)
+    assert seen == [n]
+    assert len(ctx.audio) == n
+
+
+# review LME-11: the float32 mix in place -----------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_downmix_mix_is_the_float32_average(dtype):
+    rng = np.random.default_rng(7)
+    x = rng.normal(0, 0.1, (48000, 2)).astype(dtype)
+    x[:, 1] = 0.6 * x[:, 0] + 0.4 * x[:, 1]  # correlated: the mix, not one channel
+    mix = media.downmix(x)
+    assert mix.channel_used == "mix" and mix.mono.dtype == np.float32
+    np.testing.assert_array_equal(mix.mono, ((x[:, 0] + x[:, 1]) * np.float32(0.5)).astype(np.float32))

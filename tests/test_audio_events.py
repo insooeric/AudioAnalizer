@@ -14,7 +14,10 @@ SR = 16000
 
 class _FakeTagger:
     """Scores a clip by the marker values written into its samples: a sample of 0.5 is
-    laughter, 0.25 applause; a class scores 0.9 when its marker is in the clip, else 0.05."""
+    laughter, 0.25 applause; a class scores 0.9 when its marker is in the clip, else 0.05.
+    On "cuda" as far as window_scores can tell (it leaves windows out on the GPU only)."""
+
+    device = "cuda"
 
     def __init__(self):
         self.labels = ["Speech", "Laughter", "Giggle", "Applause"]
@@ -204,3 +207,177 @@ def test_join_spans_merges_overlaps_and_short_gaps():
     spans = [(5.0, 6.0, 0.4), (0.0, 2.0, 0.9), (1.5, 3.0, 0.5), (8.5, 9.0, 0.6)]
     assert A.join_spans(spans, 2.0) == [(0.0, 6.0, 0.9), (8.5, 9.0, 0.6)]  # 3.0 -> 5.0: 2 s
     assert A.join_spans(spans, 0.0) == [(0.0, 3.0, 0.9), (5.0, 6.0, 0.4), (8.5, 9.0, 0.6)]
+
+
+class _FakeTaggerMany(_FakeTagger):
+    """_FakeTagger with probabilities_many (the real tagger overlaps its batches)."""
+
+    def __init__(self):
+        super().__init__()
+        self.many_calls = 0
+
+    def probabilities_many(self, batches, sample_rate):
+        self.many_calls += 1
+        for clips in batches:
+            yield self.probabilities(clips, sample_rate)
+
+
+def test_batches_go_through_probabilities_many_when_the_tagger_has_it():
+    marks, diar = [(0.5, 20.0, 21.0), (0.25, 40.0, 43.0)], [("SPK_00", 0.0, 60.0)]
+    plain, many = _FakeTagger(), _FakeTaggerMany()
+    ctx_plain, ctx_many = _ctx(60, marks, diar), _ctx(60, marks, diar)
+    _stage(plain)(ctx_plain)
+    _stage(many)(ctx_many)
+    assert many.many_calls == 2  # the windows k % 5 == 0 and the last batch, then the rest
+    assert many.clip_lengths == plain.clip_lengths
+    assert ctx_many.audio_events == ctx_plain.audio_events
+    assert ctx_plain.audio_events.events  # the marks were found
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_real_probabilities_many_gives_each_batch_s_probabilities_bit_for_bit(device):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    cfg = transformers.ASTConfig(hidden_size=32, num_hidden_layers=2, num_attention_heads=2,
+                                 intermediate_size=64, num_labels=5)
+    torch.manual_seed(0)
+    dtype = torch.float16 if device == "cuda" else torch.float32
+    model = transformers.ASTForAudioClassification(cfg).to(device, dtype).eval()
+    tagger = A.AstTagger(transformers.ASTFeatureExtractor(), model, device)
+    rng = np.random.default_rng(0)
+    batches = [[(0.1 * rng.standard_normal(SR * s)).astype(np.float32) for s in sizes]
+               for sizes in ((10, 4, 10), (7,), (10, 10))]
+    one = [tagger.probabilities(b, SR) for b in batches]
+    many = list(tagger.probabilities_many(batches, SR))
+    assert len(many) == len(one)
+    for a, b in zip(one, many, strict=True):
+        assert a.dtype == b.dtype and np.array_equal(a, b)
+    assert list(tagger.probabilities_many([], SR)) == []
+
+
+class _BatchLog(_FakeTaggerMany):
+    """_FakeTaggerMany keeping each batch's windows (from where its clips start)."""
+
+    def __init__(self, audio, hop_sec, many=True, device="cuda"):
+        super().__init__()
+        self.audio, self.hop = audio, round(hop_sec * SR)
+        self.batches = []
+        self.device = device
+        if not many:
+            self.probabilities_many = None
+
+    def probabilities(self, clips, sample_rate):
+        base = self.audio.ctypes.data
+        self.batches.append([(c.ctypes.data - base) // self.audio.itemsize // self.hop
+                             for c in clips])
+        return super().probabilities(clips, sample_rate)
+
+
+def _marks(seed):
+    rng = np.random.default_rng(seed)
+    seconds = int(rng.integers(90, 420))
+    marks = []
+    for _ in range(int(rng.integers(0, 6))):
+        s = float(rng.uniform(0, seconds - 1))
+        marks.append((float(rng.choice([0.5, 0.25])), s, min(seconds, s + float(rng.uniform(0.2, 9)))))
+    return seconds, marks
+
+
+@pytest.mark.parametrize("many", [True, False])
+@pytest.mark.parametrize("seed", range(8))
+def test_pruned_windows_give_the_events_of_every_window(monkeypatch, seed, many):
+    seconds, marks = _marks(seed)
+    diar = [("SPK_00", 0.0, float(seconds))]
+    ctx_all, ctx = _ctx(seconds, marks, diar), _ctx(seconds, marks, diar)
+    every, pruned = _BatchLog(ctx_all.audio, 2.0, many), _BatchLog(ctx.audio, 2.0, many)
+    _stage(pruned)(ctx)
+    monkeypatch.setattr(A, "_PRUNE_MIN_BATCHES", 10 ** 9)
+    _stage(every)(ctx_all)
+    assert ctx.audio_events == ctx_all.audio_events
+    n = A.grid(seconds, 10.24, 2.0)[2]
+    head = n // 8 * 8
+    assert [len(b) for b in every.batches] == [8] * (n // 8) + ([n - head] if n > head else [])
+    tail = every.batches[-1] if n > head else []
+    scored = sorted(k for b in pruned.batches for k in b)
+    assert len(scored) == len(set(scored)) and set(scored) <= set(range(n))
+    assert len(pruned.batches) <= len(every.batches) and len(scored) <= n
+    # every batch of batch_size but the one that is the last batch of every window's
+    assert all(len(b) == 8 for b in pruned.batches if b != tail)
+    assert (tail in pruned.batches) == bool(tail)
+    if not marks:  # nothing over a threshold: the windows k % 5 == 0 and the last one only
+        anchors = len(range(0, head, 5)) + (n - 1 < head)
+        assert len(scored) == len(tail) + -(-anchors // 8) * 8 < n // 3
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:1"])
+def test_a_tagger_off_the_gpu_scores_every_window_in_the_batches_of_before(monkeypatch, device):
+    seconds, marks = 300, [(0.5, 30.0, 31.0)]
+    diar = [("SPK_00", 0.0, float(seconds))]
+    ctx_all, ctx = _ctx(seconds, marks, diar), _ctx(seconds, marks, diar)
+    every, tagger = _BatchLog(ctx_all.audio, 2.0), _BatchLog(ctx.audio, 2.0, device=device)
+    _stage(tagger)(ctx)
+    monkeypatch.setattr(A, "_PRUNE_MIN_BATCHES", 10 ** 9)
+    _stage(every)(ctx_all)
+    assert ctx.audio_events == ctx_all.audio_events
+    if device == "cpu":
+        assert tagger.batches == every.batches  # every window, in the same batches
+    else:  # another CUDA device: pruned
+        assert len(sorted(k for b in tagger.batches for k in b)) < A.grid(seconds, 10.24, 2.0)[2]
+
+
+def test_pruning_scores_every_window_when_every_cell_is_live(monkeypatch):
+    seconds, marks = 200, [(0.5, 30.0, 31.0)]
+    ctx_all, ctx = _ctx(seconds, marks), _ctx(seconds, marks)
+    for c in (ctx, ctx_all):
+        c.config.audio_events.thresholds = {"laughter": 0.04}  # the fake's 0.05 is over it
+    every, pruned = _BatchLog(ctx_all.audio, 2.0), _BatchLog(ctx.audio, 2.0)
+    _stage(pruned)(ctx)
+    monkeypatch.setattr(A, "_PRUNE_MIN_BATCHES", 10 ** 9)
+    _stage(every)(ctx_all)
+    assert ctx.audio_events == ctx_all.audio_events
+    assert ctx.audio_events.count_by_type["laughter"] == 1  # the whole file, one event
+    scored = sorted(k for b in pruned.batches for k in b)
+    assert scored == list(range(A.grid(seconds, 10.24, 2.0)[2]))
+    assert len(pruned.batches) == len(every.batches)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_real_tagger_pruned_window_scores_are_those_of_every_window(monkeypatch, device):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    cfg = transformers.ASTConfig(hidden_size=32, num_hidden_layers=2, num_attention_heads=2,
+                                 intermediate_size=64, num_labels=5)
+    torch.manual_seed(0)
+    dtype = torch.float16 if device == "cuda" else torch.float32
+    model = transformers.ASTForAudioClassification(cfg).to(device, dtype).eval()
+    tagger = A.AstTagger(transformers.ASTFeatureExtractor(), model, device)
+    rng = np.random.default_rng(1)
+    seconds = 121
+    audio = (0.05 * rng.standard_normal(SR * seconds)).astype(np.float32)
+    for s in rng.uniform(0, seconds - 5, 8):  # louder stretches: scores that change
+        audio[round(s * SR):round((s + 4) * SR)] *= 8
+    ev = Config.model_free().audio_events.model_copy(update={"batch_size": 4})
+    columns = [[0], [1, 2], [4]]
+    monkeypatch.setattr(A, "_PRUNE_MIN_BATCHES", 10 ** 9)
+    full = A.window_scores(audio, SR, seconds, ev, tagger, columns, [0.5, 0.5, 0.5])
+    monkeypatch.undo()
+    n_cells, per_window, _ = A.grid(seconds, ev.window_sec, ev.hop_sec)
+    a = A.cell_scores(full, n_cells, per_window)
+    # live: type 0's three best cells, type 1's best, type 2 none (ties may add a few)
+    thresholds = [float(np.sort(a[:, 0])[-3]), float(np.sort(a[:, 1])[-1]), 0.999]
+    part = A.window_scores(audio, SR, seconds, ev, tagger, columns, thresholds)
+    scored = np.isfinite(part[:, 0])
+    assert np.isfinite(full).all() and (np.isfinite(part) == scored[:, None]).all()
+    assert np.array_equal(part[scored], full[scored])  # bit for bit, in other batches
+    if device == "cpu":  # not pruned off the GPU (A._prunes): every window, as before
+        assert scored.all()
+    else:
+        assert scored.sum() < len(part)
+    b = A.cell_scores(part, n_cells, per_window)
+    for t, th in enumerate(thresholds):
+        assert (A.events_from_cells(a[:, t], th, ev.hop_sec, seconds, ev.merge_gap_sec)
+                == A.events_from_cells(b[:, t], th, ev.hop_sec, seconds, ev.merge_gap_sec))

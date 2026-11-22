@@ -132,6 +132,11 @@ class _FakeDicow:
         words = [M.WhisperWord(" ok", 0.2, 0.4, 0.9), M.WhisperWord(" so", 0.4, 0.6, 0.8)]
         return M.WhisperTranscript("ok so", language, None, -0.1, 0.01, words)
 
+    def transcribe_speakers(self, clips, sr, stnos, *, language, beam_size):
+        self.batches = [*getattr(self, "batches", []), len(clips)]
+        return [self.transcribe_speaker(c, sr, s, language=language, beam_size=beam_size)
+                for c, s in zip(clips, stnos, strict=True)]
+
 
 def _stage_ctx(segments, diar, seconds=12.0):
     cfg = Config.model_free()
@@ -213,6 +218,142 @@ def test_stage_leaves_speeches_to_the_first_pass(monkeypatch):
     ctx.config.stt.target_speaker.min_changes_per_min = 0.0
     T.SpeakerStt()(ctx)
     assert fake.calls
+
+
+def _many_windows_ctx():
+    """Three speakers taking turns of 1-3 s for a minute: many windows of different lengths."""
+    diar, t, i = [], 0.0, 0
+    while t < 58.0:
+        dur = 1.0 + (i * 7 % 5) * 0.5
+        diar.append(DiarSegment(t, t + dur, f"SPK_0{i % 3}"))
+        t += dur + 2.5
+        i += 1
+    first = [_seg([_w(f"w{j}", 0.5 * j, 0.5 * j + 0.3) for j in range(110)])]
+    ctx = _stage_ctx(first, diar, seconds=60.0)
+    ctx.config.stt.target_speaker.max_window_sec = 4.0  # about a window per turn
+    return ctx
+
+
+def _segments(ctx):
+    return [(s.speaker_id, s.start_sec, s.end_sec, s.text, [(w.text, w.start_sec, w.end_sec) for w in s.words])
+            for s in ctx.stt_segments]
+
+
+@pytest.mark.parametrize("batch", [2, 3, 8, 100])
+def test_batched_windows_give_what_one_at_a_time_gives(monkeypatch, batch):
+    one, many = _FakeDicow(), _FakeDicow()
+    ctx1, ctxb = _many_windows_ctx(), _many_windows_ctx()
+    ctx1.config.stt.target_speaker.batch_windows = 1
+    ctxb.config.stt.target_speaker.batch_windows = batch
+    monkeypatch.setattr(T.SpeakerStt, "_load", lambda self, ctx: one)
+    T.SpeakerStt()(ctx1)
+    monkeypatch.setattr(T.SpeakerStt, "_load", lambda self, ctx: many)
+    T.SpeakerStt()(ctxb)
+    assert not hasattr(one, "batches") and len(one.calls) > 8
+    assert sorted(many.calls) == sorted(one.calls)  # the same windows and masks
+    n = len(one.calls)
+    assert many.batches == [batch] * (n // batch) + ([n % batch] if n % batch else []) or batch >= n
+    lens = [c[0] for c in many.calls]
+    assert lens == sorted(lens, reverse=True)  # longest first
+    assert _segments(ctxb) == _segments(ctx1)
+
+
+def test_a_batch_out_of_gpu_memory_is_split(monkeypatch):
+    class OutOfMemoryError(RuntimeError):
+        pass
+
+    class Tight(_FakeDicow):
+        def transcribe_speakers(self, clips, sr, stnos, **kw):
+            if len(clips) > 2:
+                raise OutOfMemoryError("CUDA out of memory")
+            return super().transcribe_speakers(clips, sr, stnos, **kw)
+
+    ref, tight = _FakeDicow(), Tight()
+    ctx1, ctxb = _many_windows_ctx(), _many_windows_ctx()
+    ctx1.config.stt.target_speaker.batch_windows = 1
+    monkeypatch.setattr(T.SpeakerStt, "_load", lambda self, ctx: ref)
+    T.SpeakerStt()(ctx1)
+    monkeypatch.setattr(T.SpeakerStt, "_load", lambda self, ctx: tight)
+    T.SpeakerStt()(ctxb)  # batches of 8 -> 4 -> 2
+    assert set(tight.batches) <= {1, 2} and _segments(ctxb) == _segments(ctx1)
+
+
+def test_a_batch_generate_cannot_cut_decodes_its_windows_alone(monkeypatch):
+    # transformers' Whisper generate, given encoder outputs, fails to drop a finished row
+    # (TypeError in _maybe_reduce_batch, 2026-11-19 EN2002b): those windows one at a time
+    def _maybe_reduce_batch(input_features):
+        return input_features[:1]  # None: TypeError, as transformers' own
+
+    class Cut(_FakeDicow):
+        def transcribe_speakers(self, clips, sr, stnos, **kw):
+            if len(clips) > 1 and len(getattr(self, "batches", [])) % 2 == 0:
+                self.batches = [*getattr(self, "batches", []), -len(clips)]  # failed
+                _maybe_reduce_batch(None)
+            return super().transcribe_speakers(clips, sr, stnos, **kw)
+
+    ref, cut = _FakeDicow(), Cut()
+    ctx1, ctxb = _many_windows_ctx(), _many_windows_ctx()
+    ctx1.config.stt.target_speaker.batch_windows = 1
+    monkeypatch.setattr(T.SpeakerStt, "_load", lambda self, ctx: ref)
+    T.SpeakerStt()(ctx1)
+    monkeypatch.setattr(T.SpeakerStt, "_load", lambda self, ctx: cut)
+    T.SpeakerStt()(ctxb)
+    assert any(b < 0 for b in cut.batches) and 1 in cut.batches
+    assert _segments(ctxb) == _segments(ctx1)
+    assert not ctxb.warnings or all(w.code != "STAGE_FAILED" for w in ctxb.warnings)
+
+
+def test_whisper_batch_cut_is_only_generates_batch_cut():
+    def _maybe_reduce_batch(x):
+        return x[:1]
+
+    def elsewhere(x):
+        return x[:1]
+
+    for fn, want in ((_maybe_reduce_batch, True), (elsewhere, False)):
+        try:
+            fn(None)
+        except TypeError as exc:
+            assert M.whisper_batch_cut(exc) is want
+    assert not M.whisper_batch_cut(RuntimeError("x"))
+
+
+def test_the_next_batchs_features_are_made_ahead_and_those_left_dropped_at_the_end(monkeypatch):
+    class Ahead(_FakeDicow):
+        def __init__(self):
+            super().__init__()
+            self.ahead: list = []
+            self.forgot = 0
+
+        def _features_ahead(self, clips, sr, *, thread=False, keep=False):
+            done = len(getattr(self, "batches", []))
+            self.ahead.append(([len(c) / sr for c in clips], thread, keep, done))
+
+        def forget_encoding(self):
+            self.forgot += 1
+
+    fake = Ahead()
+    ctx = _many_windows_ctx()
+    ctx.config.stt.target_speaker.batch_windows = 3
+    monkeypatch.setattr(T.SpeakerStt, "_load", lambda self, ctx: fake)
+    T.SpeakerStt()(ctx)
+    lens = [c[0] for c in fake.calls]  # decode order, batch after batch
+    batches = [lens[i : i + 3] for i in range(0, len(lens), 3)]
+    assert len(batches) > 2
+    assert [a[0] for a in fake.ahead] == batches[1:]  # each batch's next one
+    assert [a[3] for a in fake.ahead] == list(range(len(batches) - 1))  # before it decodes
+    assert all(thread and keep for _l, thread, keep, _d in fake.ahead)
+    assert fake.forgot == 1
+
+
+def test_an_error_other_than_out_of_memory_is_not_retried(monkeypatch):
+    class Broken(_FakeDicow):
+        def transcribe_speakers(self, clips, sr, stnos, **kw):
+            raise RuntimeError("cuDNN error")
+
+    monkeypatch.setattr(T.SpeakerStt, "_load", lambda self, ctx: Broken())
+    with pytest.raises(RuntimeError, match="cuDNN"):
+        T.SpeakerStt()(_many_windows_ctx())
 
 
 def test_stage_without_the_model_warns_and_keeps_the_first_pass(monkeypatch):

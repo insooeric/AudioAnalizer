@@ -7,8 +7,10 @@ simple backend when loading fails.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -313,3 +315,474 @@ def test_pipeline_is_loaded_once_per_model_and_device(monkeypatch):
     stage(_ctx())
     stage(_ctx())
     assert sum(1 for e in log if e[0] == "from_pretrained") == 1
+
+
+# ------------------------------------------------- prefetch: the load on a background thread
+
+
+def _outcome(ctx):
+    return ([(w.code, w.message) for w in ctx.warnings], ctx.pipeline_info.diarization.name,
+            [(d.start_sec, d.end_sec, d.speaker_id) for d in ctx.diar_segments], ctx.overlap_measurable)
+
+
+def test_a_prefetched_load_runs_on_its_own_thread_and_serves_the_stage(monkeypatch):
+    log = _install(monkeypatch, api="4")
+    threads = []
+    real_to = FakePipeline.to
+
+    def to(self, device):
+        threads.append(threading.current_thread().name)
+        return real_to(self, device)
+
+    monkeypatch.setattr(FakePipeline, "to", to)
+    ctx = _ctx()
+    stage = Diarization()
+    stage.prefetch(ctx)
+    stage.prefetch(ctx)  # already loading: nothing more
+    stage(ctx)
+    assert threads == ["audioanalizer-pyannote-load"]
+    assert [e[0] for e in log if e[0] in ("telemetry", "from_pretrained", "to")] == [
+        "telemetry", "from_pretrained", "to"]
+    assert [d.speaker_id for d in ctx.diar_segments] == ["SPK_00", "SPK_01", "SPK_00"]
+    assert "BACKEND_FALLBACK" not in _codes(ctx)
+    stage.prefetch(ctx)  # loaded: nothing more
+    stage(ctx)
+    assert [e[0] for e in log].count("from_pretrained") == 1
+    assert threads == ["audioanalizer-pyannote-load"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {},
+        {"load_error": LocalEntryNotFoundError("plda/xvec_transform.npz not in cache")},
+        {"load_error": OSError("You are trying to access a gated repo")},
+        {"returns_none": True},
+        {"to_error": RuntimeError("CUDA is not available")},
+    ],
+    ids=["fine", "missing-weights", "gated", "no-config", "device"],
+)
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_a_prefetched_load_reports_what_the_stage_s_own_load_reports(monkeypatch, failure, device):
+    def run(prefetch):
+        _install(monkeypatch, api="4", **failure)
+        ctx = _ctx(with_speech=True)
+        ctx.device = device
+        stage = Diarization()
+        if prefetch:
+            stage.prefetch(ctx)
+            assert stage._prefetch is not None
+        stage(ctx)
+        return _outcome(ctx)
+
+    assert run(True) == run(False)
+
+
+def test_a_prefetched_load_that_moves_to_the_cpu_warns_as_the_stage_would(monkeypatch):
+    real_to = FakePipeline.to
+
+    def to(self, device):
+        if device == "device:cuda":
+            self.log.append(("to", device))
+            raise AssertionError("Torch not compiled with CUDA enabled")
+        return real_to(self, device)
+
+    monkeypatch.setattr(FakePipeline, "to", to)
+    outcomes = []
+    for prefetch in (True, False):
+        log = _install(monkeypatch, api="4")
+        ctx = _ctx()
+        ctx.device = "cuda"
+        stage = Diarization()
+        if prefetch:
+            stage.prefetch(ctx)
+        stage(ctx)
+        assert stage._pyannote_device == "cpu" and _pipeline(log).calls
+        outcomes.append(_outcome(ctx))
+    assert outcomes[0] == outcomes[1]
+    assert any("running on the CPU" in m for _c, m in outcomes[0][0])
+
+
+def test_a_prefetch_for_other_settings_is_not_used(monkeypatch):
+    log = _install(monkeypatch, api="4")
+    ctx = _ctx()
+    first = ctx.config.diarization.model
+    stage = Diarization()
+    stage.prefetch(ctx)
+    ctx.config.diarization.model = "pyannote/another-pipeline"
+    stage(ctx)
+    assert [e[1] for e in log if e[0] == "from_pretrained"] == [first, "pyannote/another-pipeline"]
+    assert stage._pyannote_key == ("pyannote/another-pipeline", ctx.device)
+
+
+def test_no_prefetch_when_switched_off_or_not_pyannote(monkeypatch):
+    log = _install(monkeypatch, api="4")
+    ctx = _ctx()
+    ctx.config.diarization.prefetch = False
+    stage = Diarization()
+    stage.prefetch(ctx)
+    assert stage._prefetch is None
+    ctx.config.diarization.prefetch = True
+    ctx.config.diarization.backend = "simple"
+    stage.prefetch(ctx)
+    assert stage._prefetch is None
+    assert not [e for e in log if e[0] == "from_pretrained"]
+
+
+def test_a_prefetched_load_holds_the_front_lock_until_it_ends(monkeypatch):
+    from audioanalizer.pipeline.base import FRONT_LOADS
+
+    held: list[bool] = []
+    real_to = FakePipeline.to
+
+    def to(self, device):
+        held.append(FRONT_LOADS.locked())
+        return real_to(self, device)
+
+    monkeypatch.setattr(FakePipeline, "to", to)
+    for failure in ({}, {"load_error": OSError("gated")}):
+        _install(monkeypatch, api="4", **failure)
+        stage = Diarization()
+        assert not FRONT_LOADS.locked()
+        stage.prefetch(ctx := _ctx())
+        stage(ctx)
+        assert not FRONT_LOADS.locked()  # let go when the load ended, or failed
+    assert held == [True]  # held while the (first, successful) load ran
+
+
+def test_no_front_lock_without_a_prefetch(monkeypatch):
+    from audioanalizer.pipeline.base import FRONT_LOADS
+
+    _install(monkeypatch, api="4")
+    ctx = _ctx()
+    ctx.config.diarization.prefetch = False
+    stage = Diarization()
+    stage.prefetch(ctx)
+    assert not FRONT_LOADS.locked()
+    stage(ctx)
+    assert not FRONT_LOADS.locked()
+
+
+def test_ahead_gives_a_context_only_while_a_prefetched_load_is_in_flight(monkeypatch):
+    _install(monkeypatch, api="4")
+    ctx = _ctx()
+    stage = Diarization()
+    assert stage.ahead(ctx) is None  # nothing loading
+    stage.prefetch(ctx)
+    with stage.ahead(ctx):  # on the CPU: nothing to switch
+        pass
+    stage(ctx)
+    assert stage.ahead(ctx) is None  # loaded and used
+
+
+def test_the_ahead_context_turns_tf32_off_as_pyannote_does_and_back_after():
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch, "backends") or not hasattr(torch.backends, "cudnn"):
+        pytest.skip("a stand-in torch")
+    from audioanalizer.pipeline.stages.diarization import _tf32_off
+
+    before = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+        with _tf32_off("cuda"):
+            assert not torch.backends.cuda.matmul.allow_tf32 and not torch.backends.cudnn.allow_tf32
+        assert torch.backends.cuda.matmul.allow_tf32 and torch.backends.cudnn.allow_tf32
+        with _tf32_off("cpu"):
+            assert torch.backends.cudnn.allow_tf32
+        from audioanalizer.pipeline.stages.diarization import _Prefetch
+
+        job = _Prefetch(())
+        with _tf32_off("cuda", beside=job):  # beside an early run not started: back after
+            pass
+        assert torch.backends.cuda.matmul.allow_tf32 and torch.backends.cudnn.allow_tf32
+        with _tf32_off("cuda", beside=job):
+            job.started = True  # the run started meanwhile: left off, as it has them
+        assert not torch.backends.cuda.matmul.allow_tf32 and not torch.backends.cudnn.allow_tf32
+    finally:
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = before
+
+
+# ------------------------------------- early run (RUN-01): pyannote's run on the prefetch thread
+
+
+def _threads_of_calls(monkeypatch):
+    """Patch FakePipeline.__call__ to log the thread of every call; returns that log."""
+    names: list[str] = []
+    real = FakePipeline.__call__
+
+    def call(self, file, **kwargs):
+        names.append(threading.current_thread().name)
+        return real(self, file, **kwargs)
+
+    monkeypatch.setattr(FakePipeline, "__call__", call)
+    return names
+
+
+def _early(monkeypatch, *, early=True, device="cuda", change=None, **failure):
+    """One stage call after prefetch (and start_early with `early`); `change(ctx)` runs between
+    start_early and the stage. Returns (outcome, the pipeline's calls)."""
+    log = _install(monkeypatch, api="4", **failure)
+    ctx = _ctx(with_speech=True)
+    ctx.device = device
+    stage = Diarization()
+    stage.prefetch(ctx)
+    if early:
+        stage.start_early(ctx)
+        stage._prefetch.thread.join()
+    if change is not None:
+        change(ctx)
+    stage(ctx)
+    return _outcome(ctx), _pipeline(log).calls
+
+
+def test_an_early_run_runs_on_the_prefetch_thread_and_the_stage_takes_it(monkeypatch):
+    names = _threads_of_calls(monkeypatch)
+    early, calls = _early(monkeypatch)
+    assert names == ["audioanalizer-pyannote-load"] and len(calls) == 1
+    assert calls[0][1] == {} and calls[0][0]["sample_rate"] == SR
+    names.clear()
+    inline, _ = _early(monkeypatch, early=False)
+    assert names == [threading.main_thread().name]
+    assert early == inline
+
+
+@pytest.mark.parametrize("failure", [
+    {"infer_error": RuntimeError("CUDA out of memory")},
+    {"load_error": OSError("You are trying to access a gated repo")},
+    {"to_error": RuntimeError("CUDA is not available")},
+], ids=["inference", "gated", "device"])
+def test_an_early_run_gives_what_the_stage_s_own_run_gives(monkeypatch, failure):
+    assert _early(monkeypatch, **failure)[0] == _early(monkeypatch, early=False, **failure)[0]
+
+
+def test_an_early_run_that_fails_on_the_gpu_is_run_again_by_the_stage(monkeypatch):
+    real = FakePipeline.__call__
+    tries = []
+
+    def oom_once(self, file, **kwargs):
+        tries.append(threading.current_thread().name)
+        if len(tries) == 1:
+            raise RuntimeError("CUDA out of memory")
+        return real(self, file, **kwargs)
+
+    monkeypatch.setattr(FakePipeline, "__call__", oom_once)
+    outcome, _ = _early(monkeypatch)
+    assert tries == ["audioanalizer-pyannote-load", threading.main_thread().name]
+    assert "BACKEND_FALLBACK" not in [c for c, _m in outcome[0]]  # the stage's own run went fine
+    assert outcome[1] == "pyannote.audio"
+
+
+@pytest.mark.parametrize("change", [
+    lambda ctx: setattr(ctx.config.diarization, "max_speakers", 3),
+    lambda ctx: setattr(ctx.config.diarization, "embedding_fp16", False),
+    lambda ctx: setattr(ctx, "audio", ctx.audio.copy()),
+    lambda ctx: setattr(ctx, "sample_rate", 8000),
+], ids=["speakers", "fp16", "audio", "rate"])
+def test_an_early_run_on_other_inputs_is_not_taken(monkeypatch, change):
+    names = _threads_of_calls(monkeypatch)
+    _, calls = _early(monkeypatch, change=change)
+    assert names == ["audioanalizer-pyannote-load", threading.main_thread().name]
+    assert len(calls) == 2
+
+
+def test_an_early_run_with_another_thread_count_is_not_taken(monkeypatch):
+    """The run sets torch's threads to 1 for a Silero VAD (silero-vad's import sets that for
+    the process); the stage runs it itself when its own thread has another count."""
+    per_thread = threading.local()
+    names = _threads_of_calls(monkeypatch)
+
+    def run(main_threads):
+        _install(monkeypatch, api="4")
+        torch = sys.modules["torch"]
+        torch.set_num_threads = lambda n: setattr(per_thread, "n", n)
+        torch.get_num_threads = lambda: getattr(per_thread, "n", 8)
+        per_thread.n = main_threads
+        names.clear()
+        ctx = _ctx()
+        ctx.device = "cuda"
+        assert ctx.config.vad.backend == "silero"
+        stage = Diarization()
+        stage.prefetch(ctx)
+        stage.start_early(ctx)
+        stage(ctx)
+        return list(names)
+
+    load, main = "audioanalizer-pyannote-load", threading.main_thread().name
+    assert run(1) == [load]
+    assert run(8) == [load, main]
+
+
+@pytest.mark.parametrize("how", ["cpu", "off", "no-prefetch"])
+def test_no_early_run_off_cuda_switched_off_or_without_a_prefetch(monkeypatch, how):
+    names = _threads_of_calls(monkeypatch)
+    _install(monkeypatch, api="4")
+    ctx = _ctx()
+    ctx.device = "cpu" if how == "cpu" else "cuda"
+    ctx.config.diarization.early_run = how != "off"
+    ctx.config.diarization.prefetch = how != "no-prefetch"
+    stage = Diarization()
+    stage.prefetch(ctx)
+    stage.start_early(ctx)
+    assert stage._prefetch is None or stage._prefetch.early is None
+    stage(ctx)
+    assert names == [threading.main_thread().name]
+
+
+def test_the_stage_ends_a_prefetch_thread_that_was_given_no_early_run(monkeypatch):
+    names = _threads_of_calls(monkeypatch)
+    _install(monkeypatch, api="4")
+    ctx = _ctx()
+    ctx.device = "cuda"
+    stage = Diarization()
+    stage.prefetch(ctx)
+    thread = stage._prefetch.thread
+    stage(ctx)  # no start_early: the thread waits after its load until the stage lets it end
+    assert not thread.is_alive() and names == [threading.main_thread().name]
+
+
+def test_settling_cancels_an_early_run_that_has_not_started(monkeypatch):
+    gate = threading.Event()
+    real_to = FakePipeline.to
+
+    def slow_to(self, device):
+        gate.wait(10)
+        return real_to(self, device)
+
+    monkeypatch.setattr(FakePipeline, "to", slow_to)
+    log = _install(monkeypatch, api="4")
+    ctx = _ctx()
+    ctx.device = "cuda"
+    stage = Diarization()
+    stage.prefetch(ctx)
+    stage.start_early(ctx)
+    thread = stage._prefetch.thread
+    stage.settle_prefetch(0.01)  # the load is still in flight
+    gate.set()
+    thread.join(10)
+    assert not thread.is_alive() and _pipeline(log).calls == []
+
+
+def test_ahead_s_context_minds_the_early_run(monkeypatch):
+    """With an early run, ahead's context is told of its prefetch (it leaves TensorFloat-32 off
+    once that run has started); without one it restores the flags as before."""
+    _install(monkeypatch, api="4")
+    seen = []
+    from audioanalizer.pipeline.stages import diarization as D
+
+    monkeypatch.setattr(D, "_tf32_off", lambda device, beside=None: seen.append(beside)
+                        or contextlib.nullcontext())
+    for early in (False, True):
+        ctx = _ctx()
+        ctx.device = "cuda"
+        stage = Diarization()
+        stage.prefetch(ctx)
+        job = stage._prefetch
+        if early:
+            stage.start_early(ctx)
+        with stage.ahead(ctx):
+            pass
+        stage(ctx)
+        assert seen[-1] is (job if early else None)
+        if early:
+            assert job.started  # the run turned the flags off under the lock
+
+
+def test_an_early_run_that_never_starts_leaves_ahead_s_context_restoring(monkeypatch):
+    """A load that moves the pipeline to the CPU (or fails) runs no early run, so language ID's
+    context puts the flags back as without one (the STT after it computes as before)."""
+    real_to = FakePipeline.to
+
+    def to(self, device):
+        if device == "device:cuda":
+            raise AssertionError("Torch not compiled with CUDA enabled")
+        return real_to(self, device)
+
+    monkeypatch.setattr(FakePipeline, "to", to)
+    _install(monkeypatch, api="4")
+    ctx = _ctx()
+    ctx.device = "cuda"
+    stage = Diarization()
+    stage.prefetch(ctx)
+    job = stage._prefetch
+    stage.start_early(ctx)
+    job.thread.join()  # loaded on the CPU: no run
+    stage(ctx)
+    assert job.early is not None and not job.started
+
+
+def _fake_helpers(monkeypatch, name="lightning.pytorch.utilities.model_helpers", restricted=True):
+    import inspect as _inspect
+
+    mod = types.ModuleType(name)
+    mod.inspect = _inspect
+    if restricted:
+        mod._restricted_classmethod_impl = object
+    monkeypatch.setitem(sys.modules, name, mod)
+    return mod
+
+
+def test_lightning_s_stack_has_no_source_context_while_the_pipeline_loads(monkeypatch):
+    # review DIA-02: lightning's restricted classmethods call inspect.stack() for the frames' file names
+    import inspect as _inspect
+
+    from audioanalizer.pipeline.stages import diarization as D
+
+    monkeypatch.delenv(D._STACK0_ENV, raising=False)
+    mod = _fake_helpers(monkeypatch)
+    other = _fake_helpers(monkeypatch, "pytorch_lightning.utilities.model_helpers", restricted=False)
+    with D._lightning_stack0() as n:
+        assert n == 1 and isinstance(mod.inspect, D._Stack0) and other.inspect is _inspect
+        got, want = mod.inspect.stack(), _inspect.stack()
+        assert mod.inspect.getmodule is _inspect.getmodule  # the rest is the real module's
+    assert mod.inspect is _inspect
+    assert all(f.code_context is None for f in got)
+    # the same files (got starts with _Stack0.stack's own frame, want with this one)
+    assert [f.filename for f in got[1:]] == [f.filename for f in want]
+    with pytest.raises(RuntimeError), D._lightning_stack0():
+        raise RuntimeError
+    assert mod.inspect is _inspect  # put back on an error too
+    monkeypatch.setenv(D._STACK0_ENV, "0")
+    with D._lightning_stack0() as n:
+        assert n == 0 and mod.inspect is _inspect
+
+
+def test_lightning_s_restricted_classmethod_decides_as_before_under_stack0(monkeypatch):
+    pl = pytest.importorskip("lightning.pytorch")
+    from audioanalizer.pipeline.stages import diarization as D
+
+    monkeypatch.delenv(D._STACK0_ENV, raising=False)
+    m = pl.LightningModule()
+    with pytest.raises(TypeError) as before:  # on an instance, outside TorchScript
+        m.load_from_checkpoint("missing.ckpt")
+    with D._lightning_stack0() as n:
+        assert n >= 1
+        with pytest.raises(TypeError) as under:
+            m.load_from_checkpoint("missing.ckpt")
+    assert str(under.value) == str(before.value)
+
+
+@pytest.mark.parametrize("fp16", [False, True])
+def test_the_fp16_switch_is_set_from_the_config_for_each_call(fp16):
+    """_run_pyannote sets the pipeline's _aa_half from diarization.embedding_fp16 (and whether the
+    installed per-chunk embeddings can run the trunk in fp16) before each call."""
+    pytest.importorskip("torch")
+    from audioanalizer.pipeline.stages.diarization import _run_pyannote
+
+    seen = []
+
+    class Recording(FakePipeline):
+        def __call__(self, file, **kwargs):
+            seen.append(self._aa_half)
+            return super().__call__(file, **kwargs)
+
+    for ok in (True, False):
+        pipe = Recording(FakeDiarizeOutput(OVERLAPPING), [])
+        pipe._aa_half, pipe._aa_half_ok = (not fp16), ok
+        cfg = Config()
+        cfg.diarization.embedding_fp16 = fp16
+        segments, _ = _run_pyannote(pipe, _ctx(cfg), cfg.diarization)
+        assert [s.speaker_id for s in segments] == ["spk_b", "spk_a", "spk_b"]
+    assert seen == [fp16, False]
+    plain = FakePipeline(FakeDiarizeOutput(OVERLAPPING), [])  # no per-chunk embeddings: nothing set
+    _run_pyannote(plain, _ctx(), Config().diarization)
+    assert not hasattr(plain, "_aa_half")

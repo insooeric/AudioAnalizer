@@ -106,6 +106,12 @@ class LanguageId:
 
     # ------------------------------------------------------------------- ecapa
 
+    def release_front(self) -> None:
+        """Let go of the loaded classifier (runner._release_front: no stage after the front
+        uses it); a later run of this stage loads it again."""
+        self._classifier = None
+        self._classifier_key = None
+
     def _load(self, ctx: Context, cfg: LanguageIdConfig):
         from audioanalizer import ecapa  # no torch import until a model is loaded
 
@@ -163,23 +169,35 @@ def _classify(
         audio = resample_poly(audio, 16000, sr).astype(np.float32)
         sr = 16000
 
-    observations: list[Observation] = []
-    windows: list[LanguageWindow] = []
-    labels = _label_codes(classifier)
+    cuts: list[tuple[float, float, np.ndarray]] = []
     for region in ctx.speech_regions:
         if region.end_sec - region.start_sec < cfg.min_segment_sec:
             continue
         for ws, we in _windows(region, cfg.window_sec):
             x = audio[int(ws * sr) : int(we * sr)]
-            if len(x) < int(0.5 * sr):
-                continue
+            if len(x) >= int(0.5 * sr):
+                cuts.append((ws, we, x))
+
+    # On CUDA, the windows of a frame count that enough of them share go through a CUDA graph
+    # (ecapa.FrameGraphs: the same numbers as classify_batch); otherwise classify_batch.
+    make_graphs = getattr(classifier, "frame_graphs", None)
+    graphs = make_graphs([len(x) for _, _, x in cuts], cfg.graph_min_windows) if make_graphs else None
+    classify = classifier.classify_batch if graphs is None else graphs.classify
+    observations: list[Observation] = []
+    windows: list[LanguageWindow] = []
+    labels = _label_codes(classifier)
+    try:
+        for ws, we, x in cuts:
             wav = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32))[None]
-            out_prob, score, _index, text_lab = classifier.classify_batch(wav)
+            out_prob, score, _index, text_lab = classify(wav)
             # text_lab looks like ["ko: Korean"]; keep the code before ':'
             code = canonical_lang(str(text_lab[0]).split(":")[0])
             conf = _as_probability(float(score[0]), out_prob)
             observations.append((ws, we, code, conf))
             windows.append(LanguageWindow(ws, we, _posterior(out_prob, labels, code, conf)))
+    finally:
+        if graphs is not None:
+            graphs.close()
     return observations, windows
 
 

@@ -250,3 +250,61 @@ def test_separation_dprime_is_scale_free_and_measures_spread():
     assert separation_dprime(10 * P, 10 * Q) == pytest.approx(d)
     # the same centroid gap with twice the within-cluster spread halves d'
     assert separation_dprime(2 * P, 2 * Q - np.array([6.0, 0, 0, 0, 0])) == pytest.approx(d / 2, rel=0.1)
+
+
+def _mfcc_before_dia06(x, sr, n_mfcc=20, n_mels=40, frame_sec=0.025, hop_sec=0.010, n_fft=512):
+    x = np.asarray(x, dtype=np.float64)
+    x = np.append(x[0], x[1:] - 0.97 * x[:-1])
+    frame, hop = round(frame_sec * sr), round(hop_sec * sr)
+    if len(x) < frame:
+        x = np.pad(x, (0, frame - len(x)))
+    n_frames = 1 + (len(x) - frame) // hop
+    idx = np.arange(frame)[None, :] + hop * np.arange(n_frames)[:, None]
+    spec = np.abs(np.fft.rfft(x[idx] * np.hamming(frame)[None, :], n=n_fft)) ** 2
+    mel = np.log(spec @ diar_mod.mel_filterbank(sr, n_fft, n_mels).T + 1e-10)
+    k, n = np.arange(n_mfcc + 1)[:, None], np.arange(n_mels)
+    dct = np.cos(np.pi * k * (2 * n + 1) / (2 * n_mels))
+    dct[0] *= 1.0 / np.sqrt(2.0)
+    return (mel @ (dct * np.sqrt(2.0 / n_mels)).T)[:, 1:]
+
+
+def _f0_before_dia06(x, sr, fmin, fmax, frame_sec=0.04, hop_sec=0.02, voicing_threshold=0.3):
+    x = np.asarray(x, dtype=np.float64)
+    frame, hop = round(frame_sec * sr), round(hop_sec * sr)
+    lag_min, lag_max = int(sr / fmax), min(int(sr / fmin), frame - 1)
+    if len(x) < frame or lag_max <= lag_min:
+        return float("nan")
+    n_frames = 1 + (len(x) - frame) // hop
+    frames = x[np.arange(frame)[None, :] + hop * np.arange(n_frames)[:, None]]
+    frames = frames - frames.mean(axis=1, keepdims=True)
+    n_fft = 1 << int(np.ceil(np.log2(2 * frame)))
+    spec = np.fft.rfft(frames, n=n_fft)
+    ac = np.fft.irfft(spec * np.conj(spec), n=n_fft)[:, :frame]
+    r0 = ac[:, 0] + 1e-12
+    ac = ac / r0[:, None]
+    seg = ac[:, lag_min:lag_max + 1]
+    peak_lag = np.argmax(seg, axis=1) + lag_min
+    voiced = (seg[np.arange(len(seg)), peak_lag - lag_min] > voicing_threshold) & (r0 > np.max(r0) * 1e-3)
+    return float(np.median(sr / peak_lag[voiced])) if np.any(voiced) else float("nan")
+
+
+def test_cached_constants_give_the_features_of_before():
+    # review DIA-06: the DCT basis, the Hamming window and the frame grids kept between windows
+    rng = np.random.default_rng(5)
+    t = np.arange(SR * 3) / SR
+    voiced = (0.3 * np.sin(2 * np.pi * 140 * t) + 0.02 * rng.standard_normal(len(t))).astype(np.float32)
+    diar_mod._FRAME_INDEX.clear()
+    for n in (8000, 4321, 8000, 400, 100, 12000, 8000, 47999, 160):  # longer and shorter after each other
+        for x in (voiced[:n], rng.standard_normal(n).astype(np.float32)):
+            assert np.array_equal(diar_mod.mfcc(x, SR), _mfcc_before_dia06(x, SR))
+            f0 = diar_mod.estimate_f0_hz(x, SR)
+            want = _f0_before_dia06(x, SR, diar_mod._F0_MIN_HZ, diar_mod._F0_MAX_HZ)
+            assert f0 == want or (np.isnan(f0) and np.isnan(want))
+    for arr in (diar_mod._dct_matrix(21, 40), diar_mod._hamming(400), diar_mod._frame_index(400, 160, 10)):
+        with pytest.raises(ValueError):
+            arr[0, 0] = 1.0
+    grid = diar_mod._frame_index(400, 160, 3)
+    assert np.array_equal(grid, np.arange(400)[None, :] + 160 * np.arange(3)[:, None])
+    big = diar_mod._frame_index(16, 8, diar_mod._FRAME_INDEX_MAX + 1)
+    assert big.flags.writeable and len(diar_mod._frame_index(16, 8, 5)) == 5  # not kept: too long
+    diar_mod._FRAME_INDEX.clear()

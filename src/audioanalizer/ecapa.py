@@ -1335,12 +1335,151 @@ class EcapaClassifier:
         """(out_prob [batch, classes], score [batch], index [batch], text_lab), as
         SpeechBrain's EncoderClassifier.classify_batch: score and index are the max of
         out_prob, text_lab the labels of index. out_prob: see output_kind."""
-        emb = self.encode_batch(wavs, wav_lens)
         with torch.no_grad():
-            out_prob = self.mods["classifier"](emb).squeeze(1)
-            score, index = torch.max(out_prob, dim=-1)
+            wavs, wav_lens = self._batch(wavs, wav_lens)
+            out_prob, score, index = self._head(self.mods["compute_features"](wavs), wav_lens)
         text_lab = self.hparams.label_encoder.decode_torch(index)
         return out_prob, score, index, text_lab
+
+    def _head(self, feats: Any, wav_lens: Any) -> tuple[Any, Any, Any]:
+        """(out_prob, score, index) of the features: sentence normalisation, the embedding
+        model, the classifier and the max, as classify_batch runs them after the features."""
+        feats = self.mods["mean_var_norm"](feats, wav_lens)
+        emb = self.mods["embedding_model"](feats, wav_lens)
+        out_prob = self.mods["classifier"](emb).squeeze(1)
+        score, index = torch.max(out_prob, dim=-1)
+        return out_prob, score, index
+
+    def frames(self, n_samples: int) -> int:
+        """The frame count of the features of a waveform of `n_samples` samples."""
+        stft = self.mods["compute_features"].compute_STFT
+        if stft.center:
+            return 1 + n_samples // stft.hop_length
+        return 1 + (n_samples - stft.n_fft) // stft.hop_length
+
+    def frame_graphs(self, lengths: Any, min_count: int) -> FrameGraphs | None:
+        """classify_batch for the waveforms of these sample counts, one at a time, with CUDA
+        graphs for the frame counts at least `min_count` of them share (``FrameGraphs``); None
+        off CUDA or with `min_count` 0 (classify_batch then)."""
+        if min_count <= 0 or self.device.type != "cuda":
+            return None
+        return FrameGraphs(self, [self.frames(int(n)) for n in lengths], min_count)
+
+
+class FrameGraphs:
+    """classify_batch for one [1, time] waveform at a time on a CUDA device, the same numbers in
+    less time (2026-11-20). The features are computed eagerly as classify_batch computes them
+    (their sample count differs from window to window). For a frame count that `min_count` or
+    more of the expected windows share, the rest (``EcapaClassifier._head``: about 300 kernel
+    launches, launch-bound at 14 ms of host time a window) is captured as one CUDA graph at that
+    count's second window and replayed for it and every later one: the same kernels on the same
+    shapes, so the same numbers. The count's first window runs eagerly and picks the kernels
+    (cuDNN, cuBLAS) the capture then records; one eager run on the capture stream before the first
+    capture sets that stream up (cuBLAS's workspace).
+
+    The graphs go into _cudagraph's one pool per device and keep nothing there between replays
+    (each one's input and outputs are buffers made before its capture). The capture is
+    thread-local (another thread's CUDA work, as the diarization prefetch's load, is not
+    affected) and does not empty torch's cache as ``torch.cuda.graph`` does. A capture that fails
+    turns the graphs off for the rest (``failed`` says why): those windows run eagerly.
+    ``close`` frees the graphs."""
+
+    def __init__(self, clf: EcapaClassifier, frames: list[int], min_count: int):
+        counts: dict[int, int] = {}
+        for f in frames:
+            counts[f] = counts.get(f, 0) + 1
+        self._clf = clf
+        self._wanted = {f for f, c in counts.items() if c >= min_count}
+        self._seen: set[int] = set()
+        self._heads: dict[int, _FrameHead] = {}
+        self._side = None
+        self.failed: str | None = None
+
+    @property
+    def captured(self) -> int:
+        """How many frame counts have a graph."""
+        return len(self._heads)
+
+    def classify(self, wavs: Any) -> tuple[Any, Any, Any, list]:
+        """classify_batch(wavs) for one waveform [1, time] (or [time])."""
+        clf = self._clf
+        with torch.no_grad():
+            wavs, wav_lens = clf._batch(wavs, None)
+            if wavs.shape[0] != 1:
+                raise ValueError(f"FrameGraphs classifies one waveform at a time, got {wavs.shape[0]}")
+            feats = clf.mods["compute_features"](wavs)
+            f = int(feats.shape[1])
+            head = self._heads.get(f)
+            if head is None and f in self._seen and f in self._wanted and self.failed is None:
+                head = self._capture(f, feats, wav_lens)
+            self._seen.add(f)
+            if head is not None:
+                out_prob, score, index = head.run(feats)
+            else:
+                out_prob, score, index = clf._head(feats, wav_lens)
+        text_lab = clf.hparams.label_encoder.decode_torch(index)
+        return out_prob, score, index, text_lab
+
+    def _capture(self, f: int, feats: Any, wav_lens: Any) -> _FrameHead | None:
+        from audioanalizer import _cudagraph
+
+        try:
+            warm = self._side is None
+            if warm:
+                self._side = torch.cuda.Stream(device=self._clf.device)
+            head = _FrameHead(self._clf, feats, wav_lens, self._side,
+                              _cudagraph.graph_pool(torch, self._clf.device), warm=warm)
+        except Exception as exc:  # noqa: BLE001 - any capture failure: eager from here on
+            self.failed = f"frame count {f}: {type(exc).__name__}: {exc}"
+            return None
+        self._heads[f] = head
+        return head
+
+    def close(self) -> None:
+        """Free the graphs (their blocks go back to the shared pool) and their buffers."""
+        self._heads.clear()
+        self._side = None
+
+
+class _FrameHead:
+    """EcapaClassifier._head for one feature shape as a CUDA graph: ``run`` copies the features
+    into its input buffer, replays, and returns copies of its output buffers."""
+
+    def __init__(self, clf: EcapaClassifier, feats: Any, wav_lens: Any, side: Any, pool: Any,
+                 warm: bool):
+        cur = torch.cuda.current_stream(clf.device)
+        self.inp = feats.clone()
+        self.lens = wav_lens.clone()
+        if warm:  # once per capture stream, outside any capture (cuBLAS's workspace)
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                clf._head(self.inp, self.lens)
+            cur.wait_stream(side)
+        n_out = clf.mods["classifier"].n_outputs
+        self.out = (torch.empty((1, n_out), dtype=torch.float32, device=clf.device),
+                    torch.empty((1,), dtype=torch.float32, device=clf.device),
+                    torch.empty((1,), dtype=torch.long, device=clf.device))
+        graph = torch.cuda.CUDAGraph()
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+            try:
+                res = clf._head(self.inp, self.lens)
+                for buf, r in zip(self.out, res, strict=True):
+                    if buf.shape != r.shape or buf.dtype != r.dtype:
+                        raise RuntimeError(f"head output {tuple(r.shape)} {r.dtype} is not "
+                                           f"{tuple(buf.shape)} {buf.dtype}")
+                    buf.copy_(r)
+                del res
+            finally:
+                graph.capture_end()
+        cur.wait_stream(side)
+        self.graph = graph
+
+    def run(self, feats: Any) -> tuple[Any, Any, Any]:
+        self.inp.copy_(feats)
+        self.graph.replay()
+        return tuple(b.clone() for b in self.out)
 
 
 def load_from_snapshot(snapshot: str | Path, device: Any = "cpu") -> EcapaClassifier:

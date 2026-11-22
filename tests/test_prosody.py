@@ -495,9 +495,11 @@ def test_voice_quality_comes_from_analyze_voice_on_non_overlapped_audio(monkeypa
     ctx, _turns, _dur = _conversation_ctx()
     Prosody()(ctx)
     cfg = ctx.config.prosody
-    # SPK_00 without the 13.5-14.0 s overlap, then SPK_01 without it
-    assert calls[0] == pytest.approx((21.0, cfg.f0_min_hz, cfg.f0_max_hz), abs=0.01)
-    assert calls[1] == pytest.approx((4.1, cfg.f0_min_hz, cfg.f0_max_hz), abs=0.01)
+    # SPK_00 and SPK_01 without the 13.5-14.0 s overlap (measured on threads: any order)
+    calls.sort()
+    assert len(calls) == 2
+    assert calls[1] == pytest.approx((21.0, cfg.f0_min_hz, cfg.f0_max_hz), abs=0.01)
+    assert calls[0] == pytest.approx((4.1, cfg.f0_min_hz, cfg.f0_max_hz), abs=0.01)
     a = ctx.voice_by_speaker["SPK_00"]
     assert (a.hnr_db, a.jitter_local, a.shimmer_local) == (12.35, 0.01235, 0.04568)
     formants = a.formants_hz
@@ -528,3 +530,44 @@ def test_short_voicing_gives_no_f0_statistics_but_a_level():
     assert b.f0_median_hz is None and b.f0_range_semitones is None
     assert b.monotony_index is None
     assert b.intensity_mean_db is not None and b.intensity_mean_db < a.intensity_mean_db
+
+# review VQP-03: the whole-file tracks with one float64 signal at a time -----------------
+
+
+def _tracks_before_vqp03(x, sr, cfg, hum_hz, diarized):
+    """Prosody._whole_file_tracks before VQP-03 (x already float64)."""
+    from audioanalizer.pipeline.base import subtract_spans
+    hop = max(1, round(cfg.frame_sec * sr)) / sr
+    x_lvl = dsp.dc_block(x, sr)
+    x_f0 = x_lvl
+    if hum_hz:
+        background = [x_lvl[round(s * sr): round(e * sr)]
+                      for s, e in subtract_spans([(0.0, len(x) / sr)], diarized)]
+        x_f0 = dsp.notch(x_lvl, sr, dsp.hum_harmonics_hz(background, sr, hum_hz))
+    f0_win = max(0.025, 2.5 / cfg.f0_min_hz)
+    raw, times = dsp.rms_db_track(x, sr, f0_win, hop)
+    filtered, _ = dsp.rms_db_track(x_f0, sr, f0_win, hop)
+    level = np.minimum(raw, filtered)
+    floor = dsp.noise_floor(level, dsp.mask_from_spans(diarized, times), hop).floor_db
+    f0 = dsp.f0_track(x_f0, sr, frame_sec=f0_win, hop_sec=hop, f0_min_hz=cfg.f0_min_hz,
+                      f0_max_hz=cfg.f0_max_hz, noise_floor_db=floor, rms_db=filtered)
+    intensity, _ = dsp.ac_level_db_track(x, sr, prosody_stage.INTENSITY_FRAME_SEC, hop, filtered=x_lvl)
+    return times, f0.f0_hz, f0.voiced, intensity
+
+
+@pytest.mark.parametrize("hum", [None, 60.0, "find"])
+def test_whole_file_tracks_are_those_before_the_reordering(hum):
+    audio, _ = render([SynthTurn(SynthSpeaker("a", 140.0), 0.5, 4.0),
+                       SynthTurn(SynthSpeaker("b", 210.0), 4.5, 7.5)], 8.0)
+    audio = (audio + 0.01 * np.sin(2 * np.pi * 60 * np.arange(len(audio)) / SR)).astype(np.float32)
+    cfg = Config().prosody
+    diarized = [(0.5, 4.0), (4.5, 7.5)]
+    x = np.asarray(audio, dtype=np.float64)
+    hum_hz = dsp.hum_frequency_hz(x, SR) if hum == "find" else hum
+    if hum == "find":
+        assert hum_hz == 60.0
+    ref = _tracks_before_vqp03(x, SR, cfg, hum_hz, diarized)
+    got = Prosody._whole_file_tracks(audio, SR, cfg, None if hum == "find" else hum, diarized,
+                                     find_hum=hum == "find")
+    for a, b in zip((got.times, got.f0_hz, got.voiced, got.intensity_db), ref, strict=True):
+        np.testing.assert_array_equal(a, b)

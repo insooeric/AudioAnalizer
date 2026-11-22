@@ -181,6 +181,7 @@ class AudioQualityStage:
                 p_noise = p_bg if n_bg else None
             aq.effective_bandwidth_hz = _r(dsp.effective_bandwidth_hz(f, p_speech, p_noise), 1)
             aq.spectral_rolloff_99_hz = _r(dsp.spectral_rolloff_hz(f, p_speech, 0.99), 1)
+        del x_lvl  # its last use: not held through the hum search (review DSP-04)
 
         # ---- reverberation --------------------------------------------------------
         # Blind RT60 needs a decay-curve method (e.g. Schroeder integration over free

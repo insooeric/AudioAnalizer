@@ -544,11 +544,11 @@ def write_audio(
     codec: str = "mp3",
     bit_rate: int = 320_000,
     video: VideoSpec | None = None,
-) -> None:
+) -> int:
     """Encode int16 PCM blocks of shape (frames, channels) to `path` with Windows' own
     encoders. codec "mp3" writes an MP3 file (MPEG-1 Layer III: 32 / 44.1 / 48 kHz,
     32-320 kbps); "aac" writes an MPEG-4 file (.m4a / .mp4; 44.1 / 48 kHz, 96-192 kbps),
-    optionally with a black H.264 `video` track."""
+    optionally with a black H.264 `video` track. Returns the frames of PCM written."""
     if codec not in ("mp3", "aac"):
         raise ValueError(f"unsupported codec {codec!r}")
     if video is not None and codec != "aac":
@@ -587,6 +587,7 @@ def write_audio(
                     _write_sample(api, writer, v_idx, black, vt, frame_hns)
                     vt += frame_hns
             writer.call(11, (), what=f"finalizing {path}")
+    return frames_total
 
 
 def _add_audio(api: _Dlls, writer: _Com, sr: int, ch: int, codec: str, bit_rate: int) -> int:

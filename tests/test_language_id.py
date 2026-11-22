@@ -89,6 +89,60 @@ def test_canonical_codes():
     assert canonical_lang("sco") == "sco"
 
 
+class _GraphedClassifier(_ScriptedClassifier):
+    """A scripted classifier that offers frame graphs, as ecapa.EcapaClassifier does on CUDA:
+    frame_graphs returns None for min_count 0, else an object whose classify is classify_batch."""
+
+    def __init__(self, script):
+        super().__init__(script)
+        self.asked: list[tuple[list[int], int]] = []
+        self.graph_calls = 0
+        self.closed = 0
+
+    def frame_graphs(self, lengths, min_count):
+        self.asked.append((list(lengths), min_count))
+        if min_count <= 0:
+            return None
+        outer = self
+
+        class _Graphs:
+            def classify(self, wav):
+                outer.graph_calls += 1
+                return outer.classify_batch(wav)
+
+            def close(self):
+                outer.closed += 1
+
+        return _Graphs()
+
+
+SCRIPT = [("en: English", 0.93), ("de: German", 0.95), ("en: English", 0.91), ("en: English", 0.9)]
+
+
+@pytest.mark.parametrize("min_windows", [4, 0])
+def test_windows_go_through_the_frame_graphs_when_offered(fake_ecapa, min_windows):
+    """_classify asks for graphs with every window's sample count and the configured count, uses
+    them for every window and closes them; with 0 (or none offered) classify_batch, the same."""
+    regions = [(2.0, 17.0), (20.0, 21.5), (30.0, 30.6), (40.0, 46.0)]
+    plain = _ScriptedClassifier(SCRIPT)
+    fake_ecapa["classifier"] = plain
+    ref = _ctx(regions)
+    LanguageId()(ref)
+
+    graphed = _GraphedClassifier(SCRIPT)
+    fake_ecapa["classifier"] = graphed
+    ctx = _ctx(regions)
+    ctx.config.language_id.graph_min_windows = min_windows
+    LanguageId()(ctx)
+    # 5 s windows over regions of at least 3 s: 15 s -> three, 1.5 s and 0.6 s too short, 6 s -> two
+    assert graphed.asked == [([5 * SR, 5 * SR, 5 * SR, 3 * SR, 3 * SR], min_windows)]
+    assert graphed.calls == plain.calls == 5
+    assert graphed.graph_calls == (5 if min_windows else 0)
+    assert graphed.closed == (1 if min_windows else 0)
+    assert ctx.language == ref.language
+    assert ctx.language_windows == ref.language_windows
+
+
 def test_hebrew_label_reported_as_he(fake_ecapa):
     fake_ecapa["classifier"] = _ScriptedClassifier([("iw: Hebrew", 0.97)])
     ctx = _ctx([(1.0, 9.0)])

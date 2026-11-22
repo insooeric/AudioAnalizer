@@ -7,13 +7,18 @@ Backends (``config.vad.backend``):
   missing or corrupt weights file) we warn and fall back to ``energy``. Errors raised
   while the loaded model runs are not caught: they are bugs, not a missing model.
   Stretches it calls silence (``vad.rescan_gap_sec`` or longer) get a second pass on
-  their own, which finds a quiet voice that follows a loud one.
+  their own, which finds a quiet voice that follows a loud one. The model's probabilities
+  come from ``audioanalizer._silero_batch`` (its stateless part on many windows at once, the
+  LSTM steps inside TorchScript: the values of its ``audio_forward``, 2.2 times as fast), or
+  from one ``audio_forward`` call per stretch where that does not hold; both leave Python to
+  other threads meanwhile (the diarization stage's background load).
 - ``energy``: model-free frame-energy detector with an adaptive threshold and
   hysteresis. Always available; this is what tests and ``Config.model_free()`` use.
 """
 
 from __future__ import annotations
 
+import weakref
 from typing import Any
 
 import numpy as np
@@ -29,6 +34,12 @@ _SILERO_NATIVE_RATES_HZ = (8000, 16000)  # other rates are resampled to _SILERO_
 # (corrupt TorchScript archive) and ValueError (torch.jit.load: the file does not exist).
 # Only load_silero_vad() runs under this catch, so it cannot hide an inference bug.
 _SILERO_LOAD_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
+# Silero models whose audio_forward has run at a rate (a tiny warm-up): TorchScript profiles
+# a graph on its first call, which on a 5 min meeting took 4.5 s against 3.0 s for the
+# Python loop (opt-vad-fast2); after a first call it ran 6-17 % faster than the loop.
+_WARMED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_WARM_CALLS = 2
+_WARM_WINDOWS = 2
 
 # Energy VAD. Frames at or below this level are digital silence (exact zeros, 16-bit
 # dither, a closed noise gate): never speech, and left out of the level statistics so a
@@ -101,7 +112,6 @@ def silero_regions(audio: np.ndarray, sr: int, cfg: VadConfig, model: Any) -> li
     (0.1 s by default).
     """
     import torch
-    from silero_vad import get_speech_timestamps
 
     if sr not in _SILERO_NATIVE_RATES_HZ:
         from scipy.signal import resample_poly
@@ -118,16 +128,67 @@ def silero_regions(audio: np.ndarray, sr: int, cfg: VadConfig, model: Any) -> li
         "speech_pad_ms": cfg.speech_pad_ms,
         "return_seconds": False,
     }
-    spans = [(s["start"], s["end"]) for s in get_speech_timestamps(wav, model, **options)]
-    if cfg.rescan_gap_sec > 0:
-        spans = sorted(spans + _rescan_gaps(wav, model, spans, round(cfg.rescan_gap_sec * sr),
-                                            options))
+    # inference_mode on top of silero's own no_grad: the same probabilities (checked on 2 min
+    # of a meeting, spans identical) about 13 % faster, because no autograd bookkeeping is
+    # kept for the ~190 model calls per minute.
+    with torch.inference_mode():
+        spans = _silero_spans(wav, model, options)
+        if cfg.rescan_gap_sec > 0:
+            spans = sorted(spans + _rescan_gaps(wav, model, spans,
+                                                round(cfg.rescan_gap_sec * sr), options))
     duration = len(audio) / sr
     return [
         SpeechRegion(start_sec=max(0.0, s / sr), end_sec=min(duration, e / sr))
         for s, e in spans
         if e > s
     ]
+
+
+def _silero_spans(wav: Any, model: Any, options: dict) -> list[tuple[int, int]]:
+    """Silero's speech spans in `wav` (sample indices), as ``get_speech_timestamps(wav, model,
+    **options)`` gives them: its probability of each window from one call into the model
+    (``_one_call_probs``), turned into spans by silero-vad's own second half of
+    get_speech_timestamps (``get_speech_timestamps_from_probs``, silero-vad 6.2); the whole
+    get_speech_timestamps (one Python call per window) when either is missing."""
+    import silero_vad
+
+    from_probs = getattr(silero_vad, "get_speech_timestamps_from_probs", None)
+    probs = _one_call_probs(model, wav, options["sampling_rate"]) if from_probs else None
+    if probs is None:
+        found = silero_vad.get_speech_timestamps(wav, model, **options)
+    else:
+        found = from_probs(probs, audio_length_samples=len(wav), **options)
+    return [(s["start"], s["end"]) for s in found]
+
+
+def _one_call_probs(model: Any, wav: Any, sr: int) -> list[float] | None:
+    """The model's speech probability of every window of `wav` (512 samples at 16 kHz, 256 at
+    8 kHz; the last zero-padded), from its ``audio_forward``: the same values, bit for bit,
+    as get_speech_timestamps' loop of one call per window, which resets the recurrent state
+    first as audio_forward does (opt-vad-fast2: 7 recordings and their 129 rescan stretches).
+    At 16 kHz the same values again from ``_silero_batch`` (opt-vad-batch). None when the model
+    has no audio_forward."""
+    forward = getattr(model, "audio_forward", None)
+    if forward is None:
+        return None
+    if len(wav) == 0:
+        return []
+    import torch
+
+    # silero's TorchScript model (it has _model); under 512 samples its own call, which refuses it
+    if sr == 16000 and len(wav) >= 512 and hasattr(model, "_model"):
+        from audioanalizer._silero_batch import batched
+
+        fast = batched(model)  # None: another network, or values not its own (checked once)
+        if fast is not None:
+            return fast.probs(wav).tolist()
+    rates = _WARMED.setdefault(model, set())
+    if sr not in rates:
+        window = 512 if sr == 16000 else 256
+        for _ in range(_WARM_CALLS):
+            forward(torch.zeros(_WARM_WINDOWS * window), sr)
+        rates.add(sr)
+    return forward(wav, sr).squeeze(0).tolist()
 
 
 def _rescan_gaps(wav: Any, model: Any, spans: list[tuple[int, int]], min_gap: int,
@@ -138,17 +199,14 @@ def _rescan_gaps(wav: Any, model: Any, spans: list[tuple[int, int]], min_gap: in
     Silero carries its recurrent state through the whole file, and after loud speech it
     can stay deaf to a voice 40 dB quieter (a participant far from the microphone): a
     FLEURS recording at -64 dBFS is 12 s of speech on its own and 0 s after a loud one.
-    ``get_speech_timestamps`` resets the state on every call, so each stretch is heard
-    fresh; what it finds stays inside the stretch.
+    ``get_speech_timestamps`` (and ``audio_forward``) reset the state on every call, so each
+    stretch is heard fresh; what it finds stays inside the stretch.
     """
-    from silero_vad import get_speech_timestamps
-
     edges = [0] + [x for s, e in sorted(spans) for x in (s, e)] + [len(wav)]
     found: list[tuple[int, int]] = []
     for a, b in zip(edges[::2], edges[1::2], strict=True):
         if b - a >= min_gap:
-            found.extend((a + s["start"], a + s["end"])
-                         for s in get_speech_timestamps(wav[a:b], model, **options))
+            found.extend((a + s, a + e) for s, e in _silero_spans(wav[a:b], model, options))
     return found
 
 

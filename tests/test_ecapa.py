@@ -417,6 +417,107 @@ def test_synthetic_snapshot_loads_strictly_and_classifies(torch, tmp_path, head)
     assert torch.allclose(from_numpy, single)
 
 
+def test_frames_is_the_feature_frame_count(torch, tmp_path):
+    snap, _states = _write_snapshot(tmp_path, "xvector", torch)
+    clf = ecapa.load_from_snapshot(snap, device="cpu")
+    for n in (8000, 15999, 16000, 16159, 16160, 24001, 47999, 48000):
+        with torch.no_grad():
+            feats = clf.mods["compute_features"](torch.zeros(1, n))
+        assert clf.frames(n) == feats.shape[1], n
+
+
+def test_no_frame_graphs_off_cuda_or_at_zero(torch, tmp_path):
+    snap, _states = _write_snapshot(tmp_path, "xvector", torch)
+    clf = ecapa.load_from_snapshot(snap, device="cpu")
+    assert clf.frame_graphs([16000] * 8, 4) is None  # CPU: classify_batch
+    assert clf.frame_graphs([16000] * 8, 0) is None
+
+
+def _cuda(torch):
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+
+
+def _windows_of(torch, counts: dict[int, int], seed: int) -> list:
+    """Waveforms [1, N] with `counts[f]` of frame count f each (N varies within f's range), in a
+    mixed order, of random audio."""
+    gen = torch.Generator().manual_seed(seed)
+    wavs = []
+    for f, c in counts.items():
+        for k in range(c):
+            n = 160 * (f - 1) + (37 * k) % 160  # 1 + n // 160 == f
+            wavs.append(torch.randn(1, n, generator=gen) * 0.1)
+    order = torch.randperm(len(wavs), generator=gen).tolist()
+    return [wavs[i] for i in order]
+
+
+@pytest.mark.parametrize("head", ["xvector", "cosine"])
+@pytest.mark.parametrize("tf32", [False, True])
+def test_frame_graphs_classify_as_classify_batch_bit_for_bit(torch, tmp_path, head, tf32):
+    _cuda(torch)
+    snap, _states = _write_snapshot(tmp_path, head, torch)
+    clf = ecapa.load_from_snapshot(snap, device="cuda")
+    counts = {101: 1, 150: 3, 151: 5, 230: 2, 301: 6}
+    wavs = _windows_of(torch, counts, seed=3)
+    flags = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = tf32
+    try:
+        graphs = clf.frame_graphs([w.shape[1] for w in wavs], 3)
+        assert graphs is not None
+        for w in wavs:
+            want = clf.classify_batch(w)
+            got = graphs.classify(w)
+            for a, b in zip(got[:3], want[:3], strict=True):
+                assert a.shape == b.shape and a.dtype == b.dtype and torch.equal(a, b)
+            assert got[3] == want[3]
+        assert graphs.failed is None
+        assert graphs.captured == 3  # 150, 151, 301: at least 3 windows; 101 and 230 eager
+        graphs.close()
+        assert graphs.captured == 0
+    finally:
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = flags
+
+
+def test_frame_graphs_beside_another_threads_cuda_work(torch, tmp_path, monkeypatch):
+    """The captures are thread-local: another thread allocating and computing on CUDA meanwhile
+    (as the diarization prefetch's load beside language ID) neither fails nor changes them. The
+    pool is made afresh beside it too (its keeper graph's capture)."""
+    _cuda(torch)
+    import threading
+
+    from audioanalizer import _cudagraph
+
+    monkeypatch.setattr(_cudagraph, "_POOLS", {})
+    snap, _states = _write_snapshot(tmp_path, "xvector", torch)
+    clf = ecapa.load_from_snapshot(snap, device="cuda")
+    wavs = _windows_of(torch, {120: 6, 200: 6, 280: 6}, seed=5)
+    want = [clf.classify_batch(w)[0] for w in wavs]
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def busy():
+        try:
+            while not stop.is_set():
+                a = torch.randn(512, 512, device="cuda")
+                (a @ a).sum().item()
+                torch.empty(int(4e6), device="cuda")  # fresh blocks: the allocator at work
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=busy)
+    t.start()
+    try:
+        graphs = clf.frame_graphs([w.shape[1] for w in wavs], 2)
+        got = [graphs.classify(w)[0] for w in wavs]
+    finally:
+        stop.set()
+        t.join()
+    assert not errors
+    assert graphs.failed is None and graphs.captured == 3
+    assert all(torch.equal(a, b) for a, b in zip(got, want, strict=True))
+    graphs.close()
+
+
 def test_checkpoint_that_does_not_fit_is_rejected(torch, tmp_path):
     snap, states = _write_snapshot(tmp_path, "xvector", torch)
     state = dict(states["classifier"])

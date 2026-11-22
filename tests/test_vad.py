@@ -1,3 +1,4 @@
+import contextlib
 import sys
 import types
 from pathlib import Path
@@ -141,6 +142,15 @@ def _install_fake_silero(monkeypatch, *, load=None, stamps=None, error=None):
     """Fake `silero_vad` + `torch`; get_speech_timestamps converts like the real one
     (return_seconds rounds to `time_resolution` decimals). Returns the call log."""
     calls: dict = {"loads": 0}
+    state = {"inference_mode": False}
+
+    @contextlib.contextmanager
+    def inference_mode():
+        state["inference_mode"] = True
+        try:
+            yield
+        finally:
+            state["inference_mode"] = False
 
     def load_silero_vad():
         calls["loads"] += 1
@@ -153,6 +163,7 @@ def _install_fake_silero(monkeypatch, *, load=None, stamps=None, error=None):
         calls.update(sampling_rate=sampling_rate, n_samples=len(wav),
                      return_seconds=return_seconds)
         calls.setdefault("lengths", []).append(len(wav))
+        calls.setdefault("in_inference_mode", []).append(state["inference_mode"])
         found = stamps(wav) if callable(stamps) else stamps
         if return_seconds:
             return [{k: round(v / sampling_rate, time_resolution) for k, v in s.items()}
@@ -164,6 +175,7 @@ def _install_fake_silero(monkeypatch, *, load=None, stamps=None, error=None):
     silero.get_speech_timestamps = get_speech_timestamps
     torch = types.ModuleType("torch")
     torch.from_numpy = lambda a: a
+    torch.inference_mode = inference_mode
     torch.Tensor = type("Tensor", (), {})  # scipy's array-API check looks it up
     monkeypatch.setitem(sys.modules, "silero_vad", silero)
     monkeypatch.setitem(sys.modules, "torch", torch)
@@ -243,6 +255,7 @@ def test_silero_second_pass_finds_a_quiet_voice_after_a_loud_one(monkeypatch):
     Vad()(ctx)
     assert _spans(ctx.speech_regions) == [(0.0, 2.0), (6.0, 8.0)]
     assert calls["lengths"] == [10 * SR, 8 * SR]  # the whole file, then the 2-10 s gap
+    assert calls["in_inference_mode"] == [True, True]  # both passes, no autograd bookkeeping
 
 
 def test_silero_second_pass_skips_short_gaps_and_is_off_at_zero(monkeypatch):
@@ -264,3 +277,195 @@ def test_silero_inference_errors_are_not_swallowed(monkeypatch):
     ctx = _ctx(np.zeros(SR, dtype=np.float32), backend="silero")
     with pytest.raises(RuntimeError, match="bad input tensor"):
         Vad()(ctx)
+
+
+# ------------------------------------------- silero: probabilities from one call per stretch
+
+
+class _OneCallModel:
+    """A Silero stand-in with audio_forward: one probability per 512-sample window."""
+
+    def __init__(self):
+        self.calls = []
+
+    def audio_forward(self, wav, sr):
+        self.calls.append((len(wav), sr))
+        window = 512 if sr == 16000 else 256
+        return np.full((1, -(-len(wav) // window)), 0.25)
+
+
+def _install_fake_one_call(monkeypatch, model, stamps):
+    """_install_fake_silero plus silero-vad 6.2's get_speech_timestamps_from_probs (and
+    torch.zeros for the warm-up); the fake get_speech_timestamps logs to "lengths"."""
+    calls = _install_fake_silero(monkeypatch, load=lambda: model, stamps=[])
+    sys.modules["torch"].zeros = lambda n: np.zeros(n, dtype=np.float32)
+
+    def from_probs(probs, *, audio_length_samples, sampling_rate, **kwargs):
+        calls.setdefault("from_probs", []).append((len(probs), audio_length_samples, sampling_rate))
+        found = stamps(np.zeros(audio_length_samples)) if callable(stamps) else stamps
+        return [dict(s) for s in found]
+
+    sys.modules["silero_vad"].get_speech_timestamps_from_probs = from_probs
+    return calls
+
+
+def test_silero_probabilities_come_from_one_call_per_stretch_after_a_warm_up(monkeypatch):
+    audio = np.zeros(10 * SR, dtype=np.float32)
+    model = _OneCallModel()
+    calls = _install_fake_one_call(monkeypatch, model, _stateful_silero(len(audio)))
+    ctx = _ctx(audio, backend="silero")
+    ctx.config.vad.rescan_gap_sec = 2.0
+    vad = Vad()
+    vad(ctx)
+    assert _spans(ctx.speech_regions) == [(0.0, 2.0), (6.0, 8.0)]
+    # two tiny warm-up calls, then the whole file and the 2-10 s gap, one call each
+    assert model.calls == [(1024, SR), (1024, SR), (10 * SR, SR), (8 * SR, SR)]
+    assert calls["from_probs"] == [(313, 10 * SR, SR), (250, 8 * SR, SR)]
+    assert "lengths" not in calls  # get_speech_timestamps' loop not used
+    vad(ctx)
+    assert model.calls[4:] == [(10 * SR, SR), (8 * SR, SR)]  # warmed once per model and rate
+
+
+def test_silero_without_from_probs_or_audio_forward_keeps_the_loop(monkeypatch):
+    model = _OneCallModel()
+    calls = _install_fake_silero(monkeypatch, load=lambda: model, stamps=[{"start": 0, "end": SR}])
+    ctx = _ctx(np.zeros(3 * SR, dtype=np.float32), backend="silero")
+    ctx.config.vad.rescan_gap_sec = 0.0
+    Vad()(ctx)  # silero-vad without get_speech_timestamps_from_probs
+    assert model.calls == [] and calls["lengths"] == [3 * SR]
+    assert _spans(ctx.speech_regions) == [(0.0, 1.0)]
+
+
+@pytest.mark.parametrize("rate", [16000, 8000])
+def test_real_silero_one_call_gives_the_loop_s_probabilities_and_spans(rate):
+    torch = pytest.importorskip("torch")
+    silero_vad = pytest.importorskip("silero_vad")
+    if not hasattr(silero_vad, "get_speech_timestamps_from_probs"):
+        pytest.skip("silero-vad without get_speech_timestamps_from_probs")
+    from scipy.signal import resample_poly
+
+    from audioanalizer.pipeline.stages import vad as V
+
+    audio, _, _ = two_speaker_conversation()
+    rng = np.random.default_rng(3)
+    audio = np.concatenate([audio, 0.003 * rng.standard_normal(3 * SR)]).astype(np.float32)
+    if rate != SR:
+        audio = resample_poly(audio, rate, SR).astype(np.float32)
+    wav = torch.from_numpy(audio[: len(audio) - 77])  # a last window that is padded
+    model = silero_vad.load_silero_vad()
+    window = 512 if rate == 16000 else 256
+    options = {"threshold": 0.5, "sampling_rate": rate, "min_speech_duration_ms": 250,
+               "min_silence_duration_ms": 100, "speech_pad_ms": 30, "return_seconds": False}
+    with torch.inference_mode():
+        model.reset_states()
+        loop = []
+        for start in range(0, len(wav), window):
+            chunk = wav[start:start + window]
+            if len(chunk) < window:
+                chunk = torch.nn.functional.pad(chunk, (0, int(window - len(chunk))))
+            loop.append(model(chunk, rate).item())
+        one = V._one_call_probs(model, wav, rate)
+        assert one == loop  # bit for bit
+        lib = [(s["start"], s["end"]) for s in silero_vad.get_speech_timestamps(wav, model, **options)]
+        assert V._silero_spans(wav, model, options) == lib
+        assert V._one_call_probs(model, wav[:0], rate) == []
+
+
+# ------------------------------------------------------------ silero, batched
+
+
+def _real_silero():
+    torch = pytest.importorskip("torch")
+    silero_vad = pytest.importorskip("silero_vad")
+    if not hasattr(torch, "ops"):
+        pytest.skip("a stand-in torch")
+    return torch, silero_vad, silero_vad.load_silero_vad()
+
+
+def _speech_and_hiss():
+    audio, _, _ = two_speaker_conversation()
+    rng = np.random.default_rng(5)
+    return np.concatenate([audio, 0.003 * rng.standard_normal(3 * SR)]).astype(np.float32)
+
+
+def test_batched_silero_gives_audio_forward_s_probabilities_bit_for_bit():
+    torch, _, model = _real_silero()
+    from audioanalizer._silero_batch import batched
+
+    fast = batched(model)
+    assert fast is not None
+    wav = torch.from_numpy(_speech_and_hiss())
+    with torch.inference_mode():
+        for a, b in [(0, len(wav)), (0, 512), (100, 613), (3000, 4023), (7, len(wav) - 77),
+                     (SR, 9 * SR + 1)]:
+            x = wav[a:b]
+            assert torch.equal(fast.probs(x), model.audio_forward(x, 16000).squeeze(0)), (a, b)
+        x = wav[: 3 * SR]
+        assert torch.equal(fast.probs(x, block=7), fast.probs(x))  # blocks of any size
+
+
+@pytest.mark.parametrize("threads", ["1", "2", "3", "4"])
+def test_batched_silero_gives_the_same_values_on_any_number_of_worker_threads(threads, monkeypatch):
+    torch, _, model = _real_silero()
+    from audioanalizer import _silero_batch as SB
+    from audioanalizer import dsp
+
+    fast = SB.batched(model)
+    assert fast is not None
+    monkeypatch.setenv(dsp.CPU_THREADS_ENV, threads)
+    assert SB._pool()[1] == int(threads)
+    wav = torch.from_numpy(_speech_and_hiss())
+    with torch.inference_mode():
+        want = model.audio_forward(wav, 16000).squeeze(0)
+    # blocks split into slices of MIN_ROWS windows or more (200: up to 3 slices), several
+    # blocks queued one ahead, a block shorter than a slice, and outside inference mode (the
+    # workers enter it themselves, so the LSTM takes their tensors)
+    for block in (SB.BLOCK, 200, 130, 7):
+        assert torch.equal(fast.probs(wav, block=block), want), block
+    assert not torch.is_inference_mode_enabled()
+
+
+def test_vad_takes_the_batched_silero_and_finds_the_same_regions(monkeypatch):
+    _, _, model = _real_silero()
+    from audioanalizer import _silero_batch as SB
+    from audioanalizer.pipeline.stages import vad as V
+
+    audio = _speech_and_hiss()
+    cfg = Config().vad
+    cfg.rescan_gap_sec = 2.0
+    assert SB.batched(model) is not None  # its one check (2 s of its own signal) runs here
+    used = []
+    real = SB.SileroBatch.probs
+
+    def probs(self, wav, block=SB.BLOCK):
+        used.append(len(wav))
+        return real(self, wav, block)
+
+    monkeypatch.setattr(SB.SileroBatch, "probs", probs)
+    fast = V.silero_regions(audio, SR, cfg, model)
+    assert used and used[0] == len(audio)  # the whole file, then the stretches left out
+    monkeypatch.setattr(SB, "batched", lambda m: None)
+    assert _spans(fast) == _spans(V.silero_regions(audio, SR, cfg, model))
+
+
+def test_a_network_other_than_silero_6_s_keeps_the_model_s_own_call():
+    _real_silero()
+    from audioanalizer import _silero_batch as SB
+
+    class Other:
+        _model = None
+
+        def audio_forward(self, x, sr):
+            raise AssertionError("not called for the check")
+
+    assert SB.batched(Other()) is None
+
+
+def test_a_batched_form_whose_values_differ_is_not_used(monkeypatch):
+    _, silero_vad, _ = _real_silero()
+    from audioanalizer import _silero_batch as SB
+
+    real = SB.SileroBatch.probs
+    monkeypatch.setattr(SB.SileroBatch, "probs",
+                        lambda self, wav, block=SB.BLOCK: real(self, wav, block) + 1e-7)
+    assert SB.batched(silero_vad.load_silero_vad()) is None  # a model not checked yet

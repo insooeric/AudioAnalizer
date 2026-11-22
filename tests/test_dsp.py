@@ -4,6 +4,7 @@ frame masks."""
 
 from __future__ import annotations
 
+import itertools
 import tracemalloc
 
 import numpy as np
@@ -222,3 +223,102 @@ def test_mask_from_spans_uses_actual_frame_times():
     sel = times[m]
     assert sel.min() >= 3590.0 and sel.max() <= 3591.0
     assert len(sel) == pytest.approx(1.0 / hop, abs=1)
+
+# review DSP-02: the frames without a padded copy of the whole signal ---------------------
+
+
+def _padded_frames(x, sr, frame_sec, hop_sec):
+    """frame_signal before DSP-02: one sliding window over the zero-padded signal."""
+    x = np.asarray(x, dtype=np.float64).ravel()
+    frame_len = max(1, round(frame_sec * sr))
+    hop = max(1, round(hop_sec * sr))
+    n_frames = 1 + len(x) // hop
+    pad = frame_len // 2
+    xp = np.pad(x, (pad, pad + frame_len))
+    frames = np.lib.stride_tricks.sliding_window_view(xp, frame_len)[: n_frames * hop : hop]
+    return frames, np.arange(n_frames) * (hop / sr)
+
+
+@pytest.mark.parametrize("n", [0, 1, 7, 159, 160, 161, 401, 16000, 16000 * 3 + 77])
+@pytest.mark.parametrize("frame_sec,hop_sec", [(0.025, 0.01), (0.03, 0.01), (0.0417, 0.01),
+                                               (0.005, 1.0 / SR), (0.01, 0.01), (0.1, 0.005)])
+def test_frames_are_those_of_the_padded_signal(n, frame_sec, hop_sec):
+    x = np.random.default_rng(n).normal(0, 0.1, n)
+    ref, ref_t = _padded_frames(x, SR, frame_sec, hop_sec)
+    got, t = dsp.frame_signal(x, SR, frame_sec, hop_sec)
+    assert got.shape == ref.shape and len(got) == len(ref)
+    np.testing.assert_array_equal(t, ref_t)
+    rng = np.random.default_rng(n + 1)
+    cuts = sorted({0, len(ref), *rng.integers(0, len(ref) + 1, 6).tolist()})
+    for a, b in itertools.pairwise(cuts):
+        block = got[a:b]
+        assert block.strides == ref[a:b].strides and not block.flags.writeable
+        np.testing.assert_array_equal(block, ref[a:b])
+    np.testing.assert_array_equal(got[:], ref)
+    with pytest.raises(TypeError):
+        got[::2]
+
+
+@pytest.mark.parametrize("hum", [False, True])
+def test_level_and_pitch_tracks_are_those_of_the_padded_frames(monkeypatch, hum):
+    x, _ = render([SynthTurn(SynthSpeaker("a", 120.0), 0.3, 4.0)], 5.0)
+    x = x.astype(np.float64) + (0.01 * np.sin(2 * np.pi * 60 * np.arange(len(x)) / SR) if hum else 0)
+
+    def tracks():
+        raw, t = dsp.rms_db_track(x, SR, 0.025, 0.01)
+        lvl, _ = dsp.ac_level_db_track(x, SR, 0.03, 0.01)
+        f0 = dsp.f0_track(x, SR, frame_sec=2.5 / 60, hop_sec=0.01, noise_floor_db=-60.0)
+        return raw, t, lvl, f0.f0_hz, f0.clarity, f0.voiced, f0.rms_db
+
+    new = tracks()
+    monkeypatch.setattr(dsp, "frame_signal", _padded_frames)
+    old = tracks()
+    for a, b in zip(new, old, strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_a_level_track_holds_no_padded_copy_of_the_signal():
+    x = np.random.default_rng(3).normal(0, 0.1, SR * 300)  # longer than two blocks of frames
+    tracemalloc.start()
+    try:
+        dsp.rms_db_track(x, SR, 0.025, 0.01)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < x.nbytes / 3  # the padded copy alone was x.nbytes and more; now a block's
+
+# review DSP-01: the hum PSD for the bins it reads ----------------------------------------
+
+
+@pytest.mark.parametrize("fft_values", [None, 8 * 1024, 40 * 1024])
+@pytest.mark.parametrize("n,nperseg", [(5000, 1024), (1024 * 151 + 9, 1024), (SR * 70 + 5, 4 * SR),
+                                       (SR * 3, 4 * SR), (300 * 512 + 3, 1023)])
+def test_a_psd_band_is_the_whole_psd_s_bins(monkeypatch, fft_values, n, nperseg):
+    if fft_values is not None:
+        monkeypatch.setattr(dsp, "_WELCH_FFT_VALUES", fft_values)  # FFT batches of 8 / 40 rows
+    rng = np.random.default_rng(n)
+    x = rng.normal(0, 0.05, n) + 0.02 * np.sin(2 * np.pi * 60 * np.arange(n) / SR)
+    f, p = dsp.welch_psd(x, SR, nperseg)
+    for lo, hi in [(34.0, 76.0), (0.0, 30.0), (7900.0, 8000.0), (0.0, 8000.0), (100.0, 100.1)]:
+        g, q = dsp.welch_psd(x, SR, nperseg, f_range=(lo, hi))
+        sel = (f >= lo) & (f <= hi)
+        np.testing.assert_array_equal(g, f[sel])
+        np.testing.assert_array_equal(q, p[sel])
+
+
+def test_hum_is_found_from_the_band_as_from_the_whole_psd(monkeypatch):
+    rng = np.random.default_rng(9)
+    n = SR * 30
+    noise = rng.normal(0, 0.05, n)
+    whole = dsp.welch_psd
+
+    def full(x, sr, nperseg=dsp.WELCH_NPERSEG, f_range=None):
+        return whole(x, sr, nperseg)
+
+    for hz, amp in [(50.0, 0.02), (60.0, 0.02), (60.0, 0.0005), (55.0, 0.02), (None, 0.0)]:
+        x = noise + (amp * np.sin(2 * np.pi * hz * np.arange(n) / SR) if hz else 0)
+        got = dsp.hum_frequency_hz(x, SR)
+        monkeypatch.setattr(dsp, "welch_psd", full)
+        ref = dsp.hum_frequency_hz(x, SR)
+        monkeypatch.setattr(dsp, "welch_psd", whole)
+        assert got == ref

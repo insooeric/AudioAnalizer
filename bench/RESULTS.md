@@ -1454,6 +1454,165 @@ alone, 400 FLEURS pt_br utterances: raw +1.82 (+1.17 to +2.49), with the digit s
 but neither condition holds, so Portuguese stays on Qwen3-ASR and the fine-tune is not in
 `configs/finetuned.yaml`.
 
+Tamil (2026-11-17; Common Voice 27 ta, 135 h) goes to Whisper in the default routing, so Whisper
+alone is the pipeline's route. Its rule, as for Italian, German and Spanish: clearly better on
+Common Voice and no worse on FLEURS (paired interval covering 0 or below it). Common Voice ta
+(1,000 test clips, unseen speakers, word units with Tamil's vowel signs kept in their words):
+51.40 -> 32.89 % (-18.51, -20.03 to -17.03). FLEURS ta_in, 400 utterances: 58.02 -> 45.27 %
+(-12.75, -15.74 to -9.77); without a digit in the reference 57.61 -> 42.97, with one 59.31 ->
+52.52 (-6.79, -11.97 to -1.73). text2num has no Tamil, so FLEURS is scored raw and the pipeline
+keeps the numbers as written. Both conditions hold: `configs/finetuned.yaml` routes Tamil to
+its fine-tune.
+
+Georgian (2026-11-17; Common Voice 27 ka, 170 h) goes to Whisper in the default routing too, with
+the same rule. Common Voice ka (1,000 test clips, unseen speakers): 70.13 -> 13.02 % (-57.12,
+-58.77 to -55.51). FLEURS ka_ge, 400 utterances, Whisper alone: 78.48 -> 46.75 % (-31.73, -34.85
+to -28.56); without a digit in the reference 78.21 -> 45.22, with one 79.53 -> 52.74 (-26.78,
+-33.68 to -20.01; base wrote a digit in 30 of 400 hypotheses, the fine-tune in none). text2num
+has no Georgian, so FLEURS is scored raw. Both conditions hold: `configs/finetuned.yaml` routes
+Georgian to its fine-tune.
+
+Galician (2026-11-17; Common Voice 27 gl) goes to Whisper in the default routing, with the same
+rule. Common Voice gl (1,000 test clips, unseen speakers): 13.19 -> 2.11 % (-11.07, -11.98 to
+-10.18). FLEURS gl_es, 400 utterances, Whisper alone: 15.58 -> 9.50 % (-6.08, -7.22 to -4.94);
+without a digit in the reference 15.37 -> 6.87 (-8.50, -9.70 to -7.34), with one 16.38 -> 19.38
+(+3.00, +0.20 to +5.84): the fine-tune writes numbers as words (base wrote a digit in 75 of 400
+hypotheses, the fine-tune in none) and text2num has no Galician. Both conditions of the rule hold
+(the whole set): `configs/finetuned.yaml` routes Galician to its fine-tune. Rules of our own
+(2026-11-18, `text.numbers.gl_digit_groups`, RAG grammar, written before reading test output; no
+dependency) now turn its number words into digits, as text2num does for the other routes:
+rescored, the fine-tune comes to 7.94 % on the whole set (base 15.58, -7.64, -8.64 to -6.64),
+10.94 % on the sentences with a digit (-5.44 against base, -7.66 to -3.39) and 7.15 % on the
+rest (6.87 raw: FLEURS spells some numbers out, "nove persoas", "cinco veces").
+
+Dutch (2026-11-19; Common Voice 27 nl) goes to Qwen3-ASR by default, so it is held to
+Portuguese's rule. Common Voice nl (1,000 test clips, unseen speakers): 4.67 -> 3.61 % (-1.06,
+-1.48 to -0.66). Through the pipeline against Qwen3-ASR (`bench_pipe.ps1`, the 364 FLEURS nl_nl
+test utterances in sessions of about 10 minutes): 25.11 -> 8.04 % per utterance (-17.07, -18.95 to
+-15.31). Most of that gap is not the transcript: Qwen3-ASR writes no word timings for Dutch, so
+the default's words land in neighbouring utterances and are counted twice, once as deleted and
+once as inserted. Scored with each edit charged to the reference utterance it falls in within the
+session (`ops/msi/tests/session_paired.py`), it is 10.13 -> 7.58 % (-2.54, -3.71 to -1.52), still
+clearly better; since 2026-11-20 the first condition needs both intervals below 0
+(`pipe_gate.py`). Whisper alone, 400 FLEURS nl_nl utterances: 6.56 -> 6.53 % (-0.04, -0.53 to
++0.43); with the digit step 6.47 -> 6.31 (-0.16, -0.63 to +0.29); with a digit in the reference
+9.12 -> 9.80 (+0.68, -0.75 to +2.20). Both conditions hold: `configs/finetuned.yaml` routes Dutch
+to its fine-tune.
+
+Swedish (2026-11-18; Common Voice 27 sv-SE) goes to Qwen3-ASR by default, with Portuguese's rule.
+Common Voice sv-SE (1,000 test clips, unseen speakers): 7.66 -> 6.33 % (-1.33, -1.83 to -0.85).
+Through the pipeline against Qwen3-ASR (`bench_pipe.ps1`, 400 FLEURS sv_se test utterances in
+sessions): 35.54 -> 10.48 % per utterance (-25.05, -26.97 to -23.01); assignment-blind -11.57
+(-13.07 to -10.20). Whisper alone, the same 400: 8.68 -> 8.44 % (-0.24, -0.69 to +0.17); without a
+digit in the reference 8.24 -> 7.77 (-0.48, -0.88 to -0.07), with one 10.78 -> 11.67 (+0.89, -0.49
+to +2.33). text2num has no Swedish, so FLEURS is scored raw. Both conditions hold:
+`configs/finetuned.yaml` routes Swedish to its fine-tune.
+
+Romanian (2026-11-19; Common Voice 27 ro) goes to Qwen3-ASR by default, with Portuguese's rule.
+Common Voice ro (1,000 test clips, unseen speakers): 12.08 -> 9.95 % (-2.13, -3.07 to -1.15). As
+first run, Whisper alone on 400 FLEURS ro_ro utterances came out 9.42 -> 16.09 % (+6.67, +5.84 to
++7.49): the fine-tune writes s and t with the cedilla (ş ţ) in 694 of its 1,105 such letters,
+the legacy forms of the comma-below letters (ș ț) that FLEURS and base Whisper write, so each
+such word counted as an error. The STT now writes Romanian with the comma-below letters whatever
+the model wrote (`stt.standard_letters`, `text.orthography`, on by default; base Whisper's output
+is unchanged by it, Qwen3-ASR's 18 cedillas on the set become comma-below). Scored with it: Whisper
+alone 9.42 -> 9.23 % (-0.18, -0.66 to +0.28; no digit in the reference 8.50 -> 8.35, with one
+12.73 -> 12.43); through the pipeline against Qwen3-ASR (`bench_pipe.ps1`, 400 utterances in
+sessions) 32.19 -> 10.97 % per utterance (-21.23, -23.10 to -19.53), assignment-blind -10.98
+(-12.51 to -9.60); with the cedillas left the gate passed too (-14.83, -16.76 to -13.06; -4.58,
+-6.17 to -3.11). text2num has no Romanian, so FLEURS is scored raw. Both conditions hold:
+`configs/finetuned.yaml` routes Romanian to its fine-tune.
+
+Turkish (2026-11-18; Common Voice 27 tr) goes to Qwen3-ASR by default, with Portuguese's rule.
+Common Voice tr (1,000 test clips, unseen speakers): 12.15 -> 7.39 % (-4.76, -5.81 to -3.80). As
+first run, Whisper alone on 400 FLEURS tr_tr utterances came out 9.23 -> 9.80 % (+0.58, -0.22 to
++1.39), over the limit: better without a digit in the reference (-0.86, -1.63 to -0.14), 6.73
+points worse with one (+4.16 to +9.18), as the fine-tune spells numbers out ("bin dokuz yüz
+doksanda" where FLEURS writes "1990'da"; hypotheses with a digit: base 99, fine-tune 39; 75
+references have one), and text2num has no Turkish. Turkish number rules (`text.numbers`
+`tr_digit_groups`, 2026-11-20, set from the grammar and the TDK spelling rules before any Turkish
+output was looked at: digits with case endings after an apostrophe, dot groups from 10,000,
+"yüzde" as %, small numbers alone and fractions, ordinals and the like left as words) now run on
+the fine-tune's route. Scored with them on the stored outputs: Whisper alone 9.23 -> 8.96 % (-0.26,
+-0.93 to +0.38; no digit in the reference -0.39, with one +0.31); through the pipeline against
+Qwen3-ASR 24.98 -> 9.15 % per utterance (-15.83, -17.24 to -14.48), assignment-blind -3.45 (-4.33
+to -2.57). The rules also turn numbers FLEURS keeps as words into digits ("yedi dünya harikası",
+"gözünüzü dört açın") and once read "yüz" (face) as 100; on the sentences without a digit the
+fine-tune's lead over base drops from -0.86 to -0.39. Both conditions hold: `configs/finetuned.yaml`
+routes Turkish to its fine-tune.
+
+Macedonian (2026-11-21; Common Voice 27 mk, Google Cloud run d04) goes to Qwen3-ASR by default, with
+Portuguese's rule. Common Voice mk (1,000 test clips, unseen speakers): 21.69 -> 13.91 % (-7.78, -8.66
+to -6.96). Through the pipeline against Qwen3-ASR (`bench_pipe.ps1`, 400 FLEURS mk_mk utterances in
+sessions): 31.46 -> 18.89 % per utterance (-12.57, -14.36 to -10.78), assignment-blind -5.08 (-6.37
+to -3.73). Whisper alone, the same 400: 18.21 -> 15.72 % (-2.49, -3.95 to -0.84; no digit in the
+reference 17.73 -> 15.28, with one 19.96 -> 17.29). text2num has no Macedonian, so FLEURS is scored
+raw. Both conditions hold: `configs/finetuned.yaml` routes Macedonian to its fine-tune.
+
+Greek (2026-11-21; Common Voice 27 el, run d04) is not routed to its fine-tune. Common Voice el:
+14.02 -> 11.03 % (-2.99, -3.76 to -2.20); through the pipeline against Qwen3-ASR 35.46 -> 17.16 % per
+utterance (-18.30, -20.10 to -16.52), assignment-blind -11.59 (-12.95 to -10.28); but Whisper alone on
+400 FLEURS el_gr 12.50 -> 13.17 % (+0.67, +0.03 to +1.32; no digit in the reference +0.71, with one
++0.53), over the 0.5-point limit. Of the fine-tune's 60 extra errors (1,174 against 1,114 in 8,912
+words), 18 are "δυο" for FLEURS's "δύο" and 5 "δε" for "δεν", spellings Greek allows both ways; the rest
+is spread thin. Not rewritten to pass the limit: the second condition fails.
+
+**Greek moves to the Whisper tier** (2026-11-21). Greek reached Qwen3-ASR as one of its other
+languages; its tier had never been measured. The same 400 FLEURS el_gr utterances through the
+whole STT path (`bench_pipe.ps1`, sessions, base Whisper large-v3 in the first Whisper tier,
+`cfg_pipe_el_whisper.yaml`): against the default 35.46 -> 15.53 % per utterance (-19.93, -21.83 to
+-18.08; no digit in the reference -19.77, with one -20.50), assignment-blind 28.16 -> 14.99 % (-13.17,
+-14.74 to -11.75). It also beats the fine-tune's route: 17.16 -> 15.53 % per utterance (-1.63, -2.59
+to -0.71), 16.57 -> 14.99 % assignment-blind. Chunks on Qwen3-ASR 327 -> 47 (the rest Whisper's), and
+the 400 took 1,765 -> 1,352 s (1.31x). FLEURS is the only Greek set here (VoxPopuli has no Greek).
+`_default_tiers` now lists el with es de it ja. The whole A/B suite (33 items) against the arm before
+was identical apart from VoxPopuli pieces the language ID hears as Greek, now on Whisper forced to
+Greek: French 13.35 -> 13.02 % (the Greek chair's words outside the reference cut from 10 to 2, so
+in substance a small loss), Italian 19.56 -> 19.53 % (cleaner sentences), English 7.20 -> 7.20 %
+(one piece of Greek-accented English written in Greek letters, "Σπεσίφικα", where Whisper hears
+Greek itself; another reads better).
+
+**Dutch, Swedish, Romanian, Turkish and Macedonian were measured for the Whisper tier** (2026-11-21),
+the same way (400 FLEURS utterances each, base Whisper large-v3 in the first Whisper tier against the
+default's Qwen3-ASR, `cfg_pipe_<l>_whisper.yaml`). Per utterance: nl 25.11 -> 7.92 % (-17.19, -19.13
+to -15.38), sv 35.54 -> 10.80 % (-24.74, -26.64 to -22.72), ro 32.26 -> 11.34 % (-20.92, -22.73 to
+-19.23), tr 24.98 -> 9.92 % (-15.06, -16.55 to -13.53), mk 31.46 -> 20.11 % (-11.34, -12.99 to
+-9.86). Assignment-blind: nl -2.69 (-3.83 to -1.70), sv -11.24 (-12.72 to -9.81), ro -10.99 (-12.48
+to -9.59), tr -2.78 (-3.81 to -1.63), mk -3.85 (-5.03 to -2.72). Indonesian stays on Qwen3-ASR:
+-7.81 (-8.94 to -6.73) per utterance but -0.13 (-0.87 to +0.62) assignment-blind. With
+`configs/finetuned.yaml` the five go to their fine-tunes as before. The whole A/B suite against the
+arm before decides (VoxPopuli and the English sets show pieces wrongly heard as one of them).
+It did not pass with all five (arm new55 against new54, full suite, 2026-11-21): FLEURS it +0.21
+(-0.08 to +0.50), VoxPopuli en +0.17 (+0.00 to +0.41), meetings summed WER 151.97 -> 152.04, de
+FLEURS -0.09 and VoxPopuli de -0.05 better, the rest level; 0.99x overall, AMI TS3003a 0.89x.
+Language ID hears TS3003a's Dutch-accented English as Dutch (16-710 s and 1108-1400 s at 0.94):
+forced to Dutch, Whisper's own check sent 25 chunks back to English, 8 were decoded both ways and
+kept Dutch (most then decoded again as the file's minority language), and it left "Al een nieuw blank sheet." in the transcript; its STT went 168 -> 197 s. In VoxPopuli
+English a forced-Dutch piece wrote "Hezbollah en Hamas". FLEURS it lost words at session joins
+("aria e fuoco" -> "aria. Le", "Lakha Singh" -> "La Kasing") where pieces that had gone to
+Qwen3-ASR went to Whisper (likely heard as Romanian; not logged per piece). Dutch goes back to
+Qwen3-ASR; arm new56 (sv ro tr mk) tests whether Romanian costs Italian.
+With sv ro tr mk (arm new56 against new54, full suite, 2026-11-22) TS3003a, VoxPopuli de and the
+meetings' WER came back level (EN2002a 29.08 -> 29.06 stays, a chunk heard as Swedish), 1.00x
+overall; still worse: FLEURS it +0.21 (-0.08 to +0.50), its 13 changed utterances word for word the
+same as new55's, and VoxPopuli en +0.04 (+0.00 to +0.14, "legislations"); FLEURS de -0.09 stays.
+So the Italian cost is in one of sv ro tr mk; Romanian is held back and arm new57 (sv tr mk) tests it.
+With sv tr mk (arm new57 against new54, full suite, 2026-11-22) all 23 utterance sets are level to the
+hundredth, FLEURS it and de and VoxPopuli en included, and so are the meetings but EN2002a: 29.08 ->
+29.06, the chunk at 38-43 s heard as Swedish, decoded as Swedish and as Luxembourgish, kept
+Luxembourgish and written in English as before, without an inserted "Yes."; 1.00x overall (5914 ->
+5938 s). **Swedish, Turkish and Macedonian move to the Whisper tier; Dutch and Romanian stay on
+Qwen3-ASR.** Romanian's own gain on FLEURS ro (-10.99 assignment-blind) is given up because Italian
+pieces with part of their posterior on Romanian then went to Whisper instead of Qwen3-ASR and lost
+words at session joins (German ones gained a few, FLEURS de -0.09: not equal or better everywhere).
+
+Malay (2026-11-21, run d04) has no fine-tune: Common Voice ms has 34 test clips, on which base and
+fine-tune both score 3.68 % (no difference), so the adapter was not exported.
+
+Indonesian (2026-11-20) is not routed to its fine-tune: through the pipeline -8.55 per utterance
+(-9.67 to -7.47) but -0.62 (-1.32 to +0.05) assignment-blind, an interval that does not stay below
+0.
+
 The English accent model (CommonAccent's ECAPA trained whole on Common Voice English
 accents, `ecapa_finetune.py`, run f3): on 4,206 test clips of 1,111 held-out speakers, clip
 accuracy over 16 accents 0.418 -> 0.472 (+0.055, +0.040 to +0.069), balanced accuracy
@@ -1526,14 +1685,67 @@ Spanish, northern / central Spain), so the pipeline reports most Spanish speaker
   chunk can come out differently on the next run. Most runs never reach that path;
   where they do (the Japanese chunk read twice), a re-run can differ by a few points.
 - **Missing sets.** TED-LIUM is not in the mirror used (hf-audio/esb-datasets-test-only-sorted).
-- **No Scribe run.** Every Scribe number here is someone else's: the leaderboard paper's
-  per-language averages and a third party's per-dataset numbers with its own protocol.
-  Nothing in this file compares the two systems on the same audio; `run_scribe.py` does,
-  with the key holder's API key.
+- **Two Scribe runs so far.** Except for "Scribe v3 on the same meeting audio" (one 5-minute
+  AMI excerpt) and "Scribe v3 on FLEURS Korean" below, every Scribe number here is someone
+  else's: the leaderboard paper's per-language averages and a third party's per-dataset
+  numbers with its own protocol.
 - **Written form counts.** FLEURS is scored after the basic rules only, so "2,4" against
   "zwei komma vier" is two errors; the English sets use Whisper's English normaliser,
   which maps most such differences. The basic rules also delete words in parentheses,
   from the reference too (see FLEURS for what that does).
+
+## Scribe v3 on the same meeting audio (2026-11-16)
+
+EN2002b is an AMI meeting never used to tune anything here (four speakers, natural, not
+role-played). Its 5-minute excerpt EN2002b-5m (229.54-523.00 s) is the window with the most
+annotated overlap, 52 % of the speech against the meeting's 27 %, chosen by a rule fixed
+before any output was seen. Both systems got the same 16 kHz Mix-Headset excerpt and were
+scored by `score_meeting.py --window` against the AMI manual annotations (1,144 reference
+words). Scribe v3 through `run_scribe.py` (diarize on); this pipeline with
+`configs/default.yaml` on an RTX 3060 6 GB.
+
+| Metric | Scribe v3 | This pipeline |
+|---|---|---|
+| WER | **33.39 %** (100 sub, 256 del, 26 ins) | 36.10 % (192 sub, 169 del, 52 ins) |
+| cpWER (who said what) | 34.09 % | **31.73 %** |
+| Deleted words in overlap | 234 | 148 |
+| DER segments, collar 0.25 s | 60.87 % (see below) | 32.56 % |
+| Time for 4.9 min of audio | 11 s (cloud) | 4.4 min (local) |
+
+- Scribe writes slightly more of the words right; this pipeline gets more of them to the
+  right speaker, mostly by transcribing overlapped speech that Scribe leaves out (DiCoW per
+  diarized speaker, above). A first run of ours without DiCoW (its model was missing from
+  the second PC's cache) had WER 34.62 % but cpWER 55.94 %.
+- One excerpt of 1,144 words does not rank the two systems: 2-3 points is within what
+  another excerpt could reverse. More held-out excerpts would give an interval.
+- Scribe's DER is not like for like: its API gives each word one speaker, never two at
+  once, so in this excerpt it reports 194 s of speech against a reference where half the
+  time two or more people talk. WER and cpWER compare the same thing on both sides.
+
+## Scribe v3 on FLEURS Korean (2026-11-22)
+
+The A/B suite's 100 FLEURS ko_kr utterances (seed 0, the same three sessions of 8.8, 8.6 and
+3.5 min with 2 s gaps, bench code of arm new54), uploaded once to Scribe v3 (language
+detected, `D:\aa-train\tests\scribe_set.ps1`, answers cached in
+`D:\aa-runs\scribe_fleurs_ko_kr\`), against this pipeline's run of the same audio in the
+new54 full suite (Qwen3-ASR on every utterance). CER, 4,509 reference characters:
+
+| Metric | Scribe v3 | This pipeline |
+|---|---|---|
+| CER per utterance | **1.66 %** | 3.42 % (difference -1.75, -2.42 to -1.18) |
+| CER assignment-blind (each session's words joined) | **1.66 %** | 2.62 % |
+| substitutions / deletions / insertions, assignment-blind | 32 / 4 / 39 | 68 / 11 / 39 |
+| utterances better / level / worse than the other | 40 / 57 / 3 | 3 / 57 / 40 |
+
+- About 0.8 of the 1.75 points is assignment, not hearing: in five places the first word of
+  an utterance ("스펙트럼의", "여행자들은", "시골길", "누가", "대학") is written at the end of the
+  utterance before it, across the 2 s gap, so its timing puts it in the wrong utterance.
+  Scribe's word times put every word in its own utterance.
+- The rest is hearing and written form: names (리셴룽 -> 리셸룬, 코차모 -> 푸차무; both
+  wrote 웡칸셍 as 원칸생), words (휘저은 -> 회전, 진눈깨비 -> 짖는 개비, 화재 -> 화대,
+  내리쬠 -> 뇌리째밀, 비시 -> B.C.), and numbers spelled out (30마리 -> 삼십 마리;
+  Scribe spells out 1~3 too).
+- One set of read speech; no Korean conversation or meeting audio was compared.
 
 ## Published numbers used for comparison
 

@@ -59,7 +59,14 @@ from collections import Counter, defaultdict
 import numpy as np
 
 from audioanalizer.config import ThresholdsConfig
-from audioanalizer.pipeline.base import Context, DiarSegment, SttSegment, Turn, union_spans
+from audioanalizer.pipeline.base import (
+    Context,
+    DiarIndex,
+    DiarSegment,
+    SttSegment,
+    Turn,
+    union_spans,
+)
 from audioanalizer.schema import output as S
 from audioanalizer.text.lexicons import Lexicons
 from audioanalizer.text.tokenize import tokenize
@@ -392,6 +399,7 @@ def _transcript_counts(ctx: Context, speech: dict[str, _Speech]) -> _TranscriptC
     starts = {spk: [t.start_sec for t in ts] for spk, ts in by_spk.items()}
 
     out = _TranscriptCounts({s.speaker_id for s in segs if s.speaker_id is not None})
+    near = DiarIndex(segs)  # overlaps_with's candidates (review EVI-04: all pairs were scanned)
     for i, s in enumerate(segs):
         latest = {}
         for spk, ts in by_spk.items():
@@ -412,9 +420,9 @@ def _transcript_counts(ctx: Context, speech: dict[str, _Speech]) -> _TranscriptC
         flags["is_backchannel"] = backchannel
         flags["overlaps_with"] = [
             j
-            for j, o in enumerate(segs)
+            for j in near.overlapping_indices(s.start_sec, s.end_sec)
             if j != i
-            and o.speaker_id != s.speaker_id
+            and (o := segs[j]).speaker_id != s.speaker_id
             and _overlap(s.start_sec, s.end_sec, o.start_sec, o.end_sec) > 0
         ]
         if is_q[i]:

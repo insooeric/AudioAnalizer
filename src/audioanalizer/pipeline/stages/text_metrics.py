@@ -318,15 +318,38 @@ class _Sentence:
 
 
 class _SpanIndex:
-    """Merged spans with a fast "does (a, b) overlap any of them" test."""
+    """Merged spans with a fast "does (a, b) overlap any of them" test, and subtract_spans /
+    _intersect against them that read only the spans near the other list (2026-11-19, review
+    LXS-03: every window of the rate curve and every utterance or piece of the untimed and
+    acoustic-syllable paths sorted and walked the whole list). subtract_spans skips the holes
+    ending by a span's start and stops at the first one starting at or after its end, so the
+    spans left out are ones it never cuts with: the results are its results, bit for bit."""
 
     def __init__(self, spans: list[Span]):
         self.spans = union_spans(spans)
         self._ends = [e for _, e in self.spans]
+        self._starts = [s for s, _ in self.spans]
 
     def overlaps(self, a: float, b: float) -> bool:
         k = bisect.bisect_right(self._ends, a)
         return k < len(self.spans) and self.spans[k][0] < b
+
+    def near(self, a: float, b: float) -> list[Span]:
+        """The spans that end after `a` and start before `b` (all of them for a NaN bound)."""
+        if not a <= b:
+            return self.spans
+        lo = bisect.bisect_right(self._ends, a)
+        return self.spans[lo:bisect.bisect_left(self._starts, b, lo)]
+
+    def cut(self, x: list[Span]) -> list[Span]:
+        """subtract_spans(x, self.spans)."""
+        x = union_spans(x)
+        return subtract_spans(x, self.near(x[0][0], x[-1][1])) if x else []
+
+    def meet(self, x: list[Span]) -> list[Span]:
+        """_intersect(x, self.spans)."""
+        x = union_spans(x)
+        return subtract_spans(x, self.cut(x)) if x else []
 
 
 # ============================================================================ stage
@@ -349,7 +372,23 @@ class TextMetrics:
         self._accent_cache: dict[tuple[str, str], tuple[Any, str | None]] = {}
         self._accent_calibrated: dict[str, bool] = {}  # speaker -> their label came calibrated
 
+    def preload(self, ctx: Context) -> None:
+        """Start the sentiment model's load on a thread when this run's text will need it (the
+        laya backend and some transcript text): the runner calls it from prosody's start
+        (runner._LOAD_AT), and this stage's own load then waits for it (opt-tail, 2026-11-17)."""
+        tcfg = ctx.config.text
+        if tcfg.sentiment_backend == "laya" and any(s.text.strip() for s in ctx.stt_segments):
+            sentiment_mod.preload(tcfg)
+
     def __call__(self, ctx: Context) -> None:
+        try:
+            self._run(ctx)
+        finally:
+            sentiment_mod.settle()  # no preload left running past this stage
+
+    def _run(self, ctx: Context) -> None:
+        # this run's speakers only: the ids repeat from file to file (review LCP-14)
+        self._accent_calibrated.clear()
         cfg = ctx.config
         lex = Lexicons(cfg.data_dir)
         support = _Support()
@@ -645,7 +684,7 @@ def _speech(ctx: Context, spk: str, units: list[list[_Unit]], langs: list[str]) 
     untimed: list[Span] = []
     if timed:
         runs = _timed_runs(ctx, with_words, units, langs, other)
-        loose = _untimed_runs(ctx, without, units, langs, other, diar) if without else []
+        loose = _untimed_runs(ctx, without, units, langs, other, _SpanIndex(diar)) if without else []
         untimed = union_spans(subtract_spans([r.span for r in loose], other.spans))
         floor = union_spans([r.span for r in runs] + untimed)
         pauses, pause_after, masked = _pauses(runs, ctx.config.thresholds.pause_min_sec,
@@ -653,7 +692,7 @@ def _speech(ctx: Context, spk: str, units: list[list[_Unit]], langs: list[str]) 
         untimed = union_spans(untimed + masked)  # what pauses there were is unknown
         runs = sorted(runs + loose, key=lambda r: r.span)
     else:
-        runs = _untimed_runs(ctx, utts, units, langs, other, diar)
+        runs = _untimed_runs(ctx, utts, units, langs, other, _SpanIndex(diar))
         floor = subtract_spans([r.span for r in runs], other.spans)
         pauses, pause_after = [], set()
     _mark_turn_context(ctx, spk, runs)
@@ -709,7 +748,7 @@ def _untimed_runs(
     units: list[list[_Unit]],
     langs: list[str],
     other: _SpanIndex,
-    diar: list[Span],
+    diar: _SpanIndex,
 ) -> list[_Run]:
     """Runs of whole utterances; each utterance spans the speaker's diarized speech in it."""
     segs = ctx.stt_segments
@@ -718,7 +757,7 @@ def _untimed_runs(
     max_end = 0.0
     for i in sorted(utts, key=lambda i: (segs[i].start_sec, segs[i].end_sec)):
         seg = segs[i]
-        cover = _intersect([(seg.start_sec, seg.end_sec)], diar)
+        cover = diar.meet([(seg.start_sec, seg.end_sec)])
         extent = (cover[0][0], cover[-1][1]) if cover else (seg.start_sec, seg.end_sec)
         p = _Piece(i, langs[i], _flag(ctx, i, "is_question"), units=_spread(units[i], extent))
         if not runs or _floor_breaks(max_end, extent[0], other, lapse):
@@ -1023,7 +1062,8 @@ def _syllable_rates(
     out; a piece of speech with no nucleus is a detection miss, not zero syllables, so it
     is left out too (all None when nothing is left)."""
     nuclei = sorted(ctx.syllable_nuclei_sec)
-    overlaps = ctx.overlap_spans()
+    overlaps = _SpanIndex(ctx.overlap_spans())
+    diar = _SpanIndex(sp.diar)
     syllables = 0
     timed_syllables = 0  # of the utterances with word timings (the articulation rate)
     counted: list[Span] = []
@@ -1039,13 +1079,13 @@ def _syllable_rates(
                     timed_syllables += n if p.words else 0
                     counted.append(u.span)
         elif nuclei:
-            own = [u.span for u in p.units] if p.words else _intersect([p.extent], sp.diar)
-            n = _count_in(nuclei, subtract_spans(union_spans(own), overlaps))
+            own = [u.span for u in p.units] if p.words else diar.meet([p.extent])
+            n = _count_in(nuclei, overlaps.cut(own))
             excluded.append(p.extent)
             if n:
                 syllables += n
                 timed_syllables += n if p.words else 0
-                counted.extend(subtract_spans([p.extent], overlaps))
+                counted.extend(overlaps.cut([p.extent]))
         else:
             excluded.append(p.extent)
             note = f"no text syllable counter for {p.lang} and no acoustic syllable nuclei"
@@ -1070,12 +1110,12 @@ def _rate_curve(
     events = sorted(u.span[0] for p in word_pieces for u in p.units)
     if not events:
         return []
-    base = subtract_spans(sp.floor, excluded)
+    base = _SpanIndex(subtract_spans(sp.floor, excluded))
     total = max(_total_duration(ctx), events[-1] + 1e-3)
     curve: list[S.RatePoint] = []
     for i in range(math.ceil(total / _RATE_WINDOW_SEC)):
         w0, w1 = i * _RATE_WINDOW_SEC, (i + 1) * _RATE_WINDOW_SEC
-        floor_sec = _length(_intersect(base, [(w0, w1)]))
+        floor_sec = _length(_intersect(base.near(w0, w1), [(w0, w1)]))  # the window's spans
         if floor_sec < _RATE_WINDOW_MIN_SPEECH_SEC:
             continue
         count = bisect.bisect_left(events, w1) - bisect.bisect_left(events, w0)
@@ -1254,9 +1294,9 @@ def _false_starts(sp: _Speech, low_conf: float) -> int:
 
 def _prolongations(words: list[SttWord]) -> int | None:
     durs = [
-        (len(strip_punct(w.text)), max(0.0, w.end_sec - w.start_sec))
+        (len(b), max(0.0, w.end_sec - w.start_sec))
         for w in words
-        if strip_punct(w.text)
+        if (b := strip_punct(w.text))
     ]
     if len(durs) < _PROLONGATION_MIN_WORDS:
         return None  # no reliable reference duration
@@ -1264,10 +1304,13 @@ def _prolongations(words: list[SttWord]) -> int | None:
     for ln, d in durs:
         by_len.setdefault(ln, []).append(d)
     overall = statistics.median(d for _, d in durs)
+    # each length's median once (2026-11-19, review TXM-01: it was sorted again for every
+    # word, quadratic in a speaker's words); the same lists, so the same values
+    refs = {ln: statistics.median(g) if len(g) >= _PROLONGATION_MIN_WORDS else overall
+            for ln, g in by_len.items()}
     n = 0
     for ln, d in durs:
-        group = by_len[ln]
-        ref = statistics.median(group) if len(group) >= _PROLONGATION_MIN_WORDS else overall
+        ref = refs[ln]
         if ref > 0 and d > _PROLONGATION_FACTOR * ref:
             n += 1
     return n
@@ -1285,7 +1328,7 @@ def _sentences(sp: _Speech) -> list[_Sentence] | None:
         if not toks:
             continue
         langs = [p.lang for p in run.pieces for _ in p.units]
-        lang = max(set(langs), key=langs.count)
+        lang = Counter(langs).most_common(1)[0][0]  # ties: the first one seen, not the hash order
         ends = sentence_ends([u.surface for u, _ in toks], lang=lang)
         if not any(ends):
             continue

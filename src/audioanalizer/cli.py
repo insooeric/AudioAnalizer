@@ -50,22 +50,48 @@ def analyze(
         output.parent.mkdir(parents=True, exist_ok=True)
 
     try:
-        result = run(input, cfg)
+        result = run(input, cfg, single=True)  # the process's only analysis
     except MediaError as exc:
         _fail(str(exc))
     text = result.model_dump_json(indent=2, by_alias=True)
     if output:
         try:
-            output.write_text(text, encoding="utf-8")
+            _write_whole(output, text)
         except OSError as exc:  # the analysis is not thrown away for a locked file
             fallback = input.with_name(input.stem + ".analysis.json")
-            fallback.write_text(text, encoding="utf-8")
+            _write_whole(fallback, text)
             _fail(f"could not write {output} ({exc}); the result is in {fallback}")
         typer.echo(f"wrote {output}")
     else:
         # UTF-8 whatever the console code page: Korean text in a redirected stdout
         sys.stdout.buffer.write(text.encode("utf-8") + b"\n")
         sys.stdout.flush()
+    # The process ends with this: what is alive at its exit is left out of the full collections
+    # the interpreter makes on its way out (review LME-08 / RUN-06: each walks every object of
+    # every import, about 600,000 after a GPU run). Nothing is lost: the output is written.
+    # At exit (atexit runs before those collections), so a process that calls this command and
+    # goes on (a test runner) is not left with its objects frozen.
+    import atexit
+    import gc
+
+    atexit.register(gc.freeze)
+
+
+def _write_whole(path: Path, text: str) -> None:
+    """Write `text` to `path` whole or not at all (review LOS-14): into a file beside it,
+    then renamed over it, so a full disk or a kill midway never leaves half a JSON where a
+    reader expects a whole one, and never costs the file that was there. The same bytes as
+    Path.write_text (the platform's newlines)."""
+    import os
+
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _quiet_libraries() -> None:
@@ -115,7 +141,7 @@ def schema(output: Path = typer.Option(None, "-o", "--output")):
 
     text = json.dumps(AnalysisOutput.model_json_schema(by_alias=True), indent=2, ensure_ascii=False)
     if output:
-        output.write_text(text, encoding="utf-8")
+        _write_whole(output, text)
         typer.echo(f"wrote {output}")
     else:
         typer.echo(text)

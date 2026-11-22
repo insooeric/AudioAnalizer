@@ -254,6 +254,7 @@ def wav_tags(path: Path) -> TagValues:
             cid, size = hdr[:4], struct.unpack("<I", hdr[4:])[0]
             if cid == b"LIST":
                 body = f.read(size)
+                f.seek(size & 1, 1)  # an odd chunk's pad byte (review MED-15)
                 if body[:4] == b"INFO":
                     pos = 4
                     while pos + 8 <= len(body):

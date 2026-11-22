@@ -1,4 +1,5 @@
 import contextlib
+import random
 import sys
 import types
 from pathlib import Path
@@ -1040,6 +1041,18 @@ def test_group_relative_needs_a_calibrated_accent(fake_ecapa, monkeypatch):
     assert gr.listener_group.z == {"f0_mad_semitones": 3.0}  # needs no accent label
 
 
+def test_a_second_run_does_not_inherit_the_first_run_s_calibration(fake_ecapa, monkeypatch):
+    """One TextMetrics for two files (DEFAULT_STAGES reused): speaker ids repeat, so the
+    first file's "calibrated" must not reach the second (review LCP-14)."""
+    stage = TextMetrics()
+    stage(_group_ctx(monkeypatch))
+    assert stage._accent_calibrated == {"A": True, "B": True}
+    ctx = _group_ctx(monkeypatch)
+    ctx.config.text.accent_backend = "none"
+    stage(ctx)
+    assert stage._accent_calibrated == {}
+
+
 def test_group_relative_without_norms_or_switched_off(fake_ecapa, monkeypatch):
     ctx = _group_ctx(monkeypatch, norms=None)
     TextMetrics()(ctx)
@@ -1146,3 +1159,51 @@ def test_french_spaced_punctuation_counts_sentences():
     d, c = ctx.delivery_by_speaker["A"], ctx.content_by_speaker["A"]
     assert d.sentence_completion_ratio == 1.0
     assert c.mean_sentence_length_words == pytest.approx(7 / 3, abs=1e-3)
+
+
+_EN_WORDS = ["so", "the", "meeting", "is", "long.", "what?", "um", "really", "report", "today,"]
+_RU_WORDS = ["привет", "мир", "да.", "нет?", "хорошо", "встреча", "сегодня,"]
+
+
+def _random_meeting(seed: int) -> Context:
+    """Four speakers over ten minutes: timed and untimed utterances in a language with a text
+    syllable counter (en) and one without (ru, acoustic nuclei), turns that run over each
+    other, and diarized time that covers an untimed utterance only in part."""
+    rng = random.Random(seed)
+    segs, diar = [], []
+    t = 0.0
+    while t < 600:
+        spk, lang = f"S{rng.randrange(4)}", rng.choice(["en", "ru"])
+        words = [rng.choice(_EN_WORDS if lang == "en" else _RU_WORDS) for _ in range(rng.randrange(1, 12))]
+        if rng.random() < 0.4:
+            end = round(t + 0.4 * len(words), 2)
+            segs.append(_useg(spk, lang, round(t, 2), end, " ".join(words)))
+            for _ in range(rng.randrange(1, 3)):
+                a = round(rng.uniform(t - 0.5, end), 2)
+                diar.append(DiarSegment(a, round(min(end + 0.5, a + rng.uniform(0.2, 3.0)), 2), spk))
+        else:
+            seg = _tseg(spk, lang, _spaced(words, t, 0.25, rng.choice([0.05, 0.1, 0.6, 1.2])))
+            segs.append(seg)
+            diar += [DiarSegment(w.start_sec, w.end_sec, spk) for w in seg.words]
+            end = seg.end_sec
+        t = max(0.0, end + rng.choice([-1.0, -0.3, 0.0, 0.2, 1.5, 4.0]))
+    ctx = _build(segs, diar=diar, dist={"en": 0.5, "ru": 0.5})
+    ctx.syllable_nuclei_sec = sorted(round(rng.uniform(0, 610), 3) for _ in range(1500))
+    return ctx
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_span_lookups_of_the_nearby_spans_only_change_no_output(seed, monkeypatch):
+    # 2026-11-19, review LXS-03: the rate curve's windows and the untimed and acoustic
+    # syllable paths read only the spans near each window, utterance or piece
+    def run() -> list[str]:
+        ctx = _random_meeting(seed)
+        TextMetrics()(ctx)
+        d = ctx.delivery_by_speaker
+        assert sum(len(x.rate_curve_wpm) for x in d.values()) > 8
+        assert any(x.speaking_rate_syl_per_sec is not None for x in d.values())
+        return [repr(getattr(ctx, k)) for k in TextMetrics.provides]
+
+    got = run()
+    monkeypatch.setattr(tm._SpanIndex, "near", lambda self, a, b: self.spans)  # every span
+    assert run() == got

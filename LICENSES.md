@@ -53,6 +53,8 @@ core + `ml` + fugashi, none in violation; `certifi` and `tqdm` are the only tole
 | miniaudio | MIT (bindings); miniaudio / dr_libs / stb_vorbis public domain or MIT-0 | mp3 / wav / flac / Ogg Vorbis decoding |
 | torch | BSD-3-Clause (+ vendor runtimes, see above) | inference (`ml`) |
 | transformers | Apache-2.0 | Granite Speech, Qwen3-ASR, Whisper, Qwen3 forced aligner (`ml`) |
+| accelerate | Apache-2.0 | models loaded straight onto the GPU (transformers' `device_map`) (`ml`) |
+| psutil | BSD-3-Clause | pulled in by accelerate (`ml`) |
 | pyannote.audio | MIT | diarization (`ml`) |
 | silero-vad | MIT (code and weights) | voice activity (`ml`) |
 | laya | Apache-2.0 | text sentiment (`ml`) |

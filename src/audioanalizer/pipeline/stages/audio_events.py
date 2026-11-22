@@ -30,7 +30,7 @@ null.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -44,6 +44,9 @@ from audioanalizer.schema import output as S
 # cached or partial, a corrupt checkpoint.
 _LOAD_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
 _EPS = 1e-9
+# The windows are pruned (window_scores) from this many full batches up: below it the
+# pruning saves a forward or two at most.
+_PRUNE_MIN_BATCHES = 3
 
 
 class AstTagger:
@@ -61,20 +64,48 @@ class AstTagger:
         import torch
         from transformers import ASTFeatureExtractor, ASTForAudioClassification
 
-        kw = {"cache_dir": str(cache_dir), "local_files_only": offline}
+        from audioanalizer.pipeline.stages import stt_models as M
+
+        kw = M._pretrained_kwargs(cache_dir, offline)
         extractor = ASTFeatureExtractor.from_pretrained(repo, **kw)
         dtype = torch.float16 if device == "cuda" else torch.float32
-        model = ASTForAudioClassification.from_pretrained(repo, dtype=dtype, **kw).to(device).eval()
-        return cls(extractor, model, device)
+        # loaded the way the STT models are (straight onto the GPU, audioanalizer._fastload),
+        # not onto the CPU first: the same weights bit for bit (opt-ast-load)
+        model = M._from_pretrained(ASTForAudioClassification, repo, device, dtype=dtype, **kw)
+        return cls(extractor, model.eval(), device)
 
     def probabilities(self, clips: Sequence[np.ndarray], sample_rate: int) -> np.ndarray:
         import torch
 
-        feats = self.extractor(list(clips), sampling_rate=sample_rate, return_tensors="pt")
-        x = feats["input_values"].to(self.device, self.model.dtype)
+        feats = self._features(clips, sample_rate)
+        x = feats.to(self.device, self.model.dtype)
         with torch.inference_mode():
             logits = self.model(input_values=x).logits
         return torch.sigmoid(logits.float()).cpu().numpy()
+
+    def probabilities_many(self, batches: Iterable[Sequence[np.ndarray]],
+                           sample_rate: int) -> Iterator[np.ndarray]:
+        """``probabilities`` of each batch of clips in turn, with the next batch's features
+        computed on the CPU while the model runs on the current one: each batch gets the
+        same features and the same forward as ``probabilities`` gives it, only the wait for
+        the result comes after (opt-feat-overlap: bit for bit, the quick meeting's 18
+        batches 2.58 -> 2.22 s on the GPU)."""
+        import torch
+
+        it = iter(batches)
+        clips = next(it, None)
+        feats = None if clips is None else self._features(clips, sample_rate)
+        while feats is not None:
+            x = feats.to(self.device, self.model.dtype)
+            with torch.inference_mode():
+                probs = torch.sigmoid(self.model(input_values=x).logits.float())
+            clips = next(it, None)
+            feats = None if clips is None else self._features(clips, sample_rate)
+            yield probs.cpu().numpy()
+
+    def _features(self, clips: Sequence[np.ndarray], sample_rate: int):
+        return self.extractor(list(clips), sampling_rate=sample_rate,
+                              return_tensors="pt")["input_values"]
 
 
 class AudioEventsStage:
@@ -191,6 +222,82 @@ def cell_scores(window_scores: np.ndarray, n_cells: int, per_window: int) -> np.
     return out
 
 
+def window_scores(audio: np.ndarray, sr: int, duration_sec: float, cfg: AudioEventsConfig,
+                  tagger, columns: list[list[int]], thresholds: list[float]) -> np.ndarray:
+    """(windows, types): each window's score per type (the highest sigmoid of the type's
+    classes), +inf where the window was not needed (review EVI-01; a tagger on a CUDA device
+    only, ``_prunes``: elsewhere every window is scored, in the batches of before).
+
+    A cell is an event of a type only when every window around it scores the threshold
+    (cell_scores, events_from_cells), so one window under it settles the cell. Every cell
+    lies in one of the windows k % per_window == 0 or in the last window; those are scored
+    first, then only the windows around the cells some type keeps, and the cells come out
+    as from every window: the dead ones still under the threshold (the lowest score of the
+    windows scored), the live ones with all their windows. A window gets the same scores as
+    when every window is scored: in a batch of batch_size like then, or in the same last
+    batch (on the GPU a window's scores depend on the batch's size, through the kernels'
+    shapes, not on the other clips in it or its place among them). Never more forwards than
+    scoring every window."""
+    n_cells, per_window, n_windows = grid(duration_sec, cfg.window_sec, cfg.hop_sec)
+    win, bs = round(cfg.window_sec * sr), cfg.batch_size
+    scores = np.full((n_windows, len(columns)), np.inf, dtype=np.float32)
+    many = getattr(tagger, "probabilities_many", None)
+
+    def run(groups: list[list[int]]) -> None:
+        batches = [[audio[round(k * cfg.hop_sec * sr):][:win] for k in g]
+                   for g in groups]  # views of the audio
+        results = (many(batches, sr) if many is not None
+                   else (tagger.probabilities(clips, sr) for clips in batches))
+        for g, out in zip(groups, results, strict=True):
+            probs = np.asarray(out, dtype=np.float32)
+            for t, cols in enumerate(columns):
+                scores[g, t] = probs[:, cols].max(axis=1)
+
+    head = n_windows // bs * bs  # windows in full batches; the rest in the last batch
+    if head // bs < _PRUNE_MIN_BATCHES or not _prunes(tagger):
+        run([list(range(b0, min(n_windows, b0 + bs))) for b0 in range(0, n_windows, bs)])
+        return scores
+    done = np.zeros(n_windows, dtype=bool)
+
+    def full_batches(want: list[int]) -> list[list[int]]:
+        # `want` (windows of the full batches not scored yet) in batches of batch_size, the
+        # last one filled with other such windows
+        want = [k for k in dict.fromkeys(want) if not done[k]]
+        if not want:
+            return []
+        wanted = set(want)
+        fill = (-len(want)) % bs
+        more = [k for k in range(head) if not done[k] and k not in wanted][:fill]
+        assert len(more) == fill  # the windows left are a whole number of batches
+        ks = want + more
+        done[ks] = True
+        return [ks[i:i + bs] for i in range(0, len(ks), bs)]
+
+    anchors = [*range(0, head, per_window), n_windows - 1]  # the last: a full batch's or not
+    tail = list(range(head, n_windows))
+    done[tail] = True
+    run(([tail] if tail else []) + full_batches(anchors))
+    cells = cell_scores(scores, n_cells, per_window)
+    live = np.zeros(n_cells, dtype=bool)
+    for t, threshold in enumerate(thresholds):
+        # the comparison events_from_cells makes (a float32 scalar against the threshold)
+        live |= np.array([not v < threshold for v in cells[:, t]], dtype=bool)
+    need: set[int] = set()
+    for j in np.flatnonzero(live):
+        need.update(range(max(0, j - per_window + 1), min(j, n_windows - 1) + 1))
+    run(full_batches(sorted(need)))
+    return scores
+
+
+def _prunes(tagger) -> bool:
+    """Whether window_scores may leave windows out: only for a tagger on a CUDA device, where
+    a clip's scores are the same in any batch of one size (test_audio_events' CUDA case; the
+    real AST on whole files, opt-evi01). On the CPU they are not: the tiny AST in float32 gave
+    other bits for windows scored in other batches of the same size (opt-test-n28), so there
+    every window is scored, in the batches of before."""
+    return str(getattr(tagger, "device", "")).startswith("cuda")
+
+
 def events_from_cells(scores: np.ndarray, threshold: float, hop_sec: float, duration_sec: float,
                       merge_gap_sec: float) -> list[tuple[float, float, float]]:
     """One type's cell scores -> (start_sec, end_sec, confidence) runs of cells >= threshold,
@@ -251,19 +358,13 @@ def detect(ctx: Context, cfg: AudioEventsConfig, tagger, names: list[str],
     sr, dur = ctx.sample_rate, ctx.duration_sec
     spans: dict[str, list[tuple[float, float, float]]] = {n: [] for n in names}
     if tagger is not None and columns:
-        n_cells, per_window, n_windows = grid(dur, cfg.window_sec, cfg.hop_sec)
-        win = round(cfg.window_sec * sr)
-        scores = np.zeros((n_windows, len(columns)), dtype=np.float32)
-        for b0 in range(0, n_windows, cfg.batch_size):
-            ks = range(b0, min(n_windows, b0 + cfg.batch_size))
-            clips = [ctx.audio[round(k * cfg.hop_sec * sr):][:win] for k in ks]
-            probs = np.asarray(tagger.probabilities(clips, sr), dtype=np.float32)
-            for t, cols in enumerate(columns):
-                scores[b0:b0 + len(clips), t] = probs[:, cols].max(axis=1)
+        n_cells, per_window, _n_windows = grid(dur, cfg.window_sec, cfg.hop_sec)
+        typed = names[:len(columns)]
+        thresholds = [cfg.thresholds.get(name, cfg.threshold) for name in typed]
+        scores = window_scores(ctx.audio, sr, dur, cfg, tagger, columns, thresholds)
         cells = cell_scores(scores, n_cells, per_window)
-        for t, name in enumerate(names[:len(columns)]):
-            threshold = cfg.thresholds.get(name, cfg.threshold)
-            spans[name] += events_from_cells(cells[:, t], threshold, cfg.hop_sec, dur,
+        for t, name in enumerate(typed):
+            spans[name] += events_from_cells(cells[:, t], thresholds[t], cfg.hop_sec, dur,
                                              cfg.merge_gap_sec)
     for name, more in (extra or {}).items():
         spans.setdefault(name, []).extend(more)

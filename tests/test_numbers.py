@@ -41,6 +41,30 @@ def test_guards(lang, text, want):
     assert N.to_digits(text, lang) == want
 
 
+@pytest.mark.parametrize(("lang", "text", "want"), [
+    # ordinals and fractions stay words in es / fr / it / pt (text2num: "4º", "3ème", "1/12")
+    ("es", "un cuarto de hora", "un cuarto de hora"),
+    ("es", "el cuarto de baño", "el cuarto de baño"),
+    ("es", "el quinto día", "el quinto día"),
+    ("es", "el vigésimo quinto aniversario", "el vigésimo quinto aniversario"),
+    ("es", "un doceavo", "un doceavo"),
+    ("es", "tres cuartos", "3 cuartos"),
+    ("es", "cuarenta y cinco minutos", "45 minutos"),
+    ("fr", "la troisième fois", "la troisième fois"),
+    ("fr", "le vingtième siècle", "le vingtième siècle"),
+    ("it", "un quarto d'ora", "un quarto d'ora"),
+    ("it", "il terzo giorno", "il terzo giorno"),
+    ("pt", "o quarto de hotel", "o quarto de hotel"),
+    # cardinals as before, decimals included
+    ("es", "veinte coma cinco", "20,5"),
+    ("it", "il quinto di cento", "il quinto di 100"),
+    # German keeps its ordinals: its own style
+    ("de", "am vierten Juli", "am 4. Juli"),
+])
+def test_word_ordinals(lang, text, want):
+    assert N.to_digits(text, lang) == want
+
+
 def test_unsupported_language_and_missing_text2num(monkeypatch):
     assert N.to_digits("백오십", "ko") == "백오십"
     assert N.digit_groups(["cento", "cinquanta"], "ko") == []
@@ -51,6 +75,18 @@ def test_unsupported_language_and_missing_text2num(monkeypatch):
 def test_digit_groups_index_the_tokens():
     tokens = ["five", "per", "cent", "of", "one", "hundred", "and", "fifty", "people"]
     assert N.digit_groups(tokens, "en") == [(0, 1, "5"), (4, 8, "150")]
+
+
+def test_digit_groups_keep_each_numbers_words():
+    # the joining "e" inside "vinte e nove" also follows it: "29" is three words, not "vinte"
+    tokens = ["ele", "mede", "vinte", "e", "nove", "e", "três", "quartos", "polegadas"]
+    assert N.digit_groups(tokens, "pt") == [(2, 5, "29"), (6, 7, "3")]
+    assert N.to_digits("vinte e nove e três quartos", "pt") == "29 e 3 quartos"
+    tokens = ["one", "hundred", "and", "fifty", "people", "and", "two", "hundred", "and", "five", "cats"]
+    assert N.digit_groups(tokens, "en") == [(0, 4, "150"), (6, 10, "205")]
+    # no reading that fits: difflib's matching, as before
+    assert N._aligned(["cento"], ["x"], "it") is None
+    assert N._diffed(["cento", "cinquanta"], ["150"]) == [(0, 2, "150")]
 
 
 def test_whisper_digits_merges_words():

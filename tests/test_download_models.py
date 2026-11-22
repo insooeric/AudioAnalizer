@@ -48,8 +48,11 @@ def dm():
 
 @pytest.fixture(autouse=True)
 def _restore_environ():
-    """prepare_env writes os.environ directly; put it back after each test."""
+    """prepare_env writes os.environ directly; put it back after each test. HF_HUB_OFFLINE
+    set by the caller is not seen inside (the fake hub records it: opt-test-n2b, 2026-11-17,
+    ran the suite with HF_HUB_OFFLINE=1 and two tests failed on it); a test sets it itself."""
     with patch.dict(os.environ):
+        os.environ.pop("HF_HUB_OFFLINE", None)
         yield
 
 
@@ -438,6 +441,33 @@ def test_token_saved_by_hf_auth_login_is_still_found(tmp_path, monkeypatch):
     Config(models_dir=tmp_path / "models").apply_env()
     assert os.environ["HF_HOME"] == str(tmp_path / "mine")
     assert "HF_TOKEN_PATH" not in os.environ
+
+
+def test_huggingface_hub_imported_first_follows_the_models_dir_and_offline(tmp_path, monkeypatch):
+    """huggingface_hub reads HF_HUB_CACHE / HF_HUB_OFFLINE at import: when a program imported
+    it before apply_env, its constants still end up pointing at the models dir, offline."""
+    constants = pytest.importorskip("huggingface_hub.constants")
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path / "default"))
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", False)
+    if hasattr(constants, "HUGGINGFACE_HUB_CACHE"):
+        monkeypatch.setattr(constants, "HUGGINGFACE_HUB_CACHE", str(tmp_path / "default"))
+    for var in ("HF_HUB_CACHE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HOME"):
+        monkeypatch.setenv(var, "")
+    Config(models_dir=tmp_path / "models", offline=False).apply_env()
+    assert constants.HF_HUB_CACHE == str(tmp_path / "models" / "hub")
+    assert constants.HF_HUB_OFFLINE is False  # online when asked: left as it was
+    Config(models_dir=tmp_path / "models").apply_env()
+    assert constants.HF_HUB_OFFLINE is True
+    assert constants.is_offline_mode()
+
+
+def test_downloading_turns_an_imported_huggingface_hub_online(dm, tmp_path, monkeypatch):
+    constants = pytest.importorskip("huggingface_hub.constants")
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    dm.prepare_env(Config(models_dir=tmp_path / "models"), offline=False)
+    assert constants.HF_HUB_OFFLINE is False and "HF_HUB_OFFLINE" not in os.environ
+    dm.prepare_env(Config(models_dir=tmp_path / "models"), offline=True)
+    assert constants.HF_HUB_OFFLINE is True
 
 
 def test_target_speaker_model_only_when_on(dm, tmp_path):

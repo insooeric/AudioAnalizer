@@ -10,6 +10,10 @@ annotations: WER, cpWER, DER, where the deletions are, word timing.
   segments and against the reference words (one speaker's words < 0.2 s apart joined:
   the "only_words" reference of the pyannote AMI benchmark).
 - Deletions in overlap: a deleted reference word another speaker's word overlaps in time.
+
+An excerpt of a meeting (its audio cut from START to END seconds, so its times start at 0)
+is scored with `--window START END`: the reference words whose middle lies in the window and
+the segments clipped to it, all moved back by START.
 """
 
 from __future__ import annotations
@@ -52,6 +56,13 @@ def reference(ann: Path, meeting: str):
     return sorted(words), sorted(segs)
 
 
+def window(words, segs, start: float, end: float):
+    """The reference of the excerpt [start, end): words by their middle, segments clipped, times from 0."""
+    w = [(s - start, e - start, tok, spk) for s, e, tok, spk in words if start <= (s + e) / 2 < end]
+    g = [(max(s, start) - start, min(e, end) - start, spk) for s, e, spk in segs if s < end and e > start]
+    return w, [x for x in g if x[1] > x[0]]
+
+
 def hypothesis(out: dict):
     """(start, end, text, speaker) per transcript word; untimed segments as one item."""
     items = []
@@ -71,8 +82,10 @@ def tokens(items, norm):
     return out
 
 
-def score(meeting: str, out: dict, ann: Path, norm) -> dict:
+def score(meeting: str, out: dict, ann: Path, norm, win: tuple[float, float] | None = None) -> dict:
     ref_words, ref_segs = reference(ann, meeting)
+    if win:
+        ref_words, ref_segs = window(ref_words, ref_segs, *win)
     R, H = tokens(ref_words, norm), tokens(hypothesis(out), norm)
     wer = word_errors([t[2] for t in R], [t[2] for t in H])
     ref_streams: dict[str, list[str]] = {}
@@ -102,6 +115,7 @@ def score(meeting: str, out: dict, ann: Path, norm) -> dict:
     abs_err = sorted(abs(x) for x in errs)
     return {
         "meeting": meeting,
+        "window_sec": list(win) if win else None,
         "minutes": out["input"]["duration_sec"] / 60,
         "processing_min": out["analysis"]["processing_time_sec"] / 60,
         "wer": wer.rate, "wer_counts": wer.__dict__, "cpwer": cp.rate,
@@ -124,9 +138,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("json", type=Path)
     ap.add_argument("--ami", type=Path, default=Path(r"D:\aa-bench\ami\manual"))
     ap.add_argument("--models-dir", type=Path, default=Path(r"D:\aa-models"))
+    ap.add_argument("--window", type=float, nargs=2, metavar=("START", "END"),
+                    help="the JSON is of the excerpt START-END s of the meeting")
     args = ap.parse_args(argv)
     out = json.loads(args.json.read_text(encoding="utf-8"))
-    res = score(args.meeting, out, args.ami, english_normalizer(args.models_dir))
+    res = score(args.meeting, out, args.ami, english_normalizer(args.models_dir),
+                tuple(args.window) if args.window else None)
     print(json.dumps(res, indent=1))
     return 0
 

@@ -24,12 +24,68 @@ stt:
   # there: the whole pipeline on 400 utterances each (bench_pipe.ps1, 2026-11-15), FLEURS fr
   # 9.05 -> 7.49 % (-1.57, CI -2.25 to -0.92), VoxPopuli fr 12.19 -> 11.68 % (-0.51, CI -1.09
   # to +0.04).
+  # Tamil (Common Voice 27 ta, 135 h, Google Cloud 2026-11-16) went to Whisper already: CV WER
+  # 51.40 -> 32.89 % (-18.51, CI -20.03 to -17.03); FLEURS ta 400 utterances, Whisper alone,
+  # 58.02 -> 45.27 % (-12.75, CI -15.74 to -9.77; with a digit in the reference 59.31 -> 52.52).
+  # text2num has no Tamil, so its numbers stay as the model writes them.
+  # Georgian (Common Voice 27 ka, 170 h, Google Cloud 2026-11-16) went to Whisper already: CV
+  # WER 70.13 -> 13.02 % (-57.12, CI -58.77 to -55.51); FLEURS ka 400 utterances, Whisper
+  # alone, 78.48 -> 46.75 % (-31.73, CI -34.85 to -28.56; with a digit in the reference 79.53
+  # -> 52.74). text2num has no Georgian either.
+  # Galician (Common Voice 27 gl, Google Cloud 2026-11-16) went to Whisper already: CV WER 13.19
+  # -> 2.11 % (-11.07, CI -11.98 to -10.18); FLEURS gl 400 utterances, Whisper alone, 15.58 ->
+  # 9.50 % (-6.08, CI -7.22 to -4.94). Its numbers come out as words and text2num has no
+  # Galician, so text.numbers has rules of its own (2026-11-18): rescored, FLEURS gl 7.94 %
+  # (-7.64 against base, CI -8.64 to -6.64); the 72 sentences with a digit in the reference
+  # 16.38 -> 10.94 % (-5.44, CI -7.66 to -3.39; 19.38 % before the rules).
+  # Dutch (Common Voice 27 nl, Google Cloud 2026-11-19) went to Qwen3-ASR in the default, so its
+  # fine-tune replaces Qwen3-ASR and is held to Portuguese's rule (bench/RESULTS.md). CV WER 4.67
+  # -> 3.61 % (-1.06, CI -1.48 to -0.66). The whole STT path on FLEURS nl (bench_pipe.ps1, 364
+  # utterances in ~10-minute sessions, 2026-11-20): 25.11 -> 8.04 % per utterance (-17.07, CI
+  # -18.95 to -15.31) and, each edit charged where it falls in the session's reference (Qwen3-ASR
+  # writes no word timings for Dutch, so its words land in neighbouring utterances), 10.13 ->
+  # 7.58 % (-2.54, CI -3.71 to -1.52). Whisper alone on FLEURS nl: 6.56 -> 6.53 % (-0.04, CI
+  # -0.53 to +0.43); numbers as digits both sides 6.47 -> 6.31 % (-0.16, CI -0.63 to +0.29).
+  # Swedish (Common Voice 27 sv-SE, Google Cloud 2026-11-18) went to Qwen3-ASR in the default too,
+  # with the same rule. CV WER 7.66 -> 6.33 % (-1.33, CI -1.83 to -0.85). The whole STT path on
+  # FLEURS sv (400 utterances in sessions, 2026-11-20): 35.54 -> 10.48 % per utterance (-25.05, CI
+  # -26.97 to -23.01), each edit charged where it falls in the session's reference -11.57 (CI
+  # -13.07 to -10.20). Whisper alone on FLEURS sv: 8.68 -> 8.44 % (-0.24, CI -0.69 to +0.17);
+  # text2num has no Swedish, so its numbers stay as the model writes them.
+  # Romanian (Common Voice 27 ro, Google Cloud 2026-11-19) went to Qwen3-ASR in the default, with
+  # the same rule. CV WER 12.08 -> 9.95 % (-2.13, CI -3.07 to -1.15). The fine-tune writes s and t
+  # with the cedilla in most places (ş ţ, legacy forms; FLEURS and base Whisper write ș ț), which
+  # stt.standard_letters (on by default) turns into the comma-below letters; scored so (2026-11-20):
+  # the whole STT path on FLEURS ro (400 utterances in sessions) 32.19 -> 10.97 % per utterance
+  # (-21.23, CI -23.10 to -19.53), assignment-blind -10.98 (CI -12.51 to -9.60); Whisper alone on
+  # FLEURS ro 9.42 -> 9.23 % (-0.18, CI -0.66 to +0.28; with the cedillas +6.67). text2num has no
+  # Romanian, so its numbers stay as the model writes them.
+  # Turkish (Common Voice 27 tr, Google Cloud 2026-11-18) went to Qwen3-ASR in the default, with
+  # the same rule. CV WER 12.15 -> 7.39 % (-4.76, CI -5.81 to -3.80). The fine-tune spells numbers
+  # out ("bin dokuz yüz doksanda"), which the Turkish number rules (text.numbers.tr_digit_groups,
+  # 2026-11-20) write as digits ("1990'da"); scored so: the whole STT path on FLEURS tr (400
+  # utterances in sessions) 24.98 -> 9.15 % per utterance (-15.83, CI -17.24 to -14.48),
+  # assignment-blind -3.45 (CI -4.33 to -2.57); Whisper alone on FLEURS tr 9.23 -> 8.96 % (-0.26,
+  # CI -0.93 to +0.38; without the rules +0.58).
+  # Macedonian (Common Voice 27 mk, Google Cloud 2026-11-20) went to Qwen3-ASR in the default, with
+  # the same rule. CV WER 21.69 -> 13.91 % (-7.78, CI -8.66 to -6.96). The whole STT path on FLEURS
+  # mk (400 utterances in sessions, 2026-11-21): 31.46 -> 18.89 % per utterance (-12.57, CI -14.36
+  # to -10.78), assignment-blind -5.08 (CI -6.37 to -3.73). Whisper alone on FLEURS mk: 18.21 ->
+  # 15.72 % (-2.49, CI -3.95 to -0.84); text2num has no Macedonian, so FLEURS is scored raw.
   per_language_models:
     it: D:/aa-models/finetuned/whisper-large-v3-full-it-r32
     de: D:/aa-models/finetuned/whisper-large-v3-full-de-r32
     es: D:/aa-models/finetuned/whisper-large-v3-full-es-r32
     fr: D:/aa-models/finetuned/whisper-large-v3-full-fr-r32
     ja: D:/aa-models/finetuned/whisper-large-v3-full-ja-r32
+    ta: D:/aa-models/finetuned/whisper-large-v3-full-ta-r32
+    ka: D:/aa-models/finetuned/whisper-large-v3-full-ka-r32
+    gl: D:/aa-models/finetuned/whisper-large-v3-full-gl-r32
+    nl: D:/aa-models/finetuned/whisper-large-v3-full-nl-r32
+    sv: D:/aa-models/finetuned/whisper-large-v3-full-sv-SE-r32
+    ro: D:/aa-models/finetuned/whisper-large-v3-full-ro-r32
+    tr: D:/aa-models/finetuned/whisper-large-v3-full-tr-r32
+    mk: D:/aa-models/finetuned/whisper-large-v3-full-mk-r32
   spelled_numbers: per_language_models
   per_language_script_check: true
 

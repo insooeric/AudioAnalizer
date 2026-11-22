@@ -71,9 +71,11 @@ class FakeLlm:
 class FakeAligner:
     hints: ClassVar[list[str]] = []
     fail: ClassVar[bool] = False
+    loads: ClassVar[int] = 0
 
     @classmethod
     def load(cls, repo, *, device, cache_dir, offline):
+        cls.loads += 1
         if cls.fail:
             raise OSError("aligner weights missing")
         return cls()
@@ -93,7 +95,7 @@ def llms(monkeypatch, fake_whisper):  # noqa: F811 - the imported fixture
     FakeLlm.loads, FakeLlm.fail, FakeLlm.calls = [], set(), []
     FakeLlm.reply = {"granite": ("Hello there, friends.", None),
                      "qwen": ("안녕하세요 여러분.", "ko")}
-    FakeAligner.hints, FakeAligner.fail = [], False
+    FakeAligner.hints, FakeAligner.fail, FakeAligner.loads = [], False, 0
     monkeypatch.setattr(M, "GraniteSpeech", FakeLlm.loader("granite"))
     monkeypatch.setattr(M, "QwenAsr", FakeLlm.loader("qwen"))
     monkeypatch.setattr(M, "QwenAligner", FakeAligner)
@@ -143,7 +145,8 @@ def _codes(ctx) -> list[str]:
 def test_default_routes_send_each_language_to_its_measured_model():
     routes = resolve_routes(Config().stt)
     assert [r.kind for r in routes] == ["whisper", "qwen", "granite", "qwen", "whisper"]
-    assert routes[0].languages == {"es", "de", "it", "ja"} and routes[1].languages == {"pt"}
+    assert routes[0].languages == {"es", "de", "it", "ja", "el", "sv", "tr", "mk"}
+    assert routes[1].languages == {"pt"}
     assert "ko" not in routes[2].languages and "ko" in routes[3].languages
     assert routes[-1].languages is None  # Whisper takes anything (last resort)
     assert [r.force_language for r in routes] == [True, False, False, False, True]
@@ -151,8 +154,8 @@ def test_default_routes_send_each_language_to_its_measured_model():
     def first(post):
         return next(i for i, r in enumerate(routes) if r.takes(post, 0.2))
 
-    expected = {"es": 0, "de": 0, "it": 0, "ja": 0, "pt": 1, "en": 2, "fr": 2, "ko": 3,
-                "zh": 3, "sw": 4}
+    expected = {"es": 0, "de": 0, "it": 0, "ja": 0, "el": 0, "sv": 0, "tr": 0,
+                "mk": 0, "nl": 3, "ro": 3, "pt": 1, "en": 2, "fr": 2, "ko": 3, "zh": 3, "id": 3, "sw": 4}
     assert {lang: first({lang: 0.97}) for lang in expected} == expected
     # The narrowed tiers want 80 % of the posterior: English with some Spanish in it, and
     # mixed Spanish, German or Portuguese with English, stay on Granite, which has them all
@@ -208,6 +211,23 @@ def test_a_stray_language_guess_does_not_cut_a_chunk_out(llms, fake_whisper, che
     calls = [c for m in fake_whisper.instances for c in m.calls]
     assert calls == [(17.0, "es")]
     assert llms.calls == []
+
+
+def test_the_detection_whisper_is_kept_for_a_whisper_tier_that_runs_first(llms, fake_whisper):  # noqa: F811
+    """The same file as above with the check on: Whisper detects the middle piece, then the
+    Spanish Whisper tier runs first; the detection's model is used for it, not loaded again
+    (2026-11-16). Granite, loaded after it, still finds it released."""
+    fake_whisper.detect = ("es", 0.97)
+    ctx = _ctx([(0.0, 6.0), (7.0, 10.0), (11.0, 17.0), (18.0, 24.0)],
+               _windows([(0, 3, ES), (3, 6, ES), (7, 10, ES_STRAY), (11, 14, ES), (14, 17, ES),
+                         (18, 21, EN), (21, 24, EN)]))
+    ctx.config.stt.whisper_route_check = True
+    stage = Stt()
+    stage(ctx)
+    assert len(fake_whisper.instances) == 1
+    assert [d for m in fake_whisper.instances for d in m.detected]  # the detection ran
+    assert llms.loads == ["granite"]
+    assert not any(k[0] == "whisper" for k in stage._models) and stage._idle is None
 
 
 EN_UNPLACED = {"cy": 0.6, "en": 0.3, "lb": 0.1}  # accented English the classifier cannot place
@@ -504,19 +524,20 @@ def test_a_span_language_decoding_with_the_same_words_keeps_the_detected_label(
 
 
 @pytest.mark.parametrize(("lid", "on_llm"), [
-    ({"ro": 0.97, "de": 0.03}, False),  # the classifier sure of Romanian, Whisper Turkish
-    ({"tr": 0.9, "de": 0.1}, True),  # both hear Turkish: a short switch, left to its tier
+    ({"pl": 0.97, "de": 0.03}, False),  # the classifier sure of Polish, Whisper Czech
+    ({"cs": 0.9, "de": 0.1}, True),  # both hear Czech: a short switch, left to its tier
 ])
 def test_a_fragment_a_tier_took_moves_to_whisper_only_when_the_detectors_disagree(
         llms, fake_whisper, monkeypatch, lid, on_llm):  # noqa: F811
-    """German, 2 s Qwen3-ASR would take (Romanian or Turkish), German, in one German span;
-    Whisper hears Turkish, German 0.13 (no veto). Where the classifier says Romanian, Whisper
+    """German, 2 s Qwen3-ASR would take (Polish or Czech), German, in one German span;
+    Whisper hears Czech, German 0.13 (no veto). Where the classifier says Polish, Whisper
     decodes the fragment in German instead of Qwen3-ASR following the classifier; where
-    both say Turkish, Qwen3-ASR takes it as planned."""
+    both say Czech, Qwen3-ASR takes it as planned. (Romanian and Turkish, the languages
+    here until 2026-11-21, are on the forcing Whisper tier now.)"""
     def detect(self, clip, sr):
         self.detected.append(len(clip) / sr)
         if len(clip) / sr < 3.0:
-            return "tr", 0.58, [("tr", 0.58), ("de", 0.13), ("ru", 0.08)]
+            return "cs", 0.58, [("cs", 0.58), ("de", 0.13), ("ru", 0.08)]
         return "de", 0.97, [("de", 0.97)]
 
     monkeypatch.setattr(fake_whisper, "detect_language", detect)
@@ -644,6 +665,86 @@ def test_english_korean_english_switches_model_and_back(llms):
     assert ctx.pipeline_info.stt_models[1].languages == ["ko"]
 
 
+@pytest.mark.parametrize(("size", "fail", "batches"), [
+    (3, False, [3, 3]),  # 7 chunks: 3 + 3 decoded ahead, the last one alone in its turn
+    (8, False, [7]),
+    (3, True, [3]),  # a failed batch halves the size: 1, so the rest go one by one
+    (4, True, [4, 2]),
+])
+def test_granite_chunks_decoded_in_batches_give_what_one_at_a_time_gives(
+        llms, monkeypatch, size, fail, batches):
+    class Batched(FakeLlm):
+        sizes: ClassVar[list[int]] = []
+
+        def transcribe(self, clip, sr, *, language, keywords, max_new_tokens):
+            dur = round(len(clip) / sr, 3)
+            FakeLlm.calls.append((self.kind, dur, language))
+            return M.LlmTranscript(f"Said {dur} seconds.", None, -0.1, 5)
+
+        def transcribe_many(self, clips, sr, *, languages, keywords, max_new_tokens):
+            Batched.sizes.append(len(clips))
+            if fail:
+                raise RuntimeError("CUDA out of memory")
+            return [self.transcribe(c, sr, language=x, keywords=keywords,
+                                    max_new_tokens=max_new_tokens)
+                    for c, x in zip(clips, languages, strict=True)]
+
+    monkeypatch.setattr(M, "GraniteSpeech", Batched.loader("granite"))
+    regions = [(0.0, 2.0), (4.0, 6.5), (9.0, 10.0), (12.0, 16.0), (18.0, 21.0), (23.0, 24.2),
+               (26.0, 30.0)]
+    outs = []
+    for n in (1, size):
+        FakeLlm.calls, Batched.sizes = [], []
+        ctx = _ctx(regions, _windows([(t, t + 3, EN) for t in range(0, 30, 3)]))
+        ctx.config.stt.max_chunk_sec = 5.0  # a chunk per region
+        ctx.config.stt.llm_batch = n
+        Stt()(ctx)
+        outs.append(([(s.start_sec, s.end_sec, s.text, s.model) for s in ctx.stt_segments],
+                     list(FakeLlm.calls), _codes(ctx)))
+    assert outs[1] == outs[0]
+    assert len(outs[0][1]) == 7 and Batched.sizes == batches
+
+
+@pytest.mark.parametrize(("off_after", "batches"), [
+    (None, [4, 3]),  # the graph decoder throughout: 4 chunks as the model asks, then the 3 left
+    (1, [4]),  # it turned off in the first batch: the rest one at a time
+])
+def test_llm_batch_unset_decodes_as_many_together_as_the_model_asks(llms, monkeypatch, off_after, batches):
+    """stt.llm_batch None (the default): the model's batch_ahead (with the graph decoder 12, without it 1), asked
+    again before each batch; a model without batch_ahead (the fakes elsewhere) decodes one at a time."""
+    class Batched(FakeLlm):
+        sizes: ClassVar[list[int]] = []
+
+        def batch_ahead(self):
+            return 1 if off_after is not None and len(Batched.sizes) >= off_after else 4
+
+        def transcribe(self, clip, sr, *, language, keywords, max_new_tokens):
+            dur = round(len(clip) / sr, 3)
+            FakeLlm.calls.append((self.kind, dur, language))
+            return M.LlmTranscript(f"Said {dur} seconds.", None, -0.1, 5)
+
+        def transcribe_many(self, clips, sr, *, languages, keywords, max_new_tokens):
+            Batched.sizes.append(len(clips))
+            return [self.transcribe(c, sr, language=x, keywords=keywords, max_new_tokens=max_new_tokens)
+                    for c, x in zip(clips, languages, strict=True)]
+
+    monkeypatch.setattr(M, "GraniteSpeech", Batched.loader("granite"))
+    regions = [(0.0, 2.0), (4.0, 6.5), (9.0, 10.0), (12.0, 16.0), (18.0, 21.0), (23.0, 24.2),
+               (26.0, 30.0)]
+    outs = []
+    for n in (1, None):
+        FakeLlm.calls, Batched.sizes = [], []
+        ctx = _ctx(regions, _windows([(t, t + 3, EN) for t in range(0, 30, 3)]))
+        ctx.config.stt.max_chunk_sec = 5.0  # a chunk per region
+        ctx.config.stt.llm_batch = n
+        Stt()(ctx)
+        outs.append(([(s.start_sec, s.end_sec, s.text, s.model) for s in ctx.stt_segments],
+                     list(FakeLlm.calls), _codes(ctx)))
+    assert outs[1] == outs[0]
+    assert len(outs[0][1]) == 7 and Batched.sizes == batches
+    assert type(ctx.config.stt).model_fields["llm_batch"].default is None
+
+
 def _translating_qwen(monkeypatch, llms):
     """Qwen3-ASR that names English for a clip with the short English piece in it and then
     translates the Korean (as it did on the Korean + English mix), Korean for the Korean
@@ -685,7 +786,10 @@ def test_a_chunk_whose_evidence_is_all_its_own_is_not_split(llms, monkeypatch):
     ctx = _ctx([(0.0, 6.0), (6.5, 9.0)], _windows([(0, 3, KO), (3, 6, KO), (6.5, 9.0, KO)]))
     Stt()(ctx)
     assert llms.calls == [("qwen", 9.0, None)]
-    assert [s.language for s in ctx.stt_segments] == ["en"]
+    # one decoding; its text in segments split at the pause (the fake aligner's "largest"
+    # runs 0.84 s into it and is pulled back to the speech, leaving a 1.2 s gap)
+    assert {s.language for s in ctx.stt_segments} == {"en"}
+    assert " ".join(s.text for s in ctx.stt_segments) == "Madagascar is the largest continent."
     assert "STT_CHUNK_SPLIT" not in _codes(ctx)
 
 
@@ -901,6 +1005,37 @@ def test_combine_opinions_is_a_normalised_product():
     assert stt_mod.combine_opinions({"en": 1.0}, {"ko": 1.0}) == pytest.approx({"en": 0.5, "ko": 0.5})
 
 
+_POOL_SCRIPT = """
+import types
+from audioanalizer.pipeline.stages import stt as S
+langs = ["en", "fr", "de", "es", "it", "pt", "nl", "pl", "cy", "ga", "ta", "ka", "gl", "ja", "ko", "zh"]
+a = {k: (i * 7 % 11 + 1) / 97.0 for i, k in enumerate(langs)}
+b = {k: (i * 5 % 13 + 1) / 89.0 for i, k in enumerate(reversed(langs))}
+w = [types.SimpleNamespace(start_sec=t * 0.5, end_sec=t * 0.5 + 2.0,
+                           posterior={k: ((i + t) % 9 + 1) / 45.0 for i, k in enumerate(langs)})
+     for t in range(12)]
+ends = [x.end_sec for x in w]
+print(repr(S.combine_opinions(a, b)))
+print(repr(S._geometric_pool(0.3, 5.7, w, ends, list(dict.fromkeys(langs)))))
+"""
+
+
+def test_language_pooling_does_not_depend_on_the_hash_seed():
+    """combine_opinions and the geometric pool sum in a fixed language order, so two
+    processes with different string hash seeds give the same floats."""
+    import os
+    import subprocess
+
+    outs = []
+    for seed in ("1", "2", "3"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        run = subprocess.run([sys.executable, "-c", _POOL_SCRIPT], env=env, capture_output=True, text=True,
+                             timeout=120, check=True)
+        outs.append(run.stdout)
+    assert outs[0] == outs[1] == outs[2]
+    assert outs[0].startswith("{'en': ")
+
+
 def test_tier_that_cannot_load_hands_its_speech_to_the_next_that_covers_it(llms):
     llms.fail = {"granite"}
     ctx = _ctx([(0.0, 6.0), (7.0, 13.0), (14.0, 20.0)],
@@ -991,6 +1126,128 @@ def test_no_language_evidence_uses_whisper_detection_to_route(llms, fake_whisper
     assert ctx.pipeline_info.language_id.model == "openai/whisper-large-v3"
 
 
+class AheadWhisper(FakeWhisper):
+    """FakeWhisper told the clip detection asks next (stt_models.Whisper.detects_ahead)."""
+
+    detects_ahead = True
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.asked: list[np.ndarray] = []
+        self.ahead: list[np.ndarray | None] = []
+
+    def detect_language(self, clip, sr, *, ahead=None):
+        self.asked.append(np.array(clip))
+        self.ahead.append(None if ahead is None else np.array(ahead))
+        return super().detect_language(clip, sr)
+
+
+def test_detection_tells_a_model_that_takes_it_the_clip_it_asks_next(
+        llms, fake_whisper, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(M, "Whisper", AheadWhisper)
+    ctx = _ctx([(0.0, 25.0), (26.0, 50.0), (51.0, 75.0)], [], duration=80.0)
+    ctx.language = None
+    ctx.extras["language_from_stt"] = True
+    Stt()(ctx)
+    whisper = fake_whisper.instances[0]
+    assert len(whisper.asked) == 3
+    for k in range(2):
+        assert np.array_equal(whisper.ahead[k], whisper.asked[k + 1])
+    assert whisper.ahead[2] is None  # the last one asked
+
+
+class BatchWhisper(FakeWhisper):
+    """FakeWhisper that also detects several clips at once (stt_models.Whisper.detect_languages; stt.detect_batch,
+    stt.detect_sdpa set at load). A group of a size in `fail_sizes` raises, as CUDA running out of memory would."""
+
+    fail_sizes: ClassVar[set[int]] = set()
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.groups: list[list[float]] = []
+        self.aheads: list[list[float] | None] = []
+        self.single = 0
+
+    def detect_language(self, clip, sr, *, ahead=None):
+        self.single += 1
+        return super().detect_language(clip, sr)
+
+    def detect_languages(self, clips, sr, *, ahead=None):
+        self.groups.append([round(len(c) / sr, 3) for c in clips])
+        self.aheads.append(None if ahead is None else [round(len(c) / sr, 3) for c in ahead])
+        if len(clips) in self.fail_sizes:
+            raise RuntimeError("CUDA out of memory")
+        return [FakeWhisper.detect_language(self, c, sr) for c in clips]
+
+
+# five chunks without language evidence, 25 / 22 / 23 / 20 / 26 s (none merges with the next under 30 s)
+_FIVE = [(0.0, 25.0), (26.0, 48.0), (49.0, 72.0), (73.0, 93.0), (94.0, 120.0)]
+
+
+def _five(batch: int, sdpa: bool):
+    ctx = _ctx(_FIVE, [], duration=125.0)
+    ctx.language = None
+    ctx.extras["language_from_stt"] = True
+    ctx.config.stt.detect_batch, ctx.config.stt.detect_sdpa = batch, sdpa
+    return ctx
+
+
+def test_detection_hands_detect_languages_its_clips_in_groups_the_next_group_ahead(
+        llms, fake_whisper, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(M, "Whisper", BatchWhisper)
+    monkeypatch.setattr(BatchWhisper, "fail_sizes", set())
+    ctx = _five(2, True)
+    Stt()(ctx)
+    whisper = fake_whisper.instances[0]
+    assert (whisper.detect_batch, whisper.detect_sdpa) == (2, True)  # set at load from the config
+    assert whisper.groups == [[25.0, 22.0], [23.0, 20.0], [26.0]]
+    assert whisper.aheads == [[23.0, 20.0], [26.0], None]
+    assert whisper.single == 0 and whisper.detected == [25.0, 22.0, 23.0, 20.0, 26.0]
+    assert [k for k, _d, _l in llms.calls] == ["granite"] * 5  # every chunk routed by its detection
+    assert ctx.language.primary == "en"
+
+
+def test_a_detection_group_that_fails_is_detected_clip_by_clip(llms, fake_whisper, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(M, "Whisper", BatchWhisper)
+    monkeypatch.setattr(BatchWhisper, "fail_sizes", {2})
+    Stt()(_five(2, True))
+    whisper = fake_whisper.instances[0]
+    assert whisper.groups == [[25.0, 22.0], [25.0], [22.0], [23.0, 20.0], [23.0], [20.0], [26.0]]
+    assert whisper.aheads == [[23.0, 20.0], None, None, [26.0], None, None, None]
+    assert whisper.detected == [25.0, 22.0, 23.0, 20.0, 26.0]
+
+
+def test_a_clip_whose_detection_fails_alone_too_has_none(llms, fake_whisper, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(M, "Whisper", BatchWhisper)
+    monkeypatch.setattr(BatchWhisper, "fail_sizes", {1, 2})
+    ctx = _five(2, True)
+    Stt()(ctx)  # the stage goes on: those chunks keep no evidence, as when detect_language raised
+    whisper = fake_whisper.instances[0]
+    assert whisper.detected == []
+    assert whisper.groups == [[25.0, 22.0], [25.0], [22.0], [23.0, 20.0], [23.0], [20.0], [26.0], [26.0]]
+
+
+@pytest.mark.parametrize(("batch", "sdpa", "groups"), [
+    (1, False, []),  # as before: detect_language one clip at a time
+    (1, True, [[25.0], [22.0], [23.0], [20.0], [26.0]]),  # one at a time, in sdpa
+])
+def test_detection_in_ones_takes_detect_languages_only_for_sdpa(
+        llms, fake_whisper, monkeypatch, batch, sdpa, groups):  # noqa: F811
+    monkeypatch.setattr(M, "Whisper", BatchWhisper)
+    monkeypatch.setattr(BatchWhisper, "fail_sizes", set())
+    Stt()(_five(batch, sdpa))
+    whisper = fake_whisper.instances[0]
+    assert whisper.groups == groups
+    assert whisper.single == (0 if groups else 5)
+    assert whisper.detected == [25.0, 22.0, 23.0, 20.0, 26.0]
+
+
+def test_detection_in_fours_in_sdpa_is_the_default():
+    from audioanalizer.config import SttConfig
+
+    assert (SttConfig().detect_batch, SttConfig().detect_sdpa) == (4, True)
+
+
 def test_per_language_whisper_model_comes_before_the_tiers(llms, fake_whisper):  # noqa: F811
     ctx = _ctx([(0.0, 6.0), (7.0, 13.0)],
                _windows([(0, 3, EN), (3, 6, EN), (7, 10, KO), (10, 13, KO)]))
@@ -1021,6 +1278,32 @@ def test_speech_llm_text_gets_word_timings_and_sentence_segments(llms):
     assert all(w.confidence is None for w in words)
     assert all(s.avg_logprob == -0.1 for s in ctx.stt_segments)
     assert FakeAligner.hints == ["en"]
+
+
+IDN = {"id": 0.97, "ms": 0.02}
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_the_aligner_is_not_loaded_for_text_only_in_languages_it_lacks(llms, fail):
+    """Indonesian speech-LLM text: nothing the aligner could time, so it is not loaded;
+    the text, its timings and the warning are what they were with it loaded. (Dutch, the
+    language here until 2026-11-21, is on the Whisper tier now.)"""
+    FakeAligner.fail = fail
+    llms.reply["qwen"] = ("Halo semuanya, selamat pagi.", "id")
+    ctx = _ctx([(0.0, 6.0)], _windows([(0, 3, IDN), (3, 6, IDN)]))
+    Stt()(ctx)
+    assert FakeAligner.loads == 0 and FakeAligner.hints == []
+    assert [(s.text, s.language, s.words) for s in ctx.stt_segments] == [
+        ("Halo semuanya, selamat pagi.", "id", [])]
+    (msg,) = [w.message for w in ctx.warnings if w.code == "STT_NO_WORD_TIMINGS"]
+    assert "does not cover or could not align them" in msg
+
+
+def test_the_aligner_is_loaded_once_a_segment_is_in_a_language_it_covers(llms):
+    llms.reply["granite"] = ("Hello there. How are you?", None)
+    ctx = _ctx([(0.0, 8.0)], _windows([(0, 4, EN), (4, 8, EN)]))
+    Stt()(ctx)
+    assert FakeAligner.loads == 1 and FakeAligner.hints == ["en"]
 
 
 def test_no_aligner_keeps_text_whole_and_warns(llms):
@@ -1116,11 +1399,13 @@ def test_korean_is_aligned_without_soynlp(monkeypatch):
         config = types.SimpleNamespace(timestamp_token_id=7)
 
         def __call__(self, **kw):
+            seen["use_cache"] = kw.get("use_cache")
             return types.SimpleNamespace(logits=None)
 
     aligner = M.QwenAligner(Processor(), Model(), "cpu")
     out = aligner.align(np.zeros(SR, np.float32), SR, "안녕하세요 여러분", "ko")
     assert seen["language"] is None
+    assert seen["use_cache"] is False  # a single pass: no key/value cache made
     assert [o["text"] for o in out] == ["안녕하세요", "여러분"]
 
 
@@ -1434,6 +1719,38 @@ def test_a_speech_llm_chunk_written_once_for_speech_said_twice_is_decoded_in_par
     assert _words(ctx, 0.0, 100.0) == 5 * 50
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_batching_llm_decodes_the_parts_together_and_gives_what_one_at_a_time_gives(
+        llms, monkeypatch, fail):
+    """The parts of a chunk decoded again go through transcribe_many where the route batches
+    its chunks (opt-stt-phases: Granite's six parts one at a time took 3.5 s of the quick
+    meeting); a batch that fails leaves them one at a time."""
+    _rate_llm(monkeypatch, {22.0: 26})
+    sizes: list[list[float]] = []
+
+    def transcribe_many(self, clips, sr, *, languages, keywords, max_new_tokens):
+        sizes.append([round(len(c) / sr, 3) for c in clips])
+        if fail and len(clips) == 2:
+            raise RuntimeError("CUDA out of memory")
+        return [self.transcribe(c, sr, language=x, keywords=keywords,
+                                max_new_tokens=max_new_tokens)
+                for c, x in zip(clips, languages, strict=True)]
+
+    outs = []
+    for batched in (False, True):
+        FakeLlm.calls, sizes[:] = [], []
+        if batched:
+            monkeypatch.setattr(FakeLlm, "transcribe_many", transcribe_many, raising=False)
+        ctx = _read_twice_ctx()
+        ctx.config.stt.llm_batch = 12 if batched else None
+        Stt()(ctx)
+        outs.append(([(s.start_sec, s.end_sec, s.text, s.model) for s in ctx.stt_segments],
+                     _codes(ctx), sorted(_granite_calls())))
+    assert outs[1] == outs[0]
+    assert "STT_SPARSE_REDECODED" in outs[0][1]
+    assert [10.0, 11.0] in sizes  # the two parts, together
+
+
 def test_speech_llm_chunks_keep_their_one_decoding_with_the_llm_check_off(llms, monkeypatch):
     _rate_llm(monkeypatch, {22.0: 26})
     ctx = _read_twice_ctx()
@@ -1470,3 +1787,59 @@ def test_the_catch_all_holds_its_few_chunks_against_the_rates_of_the_others(
 
 def _all_whisper_calls():
     return [c for m in FakeWhisper.instances for c in m.calls]
+
+
+# ------------------------------------------------------- detection's encodings
+
+
+class KeepingWhisper(FakeWhisper):
+    """FakeWhisper with stt_models.Whisper's kept_encoding / seed_encoding: the samples of the
+    last clip detection encoded stand for its encoding."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.last: np.ndarray | None = None
+        self.seeded: list[np.ndarray] = []
+        self.decoded: list[np.ndarray] = []
+
+    def detect_language(self, clip, sr):
+        self.last = np.array(clip)
+        return super().detect_language(clip, sr)
+
+    def transcribe(self, clip, sr, **kw):
+        self.decoded.append(np.array(clip))
+        return super().transcribe(clip, sr, **kw)
+
+    def kept_encoding(self):
+        return None if self.last is None else ("encoding", self.last)
+
+    def seed_encoding(self, kept):
+        self.seeded.append(kept[1])
+
+
+def _welsh_then_korean(monkeypatch, fake_whisper):  # noqa: F811
+    monkeypatch.setattr(M, "Whisper", KeepingWhisper)
+    fake_whisper.detect, fake_whisper.probs = ("cy", 0.8), [("cy", 0.8), ("en", 0.15)]
+    # Welsh both detectors hear (the catch-all Whisper), Korean (Qwen3-ASR) after it
+    return _ctx([(0.0, 6.0), (7.0, 13.0)], _windows(WELSH_HEARD + [(7, 10, KO), (10, 13, KO)]))
+
+
+def test_detections_encoding_reaches_the_catch_all_whisper_loaded_again(
+        llms, fake_whisper, monkeypatch):  # noqa: F811
+    """Whisper's detection is released before Qwen3-ASR loads; the catch-all Whisper loaded
+    again after it starts the chunk detection encoded from that encoding (the same samples)."""
+    ctx = _welsh_then_korean(monkeypatch, fake_whisper)
+    Stt()(ctx)
+    detector, decoder = fake_whisper.instances
+    assert detector.detected == [6.0] and llms.loads == ["qwen"]
+    assert len(decoder.seeded) == 1 and np.array_equal(decoder.seeded[0], detector.last)
+    assert np.array_equal(decoder.decoded[0], decoder.seeded[0])
+    assert {s.model for s in ctx.stt_segments if s.start_sec < 6.0} == {"openai/whisper-large-v3"}
+
+
+def test_no_encoding_is_kept_past_the_limit(llms, fake_whisper, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(stt_mod, "_KEPT_ENCODINGS", 0)
+    ctx = _welsh_then_korean(monkeypatch, fake_whisper)
+    Stt()(ctx)
+    _detector, decoder = fake_whisper.instances
+    assert decoder.seeded == [] and len(decoder.decoded) == 1

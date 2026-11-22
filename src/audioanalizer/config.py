@@ -7,6 +7,7 @@ end-to-end before any weights are downloaded (and in tests).
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -15,6 +16,21 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = PROJECT_ROOT / "data"
 MODELS_DIR_ENV = "AUDIOANALIZER_MODELS_DIR"
+
+
+def _hub_follows_env(offline: bool) -> None:
+    """huggingface_hub reads its cache folder and offline switch from the environment once,
+    when it is imported. In a program that imported it before ``Config.apply_env``, a loader
+    that takes no cache_dir (the sentiment model's) looked in the default cache and, online,
+    fetched what was not there. Its constants are set to what the environment now says."""
+    constants = sys.modules.get("huggingface_hub.constants")
+    if constants is None:
+        return  # imported later, it reads the environment as set
+    constants.HF_HUB_CACHE = os.environ["HF_HUB_CACHE"]
+    if hasattr(constants, "HUGGINGFACE_HUB_CACHE"):  # the older name, still read in places
+        constants.HUGGINGFACE_HUB_CACHE = os.environ["HF_HUB_CACHE"]
+    if offline:
+        constants.HF_HUB_OFFLINE = True
 
 
 def default_models_dir() -> Path:
@@ -72,8 +88,30 @@ def _default_tiers() -> list[SttTier]:
     # take a piece only when 80 % of its posterior is on their languages, so mixed Spanish,
     # Portuguese or Japanese with English still reaches Granite, and mixed Italian and
     # English Qwen3-ASR.
+    # Greek followed on 400 FLEURS el_gr utterances through the whole STT path (2026-11-21,
+    # bench/RESULTS.md): it had reached Qwen3-ASR as one of its other languages, never
+    # measured; Whisper 35.46 -> 15.53 % per utterance (-19.93, CI -21.83 to -18.08), each
+    # edit charged where it falls in the session's reference 28.16 -> 14.99 % (-13.17, CI
+    # -14.74 to -11.75), and 1.3x faster. Dutch, Swedish, Romanian, Turkish and Macedonian
+    # followed the same way (400 FLEURS utterances each, 2026-11-21), assignment-blind against
+    # Qwen3-ASR: nl -2.69 points (CI -3.83 to -1.70), sv -11.24 (-12.72 to -9.81), ro -10.99
+    # (-12.48 to -9.59), tr -2.78 (-3.81 to -1.63), mk -3.85 (-5.03 to -2.72); Indonesian
+    # stays (-0.13, CI -0.87 to +0.62). finetuned.yaml sends them to their fine-tunes.
+    # Dutch went back to Qwen3-ASR after the whole A/B suite (arm new55, 2026-11-21): language
+    # ID hears Dutch-accented English as Dutch (AMI TS3003a, 16-710 s at 0.94); forced to
+    # Dutch, Whisper sent 25 chunks back to English, decoded 8 both ways and kept Dutch, left a
+    # Dutch sentence in an English meeting, made its STT 168 -> 197 s, and wrote "Hezbollah
+    # en Hamas" in VoxPopuli English. Romanian stays on Qwen3-ASR too: with sv ro tr mk (arm
+    # new56) FLEURS Italian was +0.21 (CI -0.08 to +0.50), the same 13 changed utterances as
+    # new55 (Italian pieces with part of their posterior on Romanian went to Whisper instead of
+    # Qwen3-ASR and lost words at session joins), and VoxPopuli English +0.04 ("legislations");
+    # with sv tr mk alone (arm new57, 2026-11-22) every utterance set and meeting is level but
+    # AMI EN2002a, 29.08 -> 29.06 (a chunk heard as Swedish loses an inserted "Yes.").
     return [
-        SttTier(backend="whisper", languages=["es", "de", "it", "ja"]),
+        SttTier(
+            backend="whisper",
+            languages=["es", "de", "it", "ja", "el", "sv", "tr", "mk"],
+        ),
         SttTier(backend="qwen3-asr", languages=["pt"]),
         SttTier(backend="granite"),  # English, French, and the mixes with English
         SttTier(backend="qwen3-asr"),  # Korean, Chinese and its other languages
@@ -115,6 +153,21 @@ class TargetSpeakerConfig(_Cfg):
     merge_gap_sec: float = Field(2.0, ge=0)
     pad_sec: float = Field(0.3, ge=0, le=2.0)
     beam_size: int = Field(1, ge=1)  # greedy, as in the trial
+    # Windows decoded together on the GPU (the encoder and the first decode batched, longest
+    # windows first); 1: one window at a time. A batch the GPU has no memory for is halved.
+    batch_windows: int = Field(8, ge=1)
+    # sdpa attention for the encoder and scoring, eager in the word-timing pass and inside the
+    # graph's decode steps (as stt.whisper_sdpa describes). Unlike Whisper's, worth it here:
+    # eight windows' encoder attention at once (opt-gfix2, 71 AMI windows at batch 8: eager
+    # 28.9 s and 3107 MB, sdpa 21.8 s and 1912 MB).
+    sdpa: bool = True
+    # Whisper's CUDA-graph decoding steps (stt.graph_decode) for DiCoW's decodes too
+    # (opt-gfix2: sdpa + graph 21.0 s, 2303 MB; texts 70/71 and WER 14.55 % as eager's).
+    graph_decode: bool = True
+    # stt.loop_stop for DiCoW's decodes (with timestamp tokens: the text of a hypothesis's
+    # segments is read, the text the fallback's repetition test reads). On in arm new44 for
+    # its A/B (2026-11-20).
+    loop_stop: bool = True
     # A DiCoW word takes the cased, punctuated text of the first-pass word with the same
     # letters closest in time, within this many seconds; 0: DiCoW's lower-case text.
     format_max_shift_sec: float = Field(1.0, ge=0)
@@ -193,11 +246,80 @@ class SttConfig(_Cfg):
     qwen_asr_model: str = "Qwen/Qwen3-ASR-1.7B-hf"
     # speech-LLM decoding cap per chunk (a 30 s chunk is a few hundred tokens)
     llm_max_new_tokens: int = Field(448, ge=16)
+    # Speech-LLM chunks (Granite, Qwen3-ASR) decoded together on the GPU: each chunk's audio
+    # encoded and its prompt prefilled alone, the steps after the first token batched over the
+    # next chunks of the route. None (default): Granite with the CUDA graph decoder the next 12,
+    # as many at a time as its step cache budget allows (_GraphGreedy.ROW_BUDGET: 3 at 30 s
+    # chunks, 1.5x faster decoding, the same texts as one at a time up to the rounding of
+    # batched kernels); Qwen3-ASR, and anything without the graph decoder, one at a time
+    # (QwenAsr.BATCH_AHEAD: its batched rows cost a real error on FLEURS Korean). A number: that
+    # many for both (without the graph decoder padded into one generate batch); 1: one at a time.
+    # A batch that fails is decoded chunk by chunk, as before.
+    llm_batch: int | None = Field(None, ge=1)
+    # The chunks a batch of those decodes together go longest first (by prompt length, which
+    # holds the clip's audio): a group steps until its longest row ends, so rows of about the
+    # same length share their steps (opt-loop-probe-n43, EN2002a: Granite's groups of 3 ran 3,371
+    # steps; each 12 sorted by the tokens they wrote, 2,601). Each row's text as before up to the rounding of
+    # the attention kernel (its group's prompt alignment). False: in the order of the audio. Off
+    # (2026-11-20): new47's A/B against new44 changed 17 of about 3,100 utterances' texts, all Granite
+    # rows of the same route (rounding: gigaspeech +0.11 points, ls_other +0.08, fleurs_fr_fr -0.07),
+    # 6,650 errors on the sets against 6,647, so it fails the A/B rule (a set at most +0.10, the
+    # sets' errors not more). With llm_align_rows 128 (arm new49, every row's place in the cache
+    # its own) it failed too: 6,653 errors against new48's 6,647, gigaspeech and ls_other +0.11,
+    # ICSI WER 18.12 -> 18.21, for 1.01x (2026-11-20).
+    llm_sort_rows: bool = False
+    # Decoding steps replayed from a CUDA graph (the step's Python and kernel launches
+    # skipped; the same tokens up to the attention kernels' rounding): Granite and Qwen3-ASR
+    # greedy steps, Whisper's beam search and sampling steps inside generate. Off, or where
+    # it cannot run (CPU; for the LLMs no sdpa or adapters loaded): transformers' generate.
+    graph_decode: bool = True
+    # Whisper's and DiCoW's beam search read their stop condition one step late (the GPU no
+    # longer waits while each step's Python runs; the decode ends one step later, which
+    # changes no token: stt_models._LaggedStop). False: read after every step, as generate does.
+    lagged_stop: bool = True
+    # A Whisper decode of a clip (beam search, or a sampling attempt of the fallback; in a
+    # batch, each clip on its own) ends once every running hypothesis of it has repeated
+    # itself into a loop (gzip ratio over stt_models.LOOP_STOP_RATIO after at least
+    # LOOP_STOP_MIN_TOKENS tokens, no hypothesis ended so far): such an attempt fails as the
+    # loop run to the token limit fails, so the fallback goes on as before; where the loop's
+    # own mean log-probability could decide the result (every attempt a loop, or it may be
+    # silence) it is decoded whole (stt_models.decode_with_fallback). Not exact where a loop
+    # would have ended in text that passes. DiCoW's: stt.target_speaker.loop_stop. False:
+    # every decode runs to <|endoftext|> or the token limit. On in arms new43 (one clip's
+    # decodes) and new44 (batches too) for their A/B against new42 (2026-11-20).
+    loop_stop: bool = True
+    # Under loop_stop, a beam decode is also cut after one of its hypotheses ended (an <|endoftext|>
+    # among its best candidates at some step) once every running one loops; where that ended one
+    # then scores above the cut loop, the decode runs again whole, since the loop could have
+    # overtaken it. opt-loop-probe-n44: Whisper beam decodes of one clip ran to the token limit
+    # uncut, loops by their ratio (EN2002a seven of about 7.9 s each, 6.9-31.9; EN2002b six, ES2004a
+    # and meet one each). Not with timestamp tokens (DiCoW). False: such a decode runs on as before,
+    # to the limit. On in arm new46 for its A/B (2026-11-20).
+    loop_stop_ended: bool = True
     # Whisper on transformers (HF repo id or local folder; openai/whisper-large-v3 is
     # Apache-2.0): its tier, language detection when language ID has no answer, last resort.
     # float16 on CUDA, float32 on CPU.
     model: str = "openai/whisper-large-v3"
     beam_size: int = Field(5, ge=1)
+    # Whisper's attention kernels. True: sdpa for the encoder, language detection and the
+    # scoring pass (the graph's decode steps stay eager), eager only for the pass that reads
+    # the alignment heads' cross-attention for the word timings (sdpa gives no weights).
+    # False: eager throughout. Off: with the graph decode on, sdpa added only 3 % (opt-gfix2,
+    # 39 clips: 65.0 -> 62.8 s) and changed a text, where eager with the graph gives
+    # generate's texts, word times and log-probabilities exactly (2.04x).
+    whisper_sdpa: bool = False
+    # Language detection of the chunks without evidence (and of those the checks doubt) in
+    # detect_batch clips per encoder call and decoder step, in sdpa attention when detect_sdpa,
+    # whatever whisper_sdpa is (Whisper.detect_languages). Its encodings are not kept for the
+    # decodes, which encode as before, so their texts are what they were; a probability moves
+    # by batched and sdpa kernels' rounding. opt-det-batch (2026-11-20, 48 ICSI clips of
+    # 0.8-9 s): 264.5 -> 182.5 ms a clip at 4 with sdpa (1.45x; sdpa alone 1.31x, eager in
+    # fours 1.06x, sdpa in eights 1.47x), peak CUDA 3,151 -> 3,214 MB, no clip's top language
+    # nor its ranking of the languages at 0.01 or more changed, every probability within
+    # 0.0041. ICSI Bns001's STT ran 1,195 detections (352 s of 982). 1 and False: one clip at a
+    # time in eager, as before. On in arm new47 for its A/B (2026-11-20).
+    detect_batch: int = Field(4, ge=1)
+    detect_sdpa: bool = True
     # A language that language ID trusts is forced on Whisper only when Whisper's own
     # detection on the chunk gives it at least this probability; otherwise the chunk is
     # decoded in the language Whisper detects (STT_LANGUAGE_OVERRIDDEN). A wrongly forced
@@ -210,6 +332,16 @@ class SttConfig(_Cfg):
     # the classifier and Whisper's detection can hear Welsh-accented English as Welsh, and
     # Whisper decoding English in Welsh translates it. 0: off.
     rescore_language_mass: float = Field(0.1, ge=0, le=1)
+    # The second decoding of such a chunk is kept only when it is the more probable, so a
+    # sampling attempt of its fallback (temperature above 0) stops as soon as the sum of
+    # its tokens' log-probabilities shows that its mean is below both the first decoding's
+    # and Whisper's -1 (an attempt that fails and that the comparison could never keep), and
+    # that decoding is scored only when it could be kept (review STA-01: the texts the same;
+    # stt_models.decode_against). False (default): every attempt runs to its end. Off since
+    # 2026-11-19 (opt-floor-n34, fresh processes, the outputs the same both ways): EN2002a's
+    # STT 439.5 s off, 453.9 s on (7 attempts stopped, but 2 decodings then needed in full
+    # ran again), the quick meeting 50.3 / 51.2 s, mix_de and mix_fr within 0.3 s.
+    alt_sample_floor: bool = False
     # Whisper can skip whole sentences inside its 30 s window (parliament speech: a 22-word
     # sentence came out as "Grazie a tutti."). A Whisper chunk with fewer words (characters
     # in languages written without spaces) per second of speech than this share of the
@@ -249,14 +381,20 @@ class SttConfig(_Cfg):
     per_language_models: dict[str, str] = Field(default_factory=dict)
     # Whisper fine-tuned on Common Voice writes numbers as words ("centocinquanta" for
     # "150": Common Voice's sentences hold no digits). Spelled numbers are turned into
-    # digits (audioanalizer.text.numbers, text2num: en fr es pt de nl it da) on the routes of
-    # `per_language_models` ("per_language_models"), on every Whisper route ("all") or on
-    # none ("off"). Without text2num nothing is converted (STT_NUMBERS_NOT_CONVERTED).
+    # digits (audioanalizer.text.numbers: text2num for en fr es pt de nl it da, its own rules
+    # for ja gl tr) on the routes of `per_language_models` ("per_language_models"), on every
+    # Whisper route ("all") or on none ("off"). Without text2num only ja gl tr are converted
+    # (STT_NUMBERS_NOT_CONVERTED).
     spelled_numbers: Literal["per_language_models", "all", "off"] = "per_language_models"
     # A chunk a `per_language_models` model writes with letters outside its language's
     # script (the French fine-tune once wrote "deux милли-cinq") goes to the chunk's next
     # route (BACKEND_FALLBACK). False keeps it.
     per_language_script_check: bool = True
+    # Segments in a language whose models may write legacy look-alike letters get the
+    # standard ones (audioanalizer.text.orthography): Romanian s and t with a comma below
+    # (ș ț), not the cedilla (ş ţ) that the Romanian fine-tune writes in most places.
+    # In the segment text and its words. False: as the model writes them.
+    standard_letters: bool = True
     target_speaker: TargetSpeakerConfig = Field(default_factory=TargetSpeakerConfig)
 
 
@@ -269,6 +407,32 @@ class DiarizationConfig(_Cfg):
     # "simple" backend: MFCC + agglomerative clustering over VAD regions. Used as the
     # upper bound of its speaker-count search when max_speakers is not set.
     simple_max_speakers: int = Field(6, ge=1)
+    # pyannote 4.x: run each 10-s chunk through the embedding ResNet once and pool it per
+    # local speaker (pyannote runs the same chunk once per speaker, three times), in full
+    # batches (a short last batch cost about 38 s on most files: a new batch size for cuDNN).
+    # False keeps pyannote's own loop. 2026-11-16 speed work.
+    embedding_per_chunk: bool = True
+    # With embedding_per_chunk on CUDA: the embedding ResNet's convolution trunk under fp16
+    # autocast; the fbank, the statistics pooling and the embedding layer stay fp32, and a
+    # batch with a non-finite embedding is run again in fp32. False: all fp32 (TF32 off, as
+    # pyannote's fix_reproducibility leaves it). 2026-11-20 speed work (opt-emb-prec, five
+    # AMI and four ICSI meetings): the embedding step 1.75-1.8x faster (ICSI Bns001 69 -> 39 s),
+    # its peak CUDA 1,629 -> 1,005 MB; embeddings within cosine 0.99993; six meetings' output
+    # the same, the other three's DER the same or lower (EN2002a 20.78 -> 20.75, Bmr013
+    # 11.01 -> 10.98, EN2002b unchanged; collar 0.25 s).
+    embedding_fp16: bool = True
+    # pyannote: load the pipeline on a background thread once ingest has the audio, beside
+    # the VAD and the audio-quality checks (Silero's VAD call leaves Python free), so
+    # the diarization stage finds it loaded; the same pipeline, warnings and fallbacks as
+    # loading it in the stage. False: loaded when the stage runs. 2026-11-17 speed work.
+    prefetch: bool = True
+    # With prefetch on CUDA: that thread also runs the pipeline on the audio once its load has
+    # ended, beside the VAD, the audio-quality checks and language ID, and the stage takes what
+    # it found when the audio, the speaker bounds, embedding_fp16 and torch's thread count are
+    # what the stage itself would run it with (else, or when that run failed, the stage runs it
+    # as before). TensorFloat-32 is off for that run as pyannote leaves it. False: pyannote
+    # runs in the stage. 2026-11-21 speed work (RUN-01).
+    early_run: bool = True
 
     @model_validator(mode="after")
     def _speaker_bounds(self) -> DiarizationConfig:
@@ -305,12 +469,26 @@ class LanguageIdConfig(_Cfg):
     # so one misheard window is flicker). The STT router does not use this smoothing: it
     # reads each piece's own window posteriors.
     min_dwell_sec: float = Field(4.0, ge=0)
+    # On CUDA, the windows of a frame count (window length in 10 ms frames) that at least this
+    # many windows of a run share go through the ECAPA head as one CUDA graph from that count's
+    # second window (ecapa.FrameGraphs, 2026-11-20): the same kernels, so the same numbers,
+    # without the 14 ms of launch-bound host time a window. 0: never (classify_batch).
+    graph_min_windows: int = Field(4, ge=0)
 
 
 class TextConfig(_Cfg):
     sentiment_backend: Literal["laya", "none"] = "laya"
     laya_model: str = "convaiinnovations/laya-multilingual"
     laya_max_len: int = Field(1024, ge=1)
+    # A speaker with more utterances than this goes through laya in forward passes of this
+    # many (laya's own batch_size, sorted by length inside laya; results keep their order);
+    # fewer, or 0: all in one pass. Until 2026-11-19 always one pass, whose rows (utterances
+    # x rotations, padded to the longest) took 7.4 GB of CUDA on a 100-minute meeting. 64: an
+    # utterance's probabilities within 0.0012 of one pass, 16 moved them by up to 0.013. In the
+    # pipeline (opt-cmp-full-n40 / -long-n40): ICSI Bns001 the same, 9 speaker sentiment values of
+    # four AMI meetings moved in the 4th decimal (at most 0.0002); that meeting's text_metrics
+    # 98 -> 8 s, peak CUDA 7,431 -> 4,765 MB.
+    laya_batch_size: int = Field(64, ge=0)
     # Each utterance is asked with this many rotations of the answer-option order and the
     # probabilities are averaged per label (cancels the position bias of the options).
     laya_option_rotations: int = Field(3, ge=1, le=6)
@@ -520,3 +698,4 @@ class Config(_Cfg):
             os.environ["HF_HUB_OFFLINE"] = "1"
             os.environ["TRANSFORMERS_OFFLINE"] = "1"
         os.environ.setdefault("USE_TF", "0")
+        _hub_follows_env(self.offline)

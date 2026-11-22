@@ -20,14 +20,17 @@ laya-multilingual ships without fitted temperatures, so these probabilities are
 uncalibrated (over-confident); text_metrics adds CALIBRATION_NOTE to the language's notes
 whenever sentiment was computed.
 
-The package is imported lazily and the model is loaded once per process. A missing package
-or missing weights give (None, reason with an install / download hint), never an
+The package is imported lazily and the model is loaded once per process, by the first
+analyze call or ahead of it by `preload` (on a thread, which analyze then waits for). A missing
+package or missing weights give (None, reason with an install / download hint), never an
 exception; text_metrics records the reason in `language_support[].skipped_metrics`.
 """
 
 from __future__ import annotations
 
+import inspect
 import math
+import threading
 from typing import Any
 
 from audioanalizer.config import TextConfig
@@ -46,6 +49,39 @@ _DOWNLOAD_HINT = "download it once with `python scripts/download_models.py --onl
 
 _AGENTS: dict[str, Any] = {}  # model id -> loaded laya agent (one load per process)
 _LOAD_ERRORS: dict[str, str] = {}  # model id -> why loading failed (not retried)
+_LOADING = threading.Lock()  # one load at a time: a call waits for a preload in flight
+_PRELOADS: dict[str, threading.Thread] = {}  # model id -> the thread preload started
+
+
+def preload(cfg: TextConfig) -> None:
+    """Start loading `cfg.laya_model` on a thread, for an analyze call later in the run (the
+    runner calls it through TextMetrics.preload from prosody's start, so the load runs beside
+    the stages before text_metrics; opt-tail, 2026-11-17). Nothing when the backend is not laya
+    or that model is loaded, failed or preloading already. The load is _agent's own: a failure
+    it guards is remembered as it remembers it, and anything else is left to analyze's own
+    _agent call, which loads again and raises it there."""
+    model_id = cfg.laya_model
+    if (cfg.sentiment_backend != "laya" or model_id in _AGENTS or model_id in _LOAD_ERRORS
+            or model_id in _PRELOADS):
+        return
+
+    def load() -> None:
+        try:
+            if availability(cfg)[0]:
+                _agent(model_id)
+        except Exception:  # noqa: BLE001, S110 - analyze's own _agent call raises it
+            pass
+
+    thread = threading.Thread(target=load, name="laya-preload", daemon=True)
+    _PRELOADS[model_id] = thread
+    thread.start()
+
+
+def settle() -> None:
+    """Wait for every preload thread (text_metrics calls it at its end, so no load is left
+    running when the run is over)."""
+    for thread in list(_PRELOADS.values()):
+        thread.join()
 
 
 def availability(cfg: TextConfig) -> tuple[bool, str | None]:
@@ -79,7 +115,7 @@ def analyze(
         return None, reason
 
     questions = _questions(cfg.laya_option_rotations)
-    results = _predict(agent, [text for text, _ in items], questions)
+    results = _predict(agent, [text for text, _ in items], questions, cfg.laya_batch_size)
     if len(results) != len(items):
         return None, f"laya returned {len(results)} results for {len(items)} utterances"
     totals = dict.fromkeys(_LABELS, 0.0)
@@ -124,15 +160,33 @@ def _questions(rotations: int) -> dict[str, dict[str, Any]]:
     }
 
 
-def _predict(agent: Any, states: list[str], questions: dict[str, dict[str, Any]]) -> list[Any]:
+def _predict(
+    agent: Any, states: list[str], questions: dict[str, dict[str, Any]], batch_size: int = 0
+) -> list[Any]:
     """One Laya result per state, in input order; every request carries all the rotation
-    questions. Agents with predict_batch get every state in one call (laya splits it into
-    its own bounded `batch_size` batches and returns results in input order); older agents
-    get one predict call per state."""
+    questions. Agents with predict_batch get every state in one call: with more states than
+    `batch_size` (text.laya_batch_size, > 0) laya runs them in forward passes of that many,
+    sorted by length inside each window of passes, when its predict_batch takes batch_size and
+    sort_by_length (laya 0.4.30 does); otherwise in ONE forward pass (laya's batch_size None),
+    as every call did before 2026-11-19, when this docstring wrongly said laya bounded the
+    passes itself. Older agents get one predict call per state."""
     predict_batch = getattr(agent, "predict_batch", None)
     if predict_batch is None:
         return [agent.predict(state, questions) for state in states]
+    if 0 < batch_size < len(states) and _takes(predict_batch, "batch_size", "sort_by_length"):
+        return list(predict_batch(states, questions, batch_size=batch_size, sort_by_length=True))
     return list(predict_batch(states, questions))
+
+
+def _takes(fn: Any, *names: str) -> bool:
+    """Whether `fn` accepts every one of these keyword arguments."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # no signature to read: do not guess
+        return False
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return all(n in params and params[n].kind is not inspect.Parameter.POSITIONAL_ONLY for n in names)
 
 
 def _utterance_probs(
@@ -182,18 +236,45 @@ def _agent(model_id: str) -> tuple[Any, str | None]:
     RuntimeError (a broken checkpoint or torch). A failure is remembered, so the next
     speaker does not retry the load.
     """
-    if model_id not in _AGENTS and model_id not in _LOAD_ERRORS:
-        try:
-            import laya  # type: ignore[import-not-found]
+    with _LOADING:  # a preload in flight finishes first
+        if model_id not in _AGENTS and model_id not in _LOAD_ERRORS:
+            try:
+                import laya  # type: ignore[import-not-found]
 
-            _AGENTS[model_id] = laya.load(model_id)
-        except ImportError as e:
-            _LOAD_ERRORS[model_id] = _import_failure(e)
-        except (OSError, RuntimeError) as e:
-            _LOAD_ERRORS[model_id] = _load_failure(model_id, e)
+                _guard_construction()
+                _AGENTS[model_id] = laya.load(model_id)
+            except ImportError as e:
+                _LOAD_ERRORS[model_id] = _import_failure(e)
+            except (OSError, RuntimeError) as e:
+                _LOAD_ERRORS[model_id] = _load_failure(model_id, e)
     if model_id in _AGENTS:
         return _AGENTS[model_id], None
     return None, _LOAD_ERRORS[model_id]
+
+
+def _guard_construction() -> None:
+    """laya builds its model in torch's default dtype, on the preload thread beside the main
+    thread's model loads: its build_model (the encoder through transformers, the decision head
+    outside it) under audioanalizer._dtypelock's lock, as transformers' constructions are.
+    Its tokenizer's added tokens are read from the head of tokenizer.json instead of the whole
+    file in Python (audioanalizer._tokjson: 0.55 s less of the load, most of it with the GIL held).
+    Anything missing (no transformers, another laya layout) leaves the load as it was."""
+    try:
+        import laya.agent  # type: ignore[import-not-found]
+        import transformers.modeling_utils  # noqa: F401 - laya's build imports it anyway
+
+        from audioanalizer import _dtypelock
+
+        _dtypelock.install()
+        _dtypelock.guard(laya.agent, "build_model")
+    except Exception:  # noqa: BLE001, S110 - the load goes on unguarded, as before
+        pass
+    try:
+        from audioanalizer import _tokjson
+
+        _tokjson.install()
+    except Exception:  # noqa: BLE001, S110 - transformers reads the file as before
+        pass
 
 
 def _import_failure(exc: ImportError | OSError | RuntimeError) -> str:

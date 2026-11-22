@@ -18,14 +18,20 @@ anything the 16 kHz analysis can resolve.
 metadata, not a track, so it never makes a file count as video.
 
 Decoding streams at the source's own rate into StreamResampler, so a long file is never
-held at 44.1 / 48 kHz in memory, only at the analysis rate.
+held at 44.1 / 48 kHz in memory, only at the analysis rate. The decoder runs on a thread of
+its own a few blocks ahead of the resampling, the level meter and the mp3 encoder, and a
+stereo signal's two channels are resampled on two threads (each call leaves the GIL); the
+blocks, their order and every sample are the same as one thread's.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+import queue
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,6 +55,14 @@ MP3_MONO_MAX_KBPS = 128  # Windows' MP3 encoder refuses mono above 128 kbps
 MP3_ENCODER_DELAY_FRAMES = 1201
 MP3_SAMPLE_RATES = (32000, 44100, 48000)  # MPEG-1 Layer III, the Windows encoder's rates
 MP3_FALLBACK_SR = 48000  # for sources at rates that map to none of them evenly
+# Frames per sample handed to Windows' MP3 encoder (the last one the rest). Measured 2026-11-19
+# (laptop, 48 kHz stereo, 320 kbps): the mp3's bytes are the same for every way of cutting the
+# PCM into samples (fixed 2,048 to the whole file, random 500-3,000 or 3,000-60,000) except
+# samples of exactly 1,024 or 1,152 frames throughout, where the encoder leaves out the last
+# 1,201 frames of the signal: Media Foundation's AAC decoder gives 1,024-frame blocks, so a
+# video's mp3 lost its last 25 ms before this. Bigger samples also write faster (0.25 s a
+# minute at 2^18 against 1.2 s at 1,024: one IMFSample each).
+MP3_WRITE_FRAMES = 1 << 18
 
 SILENT_CHANNEL_DB = -40.0  # a channel this far below the other carries no speech
 PHASE_INVERTED_CORRELATION = -0.5  # below this, summing the channels cancels speech
@@ -56,6 +70,12 @@ MONO_CORRELATION = 0.98  # at or above this the two channels are the same signal
 
 DECODE_BLOCK_FRAMES = 1 << 15  # frames per miniaudio read
 RESAMPLE_BLOCK_SEC = 10.0  # input seconds per resampling block
+# The decoding thread hands its blocks over joined to at least this many frames (Media
+# Foundation's AAC decoder gives 1,024 a block), at most this many batches ahead of the caller.
+# The level meter's own least block (dsp._METER_MIN_BLOCK; tests/test_media.py checks it).
+DECODE_AHEAD_FRAMES = 1 << 15
+DECODE_AHEAD_BATCHES = 8
+_AHEAD_POLL_SEC = 0.2  # a wait on the other thread wakes this often (to stop, or for Ctrl+C)
 
 _MINIAUDIO_FAMILIES = ("mp3", "wav", "flac", "ogg")
 _SUFFIX_FAMILIES = {".mp3": "mp3", ".wav": "wav", ".flac": "flac", ".ogg": "ogg", ".oga": "ogg"}
@@ -80,6 +100,9 @@ class AudioStream:
     bit_rate: int | None  # bits per second
     duration_sec: float | None
     default: bool
+    # the signal's own frames at sample_rate_hz when known exactly: for the mp3 extract_mp3
+    # wrote, what went into the encoder (without its priming and its last frame's padding)
+    frames: int | None = None
 
 
 @dataclass
@@ -221,32 +244,83 @@ def _unsupported(path: Path, family: str) -> str:
 
 def decode(
     path: Path, sr: int, *, audio_index: int = 0, channels: int = 1, skip_frames: int = 0,
-    meter: LevelMeter | None = None,
+    meter: LevelMeter | None = None, expect_frames: int | None = None,
 ) -> np.ndarray:
     """Decode one audio stream to float32 PCM at `sr`: shape (n,) mono or (n, 2) stereo.
     `skip_frames` frames at the file's own rate are dropped first (encoder priming).
-    `meter` (dsp.LevelMeter) is given the same audio at the file's own rate."""
+    `meter` (dsp.LevelMeter) is given the same audio at the file's own rate.
+    `expect_frames`: about how many frames at `sr` to expect (the probe's duration). The
+    samples then go straight into one array of that size and some room (review MED-03: not
+    a list of pieces and then their concatenation, two copies of the signal at once), cut to
+    the frames decoded at the end; a longer stream goes on in pieces past it. The same
+    samples either way."""
     if channels not in (1, 2):
         raise ValueError("channels must be 1 or 2")
     pieces: list[np.ndarray] = []
-    with _open_audio(Path(path), audio_index, channels) as (native_sr, blocks):
-        rs = StreamResampler(native_sr, sr, channels)
-        if meter is not None:
-            meter.start(native_sr, channels)
-        skip = max(0, int(skip_frames))
-        for block in blocks:
-            if skip:
-                drop = min(skip, len(block))
-                block, skip = block[drop:], skip - drop
-                if not len(block):
-                    continue
+    out = _Filled(expect_frames, sr, channels)
+    with _open_audio_ahead(Path(path), audio_index, channels) as (native_sr, blocks):
+        rs = StreamResampler(native_sr, sr, channels, threaded=True)
+        try:
             if meter is not None:
-                meter.push(block)
-            pieces.extend(rs.push(block))
-        pieces.extend(rs.finish())
-    x = np.concatenate(pieces) if pieces else np.zeros((0, channels), dtype=np.float32)
+                meter.start(native_sr, channels)
+            skip = max(0, int(skip_frames))
+            for block in blocks:
+                if skip:
+                    drop = min(skip, len(block))
+                    block, skip = block[drop:], skip - drop
+                    if not len(block):
+                        continue
+                if meter is not None:
+                    meter.push(block)
+                out.add(rs.push(block), pieces)
+            out.add(rs.finish(), pieces)
+        finally:
+            rs.close()
+    x = out.result(pieces)
+    if x is None:
+        x = np.concatenate(pieces) if pieces else np.zeros((0, channels), dtype=np.float32)
     x = x.astype(np.float32, copy=False)
     return np.ascontiguousarray(x[:, 0] if channels == 1 else x)
+
+
+class _Filled:
+    """decode's output array when the frames to expect are known (``expect_frames``): the
+    resampler's pieces copied in as they come; past its end, the pieces go to decode's list
+    (the part filled first among them) and decode concatenates them as before."""
+
+    ROOM = 0.01  # of the expected frames, and one second more
+    MIN_FRAMES = 1 << 16  # below this, the list (nothing to save)
+
+    def __init__(self, expect_frames: int | None, sr: int, channels: int):
+        self.buf: np.ndarray | None = None
+        self.used = 0
+        if expect_frames is not None and expect_frames >= self.MIN_FRAMES:
+            cap = int(expect_frames * (1 + self.ROOM)) + sr
+            try:  # a header's duration far too long: the list, as before
+                self.buf = np.empty((cap, channels), dtype=np.float32)
+            except MemoryError:
+                self.buf = None
+
+    def add(self, chunks: list[np.ndarray], pieces: list[np.ndarray]) -> None:
+        for c in chunks:
+            buf = self.buf
+            if buf is not None and self.used + len(c) <= len(buf):
+                buf[self.used:self.used + len(c)] = c
+                self.used += len(c)
+                continue
+            if buf is not None:  # longer than expected: the rest in pieces
+                pieces.append(buf[:self.used])
+                self.buf = None
+            pieces.append(c)
+
+    def result(self, pieces: list[np.ndarray]) -> np.ndarray | None:
+        """The filled array cut to its frames (in place: realloc shrinks it without a second
+        copy), or None when decode's pieces hold the signal."""
+        buf, self.buf = self.buf, None
+        if buf is None or pieces:
+            return None
+        buf.resize((self.used, buf.shape[1]), refcheck=False)  # no view of it exists
+        return buf
 
 
 @contextmanager
@@ -269,6 +343,100 @@ def _open_audio(path: Path, audio_index: int, channels: int):
             yield r.sample_rate, r.blocks()
     except winmf.MfError as e:
         raise MediaError(f"could not decode {path.name}: {e}") from e
+
+
+@contextmanager
+def _open_audio_ahead(path: Path, audio_index: int, channels: int):
+    """_open_audio with the decoding on a thread of its own, at most DECODE_AHEAD_BATCHES
+    batches ahead of the caller: the same native sample rate and the same samples in the same
+    order, and the same errors, raised where the caller would meet them (opening, or the block
+    it takes next). Its blocks are the decoder's joined until each has DECODE_AHEAD_FRAMES or
+    more (the last one the rest): Media Foundation's 1,024-frame blocks cost the caller a
+    Python round each. The level meter holds what it is given up to the same size before it
+    measures (dsp._METER_MIN_BLOCK), so it measures the same arrays either way, and
+    StreamResampler's output does not depend on the blocks. The decoder is opened, read and
+    closed on that thread (Media Foundation's reader in a multithreaded apartment of its own).
+    Leaving the block early stops the thread and waits for it. Without a thread to be had,
+    _open_audio as it is."""
+    ahead = _Ahead()
+    thread = threading.Thread(target=ahead.work, args=(path, audio_index, channels),
+                              name="audioanalizer-decode", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:  # no thread to be had: decode on the caller's
+        with _open_audio(path, audio_index, channels) as opened:
+            yield opened
+        return
+    try:
+        yield ahead.take(), ahead.blocks()
+    finally:
+        ahead.stop.set()
+        thread.join()
+
+
+class _Failed:
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+
+_END = object()
+
+
+class _Ahead:
+    """The decoding thread's side of _open_audio_ahead and the caller's."""
+
+    def __init__(self) -> None:
+        self.stop = threading.Event()
+        self._q: queue.Queue = queue.Queue(DECODE_AHEAD_BATCHES)
+
+    def work(self, path: Path, audio_index: int, channels: int) -> None:
+        try:
+            with _open_audio(path, audio_index, channels) as (sr, blocks):
+                if not self._put(sr):
+                    return
+                batch: list[np.ndarray] = []
+                n = 0
+                for block in blocks:
+                    batch.append(block)
+                    n += len(block)
+                    if n >= DECODE_AHEAD_FRAMES:
+                        if not self._put(batch):
+                            return
+                        batch, n = [], 0
+                if batch and not self._put(batch):
+                    return
+        except BaseException as exc:  # noqa: BLE001 - raised on the caller's thread
+            self._put(_Failed(exc))
+            return
+        self._put(_END)
+
+    def _put(self, item) -> bool:
+        """False once the caller has stopped taking (the thread then ends)."""
+        while not self.stop.is_set():
+            try:
+                self._q.put(item, timeout=_AHEAD_POLL_SEC)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _get(self):
+        while True:
+            try:
+                item = self._q.get(timeout=_AHEAD_POLL_SEC)
+            except queue.Empty:
+                continue
+            if isinstance(item, _Failed):
+                raise item.exc
+            return item
+
+    def take(self) -> int:
+        """The sample rate the thread opened the stream at (or its error)."""
+        return self._get()
+
+    def blocks(self) -> Iterator[np.ndarray]:
+        while (batch := self._get()) is not _END:
+            yield batch[0] if len(batch) == 1 else np.concatenate(batch)
 
 
 def _open_miniaudio(path: Path, family: str):
@@ -310,15 +478,21 @@ class StreamResampler:
     Each block of input (a multiple of `down` frames) is resampled together with `pad`
     frames of context on either side, more than the filter reaches, and only the outputs
     the block owns are kept. Every segment starts at a multiple of `down`, so its filter
-    phases line up with those of the whole-signal call."""
+    phases line up with those of the whole-signal call.
+
+    `threaded`: a stereo signal's right channel is resampled on a thread of its own beside
+    the left (resample_poly leaves the GIL; each channel's samples are those of the
+    two-channel call); close() ends that thread."""
 
     def __init__(self, sr_in: int, sr_out: int, channels: int = 1,
-                 block_sec: float = RESAMPLE_BLOCK_SEC):
+                 block_sec: float = RESAMPLE_BLOCK_SEC, threaded: bool = False):
         if sr_in <= 0 or sr_out <= 0:
             raise ValueError("sample rates must be positive")
         g = math.gcd(sr_in, sr_out)
         self.up, self.down = sr_out // g, sr_in // g
         self.channels = channels
+        self._pool = (ThreadPoolExecutor(1, thread_name_prefix="audioanalizer-resample")
+                      if threaded and channels == 2 and self.up != self.down else None)
         half_len = 10 * max(self.up, self.down)  # scipy's default filter has 2 * half_len + 1 taps
         reach = half_len // self.up + 2  # input frames one output frame depends on, per side
         self.pad = -(-reach // self.down) * self.down
@@ -352,11 +526,27 @@ class StreamResampler:
         self._buf = []
         return out
 
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown()
+            self._pool = None
+
+    def _resample(self, seg: np.ndarray) -> np.ndarray:
+        if self._pool is not None:
+            try:
+                right = self._pool.submit(resample_poly, seg[:, 1], self.up, self.down)
+            except RuntimeError:  # no thread to be had: both channels here
+                self._pool = None
+            else:
+                left = resample_poly(seg[:, 0], self.up, self.down)
+                return np.stack([left, right.result()], axis=1)
+        return resample_poly(seg, self.up, self.down, axis=0)
+
     def _run(self, total: int | None) -> np.ndarray:
         data = self._buf[0] if len(self._buf) == 1 else np.concatenate(self._buf)
         b0, b1 = self._next, self._next + self.block
         s, e = max(0, b0 - self.pad), min(self._seen, b1 + self.pad)
-        y = resample_poly(data[s - self._start:e - self._start], self.up, self.down, axis=0)
+        y = self._resample(data[s - self._start:e - self._start])
         m0, m1 = b0 * self.up // self.down, b1 * self.up // self.down
         if total is not None:
             m1 = min(m1, total)
@@ -389,7 +579,7 @@ def extract_mp3(
     meter: LevelMeter | None = None,
 ) -> AudioStream:
     """Re-encode one audio stream of `src` to an mp3 at `dst` with Windows' MP3 encoder;
-    returns the mp3's real stream.
+    returns the mp3's real stream, its `frames` the frames of the source's audio written.
 
     The source rate is kept when MPEG-1 Layer III carries it (see mp3_sample_rate).
     More than two channels are downmixed to stereo (ITU-R BS.775). Mono is written at
@@ -403,29 +593,40 @@ def extract_mp3(
     channels = 1 if stream.channels == 1 else 2
     if channels == 1:
         bitrate_kbps = min(bitrate_kbps, MP3_MONO_MAX_KBPS)
-    with _open_audio(src, stream.audio_index, channels) as (native_sr, blocks):
+    # the source decodes on its own thread beside the encoder (_open_audio_ahead)
+    with _open_audio_ahead(src, stream.audio_index, channels) as (native_sr, blocks):
         out_sr = mp3_sample_rate(native_sr)
-        rs = StreamResampler(native_sr, out_sr, channels)
+        rs = StreamResampler(native_sr, out_sr, channels, threaded=True)
         if meter is not None:
             meter.start(native_sr, channels)
 
         def pcm() -> Iterator[np.ndarray]:
+            held: list[np.ndarray] = []
+            n = 0
             for block in blocks:
                 if meter is not None:
                     meter.push(block)
                 for y in rs.push(block):
-                    yield _to_int16(y)
-            for y in rs.finish():
-                yield _to_int16(y)
+                    held.append(_to_int16(y))
+                    n += len(y)
+                    if n >= MP3_WRITE_FRAMES:
+                        yield np.concatenate(held)
+                        held, n = [], 0
+            held.extend(_to_int16(y) for y in rs.finish())
+            if held:
+                yield np.concatenate(held)
 
         try:
-            winmf.write_audio(str(dst), pcm(), out_sr, channels, codec="mp3",
-                              bit_rate=bitrate_kbps * 1000)
+            frames = winmf.write_audio(str(dst), pcm(), out_sr, channels, codec="mp3",
+                                       bit_rate=bitrate_kbps * 1000)
         except winmf.MfError as e:
             raise MediaError(f"could not write {dst.name}: {e}") from e
+        finally:
+            rs.close()
     written = probe(dst).audio
     if written is None:
         raise MediaError(f"{dst.name} was written without an audio stream")
+    written.frames = frames
     return written
 
 
@@ -463,7 +664,12 @@ def downmix(x: np.ndarray) -> Downmix:
             "summed; analyzing the left channel alone"
         )
         return Downmix(np.ascontiguousarray(left), corr, False, "left", note)
-    mono = ((left + right) * np.float32(0.5)).astype(np.float32)
+    if left.dtype == np.float32 and right.dtype == np.float32:
+        # one full-length array, not three (review LME-11): the same float32 sum and product
+        mono = left + right
+        mono *= np.float32(0.5)
+    else:
+        mono = ((left + right) * np.float32(0.5)).astype(np.float32)
     return Downmix(mono, corr, corr >= MONO_CORRELATION, "mix")
 
 
@@ -473,6 +679,38 @@ def sha256_of(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+class Sha256Ahead:
+    """sha256_of(path) on a thread of its own from now on, beside the decoding (file reads and
+    hashlib's updates leave the GIL). result() waits for it and gives what sha256_of gives, or
+    raises what it raised; without a thread to be had, result() hashes on the caller's."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._hex: str | None = None
+        self._exc: BaseException | None = None
+        self._thread: threading.Thread | None = threading.Thread(
+            target=self._work, name="audioanalizer-sha256", daemon=True)
+        try:
+            self._thread.start()
+        except RuntimeError:
+            self._thread = None
+
+    def _work(self) -> None:
+        try:
+            self._hex = sha256_of(self._path)
+        except BaseException as exc:  # noqa: BLE001 - raised by result()
+            self._exc = exc
+
+    def result(self) -> str:
+        if self._thread is None:
+            return sha256_of(self._path)
+        self._thread.join()
+        if self._exc is not None:
+            raise self._exc
+        assert self._hex is not None
+        return self._hex
 
 
 def _energies(a: np.ndarray, b: np.ndarray, chunk: int = 1 << 20) -> tuple[float, float, float]:

@@ -8,13 +8,19 @@ into digits takes most of it back. The STT does that on the routes of
 ``stt.per_language_models`` (``stt.spelled_numbers``).
 
 `digit_groups` runs text2num's ``alpha2digit`` (MIT; en, fr, es, pt, de, nl, it, da) over
-whitespace tokens, with two guards against what it got wrong on the bench:
+whitespace tokens, with three guards against what it got wrong:
 
 - Scale words stay words: "des millions de personnes" became "des 1000000 de personnes",
   "acht Millionen" "8000000", "due miliardi" "2000000000". The number before a scale word is
   converted on its own ("acht Millionen" -> "8 Millionen", the way the references write it).
 - Percent phrases stay words: "pour cent" became "pour 100", "per cento" "per 100", "por
   ciento" "por 100".
+- Ordinals and fractions stay words in Spanish, French, Italian and Portuguese (2026-11-19):
+  text2num 3.1 converts every ordinal from 3 up with no way to turn it off, and "cuarto" /
+  "quarto" is also a quarter or a room: "un cuarto de hora" became "un 4º de hora", "el
+  cuarto de baño" "el 4º de baño", "un quarto d'ora" "un 4º d'ora", and its "3ème" and
+  "1/12" ("doceavo") are not how those languages abbreviate either. German keeps them ("am
+  vierten Juli" -> "am 4. Juli", its own style).
 
 Isolated small numbers are left alone (``threshold``, text2num's own: "un", "two", "drei"),
 as is any token text2num would split in two. A number cut off by the speaker
@@ -41,6 +47,53 @@ set before any test output was looked at:
   showed "3分の一");
 - never inside a word: "一緒", "一つ", "二酸化", "万一", "千葉", "十分" (enough), "一時"
   (for a while), "七五三", nor after 数 / 何 / 幾 ("数十人") or before 数 ("十数人").
+
+Galician (`gl_digit_groups`, no dependency): text2num has no Galician, and its Spanish and
+Portuguese modes misread Galician word order ("vinte e cinco" -> "20 y 5" through Spanish,
+"mil novecentos oitenta e catro" -> "1900 84" through Portuguese). The Galician fine-tune
+writes "vinte e cinco" where FLEURS writes "25". The rules follow the RAG grammar, set before
+any test output was looked at:
+
+- cardinals only: units "un" / "unha" to "nove", "dez" to "dezanove", tens "vinte" to
+  "noventa" (+ "e" + a unit: "vinte e un" -> "21"), hundreds "cen" / "cento" to
+  "novecentos" / "novecentas" (+ a number below 100: "cento vinte" -> "120"), "mil" after any
+  of these ("dous mil vinte e seis" -> "2026", "cen mil" -> "100000"). An "e" where the norm
+  has none is read too ("cento e vinte", "mil e un"), but not when what follows is a number
+  of its own ("entre mil e dous mil" -> "1000 e 2000");
+- a decimal comma: a number, "coma", a number ("dez coma cinco" -> "10,5");
+- the guards of the text2num languages: "millón" / "millóns" stay words after their number
+  ("catro millóns" -> "4 millóns"), "por cento" stays, one word below ``threshold`` stays
+  ("un", "dous") unless "e" / "ou" joins it to another number ("dous e tres" -> "2 e 3");
+- "doce" alone stays a word after "auga", "moi", "máis", "tan" and the like ("auga doce" is
+  fresh water); ordinals ("primeiro", "cuarto": also a room) are never converted.
+
+Turkish (`tr_digit_groups`, no dependency): text2num has no Turkish, and the Turkish fine-tune
+writes "bin dokuz yüz doksanda" where FLEURS writes digits (without a digit in the reference it
+was better than base Whisper, with one 6.73 points worse: ops/log/2026-11-20/results.md). The
+rules follow Turkish grammar and the TDK spelling rules, set before any Turkish test output was
+looked at:
+
+- cardinals written apart, as TDK writes them: units "bir" to "dokuz", tens "on" to "doksan"
+  (+ a unit: "yirmi beş" -> "25"), "yüz" after a unit from "iki" ("iki yüz elli" -> "250"; "yüz"
+  alone is 100), "bin" after any of these or alone ("bin dokuz yüz doksan" -> "1990", "iki bin
+  yirmi altı" -> "2026", "yüz bin" -> "100.000"); from five digits in groups of three with a dot
+  (TDK: "326.197"); "milyon", "milyar", "trilyon" stay words after their number;
+- a case or plural ending on the number's last word goes after the digits with an apostrophe,
+  as TDK writes it ("doksanda" -> "90'da", "dörde" -> "4'e", "doksanlarda" -> "90'larda"):
+  the locative, ablative, dative, genitive and instrumental endings and the plural with or
+  without them, in the vowel and consonant the word takes ("üçte", "ikiye"; "bina", a
+  building, is not "bin" + dative, which is "bine"); never on "bir" ("birden": suddenly), "on" ("ona", "onda": the pronoun) or
+  "yüz" ("bu yüzden", "yüzde"), and none of the endings that also make "ikisi", "üçü" (the two
+  of them) or ordinals ("ikinci"), which stay words;
+- "yüzde" before a number is the percent sign before the digits ("yüzde elli" -> "%50"), and a
+  number, "virgül", a number a decimal comma ("üç virgül beş" -> "3,5");
+- one word below ``threshold`` stays ("bir", "iki") unless "ve", "veya" or "ila" joins it to
+  another number ("iki ila üç" -> "2 ila 3"); fractions stay words ("üçte bir", "binde beş",
+  "ikide bir": a number in -de / -te before another), as does a number that goes on into an
+  ordinal, possessive or distributive word ("on beşinci", "iki yüz ellisi"); "yedi" and "bin"
+  alone before punctuation, a conjunction or the end are the verbs (ate, get on), and
+  "yediler" (they ate) and "altının" (the gold's) stay words; "altı" alone after a genitive
+  is the noun (underneath), "yüz" alone after "bir" or before "yüze" is a face.
 """
 
 from __future__ import annotations
@@ -72,11 +125,17 @@ _SCALE = frozenset({
     "miljoen", "miljoenen", "miljard", "miljarden",
     # it
     "milione", "milioni", "miliardo", "miliardi",
+    # gl (millón, billón: es)
+    "millóns", "millons", "billóns", "billons",
     # da
     "millioner", "milliarder", "billioner", "mio", "mia",
 })
 # Percent phrases: a word, then the word that would read as "100" after it.
 _PERCENT = {"pour": {"cent"}, "per": {"cent", "cento"}, "por": {"ciento", "cento"}}
+# Languages whose ordinals and fractions stay words: text2num's output for them is kept only
+# when it is a plain number (_PLAIN), not "4º", "3ème", "5ᵒˢ" or "1/12".
+_WORD_ORDINALS = frozenset({"es", "fr", "it", "pt"})
+_PLAIN = re.compile(r"[+-]?\d+(?:[.,]\d+)*")
 
 _STRIP = string.punctuation + "«»“”„‘’¿¡…"
 
@@ -126,13 +185,34 @@ def digit_groups(tokens: list[str], lang: str, threshold: float = DEFAULT_THRESH
                  ) -> list[tuple[int, int, str]]:
     """The spelled numbers among `tokens` (words without whitespace), as ``(i, j, text)``:
     ``tokens[i:j]`` read as the one token `text` ("cento", "cinquanta." -> "150."). Sorted,
-    not overlapping; empty when `lang` is not in SUPPORTED or text2num is missing. Japanese
-    (no text2num needed): `ja_digit_groups`."""
+    not overlapping; empty when `lang` is not in SUPPORTED or text2num is missing. Japanese,
+    Galician and Turkish (no text2num needed): `ja_digit_groups`, `gl_digit_groups`,
+    `tr_digit_groups`."""
     if lang == "ja":
         return ja_digit_groups(tokens)
+    if lang == "gl":
+        return gl_digit_groups(tokens, threshold)
+    if lang == "tr":
+        return tr_digit_groups(tokens, threshold)
     if lang not in SUPPORTED or not tokens or not available():
         return []
     keep = _protected(tokens)
+    while True:
+        groups = _groups_between(tokens, keep, lang, threshold)
+        if lang not in _WORD_ORDINALS:
+            return groups
+        # an ordinal or a fraction ("4º", "3ème", "1/12"): its words stay, and the words
+        # around it are read again without it ("un doceavo" stays, not "1 doceavo")
+        words = [g for g in groups if not _PLAIN.fullmatch(g[2].strip(_STRIP))]
+        if not words:
+            return groups
+        for a, b, _ in words:
+            keep.update(range(a, b))
+
+
+def _groups_between(tokens: list[str], keep: set[int], lang: str, threshold: float
+                    ) -> list[tuple[int, int, str]]:
+    """`_run_groups` over each run of `tokens` between the indices in `keep`."""
     groups: list[tuple[int, int, str]] = []
     a = 0
     while a < len(tokens):
@@ -153,6 +233,68 @@ def _run_groups(run: list[str], lang: str, threshold: float) -> list[tuple[int, 
     out = alpha2digit(" ".join(run), lang, threshold=threshold).split()
     if out == run:
         return []
+    groups = _aligned(run, out, lang)
+    if groups is None:
+        groups = _diffed(run, out)
+    return [g for g in groups if g[1] - g[0] > 1 or run[g[0]] != g[2]]
+
+
+_SPAN = 16  # most words one number token is looked for in
+_DIGIT = re.compile(r"\d")
+
+
+def _aligned(run: list[str], out: list[str], lang: str) -> list[tuple[int, int, str]] | None:
+    """Each token of `out` (text2num's reading of `run`) with the words of `run` it came from,
+    as ``(i, j, token)``: a token without a digit is its word unchanged; one with a digit is
+    its word unchanged or the words that text2num, reading them alone, writes as that token
+    ("vinte e nove" -> "29", not "vinte": the joining "e" also follows the number). None when
+    no such reading exists."""
+    from text_to_num import alpha2digit
+
+    n, m = len(run), len(out)
+    reads: dict[tuple[int, int], str] = {}
+
+    def read(i: int, j: int) -> str:
+        if (i, j) not in reads:
+            reads[(i, j)] = alpha2digit(" ".join(run[i:j]), lang, threshold=0)
+        return reads[(i, j)]
+
+    steps: list[dict[int, int]] = []  # per out token: end in run -> start in run
+    here = [0]
+    for k, tok in enumerate(out):
+        nxt: dict[int, int] = {}
+        for i in here:
+            if i < n and run[i] == tok:
+                nxt.setdefault(i + 1, i)
+            if not _DIGIT.search(tok):
+                continue
+            last = min(n, i + _SPAN)
+            if k + 1 == m:
+                ends = [n] if i < n <= last else []
+            elif _DIGIT.search(out[k + 1]):
+                ends = list(range(i + 1, last + 1))
+            else:
+                ends = [j for j in range(i + 1, min(last, n - 1) + 1) if run[j] == out[k + 1]]
+            for j in ends:
+                if j not in nxt and read(i, j) == tok:
+                    nxt[j] = i
+        if not nxt:
+            return None
+        steps.append(nxt)
+        here = sorted(nxt)
+    if n not in steps[-1]:
+        return None
+    groups: list[tuple[int, int, str]] = []
+    j = n
+    for k in range(m - 1, -1, -1):
+        i = steps[k][j]
+        groups.append((i, j, out[k]))
+        j = i
+    return groups[::-1] if j == 0 else None
+
+
+def _diffed(run: list[str], out: list[str]) -> list[tuple[int, int, str]]:
+    """The fallback for `_aligned`: difflib's matching of `run` and `out`."""
     groups: list[tuple[int, int, str]] = []
     ops = difflib.SequenceMatcher(None, run, out, autojunk=False).get_opcodes()
     for tag, i1, i2, j1, j2 in ops:
@@ -163,7 +305,7 @@ def _run_groups(run: list[str], lang: str, threshold: float) -> list[tuple[int, 
             continue  # words dropped or split: left as they were
         for t in range(k):  # n words read as k tokens, in order
             groups.append((i1 + t * n // k, i1 + (t + 1) * n // k, out[j1 + t]))
-    return [g for g in groups if g[1] - g[0] > 1 or run[g[0]] != g[2]]
+    return groups
 
 
 def to_digits(text: str, lang: str, threshold: float = DEFAULT_THRESHOLD) -> str:
@@ -314,6 +456,321 @@ def ja_digit_groups(tokens: list[str]) -> list[tuple[int, int, str]]:
         inner = [(a - lo, b - lo, d) for a, b, d in spans if lo <= a and b <= hi]
         out.append((i, j, replace_spans(joined[lo:hi], inner)))
     return out
+
+
+_GL_UNIT = {"un": 1, "unha": 1, "dous": 2, "dúas": 2, "duas": 2, "tres": 3, "catro": 4,
+            "cinco": 5, "seis": 6, "sete": 7, "oito": 8, "nove": 9}
+_GL_TEEN = {"dez": 10, "once": 11, "doce": 12, "trece": 13, "catorce": 14, "quince": 15,
+            "dezaseis": 16, "dezasete": 17, "dezaoito": 18, "dezanove": 19}
+_GL_TEN = {"vinte": 20, "trinta": 30, "corenta": 40, "cincuenta": 50, "sesenta": 60,
+           "setenta": 70, "oitenta": 80, "noventa": 90}
+_GL_HUNDRED = {"cen": 100, "cento": 100, **{
+    stem + end: value
+    for stem, value in (("dous", 200), ("duas", 200), ("tres", 300), ("catro", 400),
+                        ("quiñ", 500), ("seis", 600), ("sete", 700), ("oito", 800), ("nove", 900))
+    for end in (("entos", "entas") if stem == "quiñ" else ("centos", "centas"))
+}}
+_GL_JOIN = frozenset({"e", "ou"})  # a lone small number next to another number via these converts
+# "doce" alone after these is sweet or fresh ("auga doce"), not twelve.
+_GL_DOCE_AFTER = frozenset({"auga", "augas", "moi", "máis", "mais", "tan", "menos", "pouco",
+                            "bastante", "demasiado", "ben"})
+
+
+def _gl_below_100(keys: list[str], i: int) -> tuple[int, int] | None:
+    """The number below 100 at ``keys[i]`` as ``(value, end)``; None when there is none."""
+    if i >= len(keys):
+        return None
+    k = keys[i]
+    if k in _GL_TEN:
+        if i + 2 < len(keys) and keys[i + 1] == "e" and keys[i + 2] in _GL_UNIT:
+            return _GL_TEN[k] + _GL_UNIT[keys[i + 2]], i + 3
+        return _GL_TEN[k], i + 1
+    if k in _GL_TEEN:
+        return _GL_TEEN[k], i + 1
+    if k in _GL_UNIT:
+        return _GL_UNIT[k], i + 1
+    return None
+
+
+def _gl_below_1000(keys: list[str], i: int) -> tuple[int, int] | None:
+    """The number below 1000 at ``keys[i]`` as ``(value, end)``; None when there is none."""
+    if i >= len(keys) or keys[i] not in _GL_HUNDRED:
+        return _gl_below_100(keys, i)
+    value, j = _GL_HUNDRED[keys[i]], i + 1
+    if keys[i] == "cen":
+        return value, j  # "cen" is 100 itself; "cento" takes the rest
+    k = j + 1 if j < len(keys) and keys[j] == "e" else j
+    rest = _gl_below_100(keys, k)
+    return (value + rest[0], rest[1]) if rest else (value, j)
+
+
+def _gl_integer(keys: list[str], i: int) -> tuple[int, int] | None:
+    """The whole number at ``keys[i]`` (below a million) as ``(value, end)``; None when
+    there is none."""
+    head = _gl_below_1000(keys, i)
+    if head and head[1] < len(keys) and keys[head[1]] == "mil":
+        value, j = head[0] * 1000, head[1] + 1
+    elif i < len(keys) and keys[i] == "mil":
+        value, j = 1000, i + 1
+    else:
+        return head
+    k = j + 1 if j < len(keys) and keys[j] == "e" else j
+    rest = _gl_below_1000(keys, k)
+    if rest and not (rest[1] < len(keys) and keys[rest[1]] == "mil"):
+        return value + rest[0], rest[1]  # "mil e dous mil": the second number is its own
+    return value, j
+
+
+def _gl_segments(tokens: list[str]) -> list[tuple[int, int]]:
+    """``[a, b)`` stretches of `tokens` a number may span: a cut after a token that ends in
+    punctuation and before one that starts with it ("vinte, cinco" is two numbers)."""
+    out, a = [], 0
+    for t in range(1, len(tokens) + 1):
+        if t == len(tokens) or tokens[t - 1][-1:] in _STRIP or tokens[t][:1] in _STRIP:
+            out.append((a, t))
+            a = t
+    return out
+
+
+def gl_digit_groups(tokens: list[str], threshold: float = DEFAULT_THRESHOLD
+                    ) -> list[tuple[int, int, str]]:
+    """The spelled numbers among Galician `tokens` as `digit_groups` gives them: ``(i, j,
+    text)``, ``tokens[i:j]`` read as the one token `text` (its first token's leading and its
+    last token's trailing punctuation kept); the rules are in the module docstring."""
+    if not tokens:
+        return []
+    keys = [_key(t) for t in tokens]
+    keep = _protected(tokens)
+    found: list[tuple[int, int, str, int]] = []  # i, j, digits, value
+    for a, b in _gl_segments(tokens):
+        seg = keys[a:b]
+        i = 0
+        while i < len(seg):
+            num = None if a + i in keep else _gl_integer(seg, i)
+            if num is None or keep.intersection(range(a + i, a + num[1])):
+                i += 1
+                continue
+            value, j = num
+            digits = str(value)
+            if j + 1 < len(seg) and seg[j] == "coma":
+                frac = _gl_integer(seg, j + 1)
+                if frac and not keep.intersection(range(a + j, a + frac[1])):
+                    digits, j = f"{value},{frac[0]}", frac[1]
+            found.append((a + i, a + j, digits, value))
+            i = j
+    out = []
+    for n, (i, j, digits, value) in enumerate(found):
+        if j - i == 1:
+            if keys[i] == "doce" and i > 0 and keys[i - 1] in _GL_DOCE_AFTER:
+                continue
+            if value < threshold and not _gl_joined(found, n, keys):
+                continue
+        lead = tokens[i][: len(tokens[i]) - len(tokens[i].lstrip(_STRIP))]
+        last = tokens[j - 1]
+        trail = last[len(last.rstrip(_STRIP)):]
+        out.append((i, j, lead + digits + trail))
+    return out
+
+
+def _gl_joined(found: list[tuple[int, int, str, int]], n: int, keys: list[str]) -> bool:
+    """Whether number `n` of `found` sits next to another one with "e" / "ou" between."""
+    i, j = found[n][0], found[n][1]
+    before = n > 0 and found[n - 1][1] == i - 1 and keys[i - 1] in _GL_JOIN
+    after = n + 1 < len(found) and found[n + 1][0] == j + 1 and keys[j] in _GL_JOIN
+    return before or after
+
+
+_TR_UNIT = {"bir": 1, "iki": 2, "üç": 3, "dört": 4, "beş": 5, "altı": 6, "yedi": 7, "sekiz": 8,
+            "dokuz": 9}
+_TR_TEN = {"on": 10, "yirmi": 20, "otuz": 30, "kırk": 40, "elli": 50, "altmış": 60, "yetmiş": 70,
+           "seksen": 80, "doksan": 90}
+_TR_WORDS = {**_TR_UNIT, **_TR_TEN, "yüz": 100, "bin": 1000}
+
+
+def _tr_endings_of(word: str) -> dict[str, frozenset[str]]:
+    """The endings `word` may carry, by the stem they go on (lower case): locative, ablative,
+    dative, genitive, instrumental, the plural alone and with them, each in the vowel and
+    consonant `word` takes ("doksanda", "üçte", "ikiye", "dörde" on "dörd-"; "bina" is not
+    "bin" + dative, which is "bine"). Not the accusative / possessive vowels and s-forms
+    ("ikisi", "üçü": the two / three of them) nor the ordinal."""
+    vowel = [c for c in word if c in "aeıioöuü"][-1]
+    a = "a" if vowel in "aıou" else "e"
+    i = {"a": "ı", "ı": "ı", "o": "u", "u": "u", "e": "i", "i": "i", "ö": "ü", "ü": "ü"}[vowel]
+    d = "t" if word[-1] in "çfhkpsşt" else "d"
+    open_ = word[-1] in "aeıioöuü"
+    plural = "l" + a + "r"
+    after_plural = ("d" + a, "d" + a + "n", a, ("ı" if a == "a" else "i") + "n", "l" + a)
+    consonant = {d + a, d + a + "n", ("y" if open_ else "") + "l" + a, plural,
+                 *(plural + e for e in after_plural)}
+    vowels = {("y" if open_ else "") + a, ("n" if open_ else "") + i + "n"}
+    if word == "dört":  # "dörde", "dördün"; "dörtte", "dörtle"
+        return {"dört": frozenset(consonant), "dörd": frozenset(vowels)}
+    return {word: frozenset(consonant | vowels)}
+_TR_NO_ENDING = frozenset({"bir", "on", "yüz"})  # "birden", "ona" / "onda", "yüzden" / "yüzde"
+# Forms that are mostly other words: "yediler" (they ate), "altının" (the gold's; under its).
+_TR_OTHER = {"yedi": frozenset({"ler", "lerde", "lerden", "lere", "lerin", "lerle"}),
+             "altı": frozenset({"nın"})}
+_TR_ENDINGS = {w: {stem: endings - _TR_OTHER.get(w, frozenset()) for stem, endings in _tr_endings_of(w).items()}
+               for w in _TR_WORDS if w not in _TR_NO_ENDING}
+_TR_LOCATIVE = frozenset({"da", "de", "ta", "te"})  # "üçte bir": a fraction
+_TR_JOIN = frozenset({"ve", "veya", "ila"})
+_TR_GENITIVE = ("nın", "nin", "nun", "nün", "ın", "in", "un", "ün")
+
+
+def _tr_key(token: str) -> str:
+    """`token` without its edge punctuation in Turkish lower case (İ -> i, I -> ı)."""
+    return token.strip(_STRIP).replace("İ", "i").replace("I", "ı").lower()
+
+
+def _tr_word(key: str) -> tuple[str, str] | None:
+    """(number word, ending) of a Turkish token's key; None when it is not one. "dört" takes a
+    vowel ending as "dörd-" ("dörde")."""
+    if key in _TR_WORDS:
+        return key, ""
+    for word, stems in _TR_ENDINGS.items():
+        for stem, endings in stems.items():
+            if key.startswith(stem) and key[len(stem):] in endings:
+                return word, key[len(stem):]
+    return None
+
+
+def _tr_number(words: list[tuple[str, str] | None], i: int) -> tuple[int, int, str] | None:
+    """The number at ``words[i]`` as ``(value, end, ending)``: the ending of its last word ("" for
+    none), which ends it; None when there is none."""
+    n = len(words)
+
+    def word(k: int) -> tuple[str, str] | None:
+        return words[k] if k < n else None
+
+    def plain(k: int) -> str | None:
+        w = word(k)
+        return w[0] if w is not None and not w[1] else None
+
+    def below_100(k: int) -> tuple[int, int, str] | None:
+        w = word(k)
+        if w is None:
+            return None
+        if w[0] in _TR_TEN and not w[1]:
+            u = word(k + 1)
+            if u is not None and u[0] in _TR_UNIT:
+                return _TR_TEN[w[0]] + _TR_UNIT[u[0]], k + 2, u[1]
+            return _TR_TEN[w[0]], k + 1, ""
+        if w[0] in _TR_TEN or w[0] in _TR_UNIT:
+            return _TR_WORDS[w[0]], k + 1, w[1]
+        return None
+
+    def below_1000(k: int) -> tuple[int, int, str] | None:
+        head = plain(k)
+        if head in _TR_UNIT and head != "bir" and plain(k + 1) == "yüz":
+            value, j = 100 * _TR_UNIT[head], k + 2
+        elif head == "yüz":
+            value, j = 100, k + 1
+        else:
+            return below_100(k)
+        rest = below_100(j)
+        return (value + rest[0], rest[1], rest[2]) if rest else (value, j, "")
+
+    head = below_1000(i)
+    thousand = word(head[1]) if head and not head[2] else None
+    if thousand is not None and thousand[0] == "bin" and (head[1] - i > 1 or plain(i) != "bir"):
+        value, j, ending = head[0] * 1000, head[1] + 1, thousand[1]
+    elif word(i) is not None and word(i)[0] == "bin":
+        value, j, ending = 1000, i + 1, word(i)[1]
+    else:
+        return head
+    if ending:
+        return value, j, ending
+    rest = below_1000(j)
+    if rest and not (word(rest[1]) is not None and word(rest[1])[0] == "bin"):
+        return value + rest[0], rest[1], rest[2]  # "bin ... iki bin": the second number is its own
+    return value, j, ""
+
+
+# How an ordinal ("beşinci", "dokuzuncu"), a possessive ("ellisi", "üçü") or a distributive
+# ("beşer", "ikişer") goes on after a number word.
+_TR_GOES_ON = ("nci", "ncı", "ncu", "ncü", "inci", "ıncı", "uncu", "üncü", "şer", "şar", "er", "ar",
+               "si", "sı", "su", "sü", "i", "ı", "u", "ü")
+
+
+def _tr_stem_of(key: str) -> bool:
+    """Whether `key` is a number word going on as an ordinal, possessive or distributive: the
+    number before it is part of that word's phrase ("on beşinci")."""
+    return any(key.startswith(w) and key[len(w):].startswith(_TR_GOES_ON) for w in (*_TR_WORDS, "dörd"))
+
+
+def _tr_digits(value: int) -> str:
+    """TDK: from five digits in groups of three with a dot ("326.197"); four or fewer as they are."""
+    return f"{value:,}".replace(",", ".") if value >= 10000 else str(value)
+
+
+def tr_digit_groups(tokens: list[str], threshold: float = DEFAULT_THRESHOLD
+                    ) -> list[tuple[int, int, str]]:
+    """The spelled numbers among Turkish `tokens` as `digit_groups` gives them: ``(i, j, text)``,
+    ``tokens[i:j]`` read as the one token `text` (its first token's leading and its last token's
+    trailing punctuation kept; after "yüzde", that word and the number as "%" and the digits);
+    the rules are in the module docstring."""
+    if not tokens:
+        return []
+    keys = [_tr_key(t) for t in tokens]
+    found: list[tuple[int, int, str, int, str]] = []  # i, j, digits, value, ending
+    for a, b in _gl_segments(tokens):
+        words = [_tr_word(k) for k in keys[a:b]]
+        i = 0
+        while i < len(words):
+            num = _tr_number(words, i)
+            if num is None:
+                i += 1
+                continue
+            value, j, ending = num
+            if not ending and j < len(words) and words[j] is None and _tr_stem_of(keys[a + j]):
+                i = j + 1  # its last word goes on as an ordinal or a possessive ("on beşinci"): words
+                continue
+            digits = _tr_digits(value)
+            if not ending and j + 1 < len(words) and keys[a + j] == "virgül":
+                frac = _tr_number(words, j + 1)
+                if frac is not None:
+                    digits, j, ending = f"{digits},{frac[0]}", frac[1], frac[2]
+            if ending in _TR_LOCATIVE and j < len(words) and words[j] is not None:
+                after = _tr_number(words, j)  # a fraction ("üçte bir"): both stay words
+                i = after[1] if after else j + 1
+                continue
+            found.append((a + i, a + j, digits, value, ending))
+            i = j
+    out = []
+    for n, (i, j, digits, value, ending) in enumerate(found):
+        if j - i == 1 and not _tr_converted_alone(tokens, keys, found, n, threshold):
+            continue
+        last = tokens[j - 1]
+        core = last.rstrip(_STRIP)
+        tail = ("'" + core[len(core) - len(ending):] if ending else "") + last[len(core):]
+        if i > 0 and keys[i - 1] == "yüzde" and tokens[i - 1][-1:] not in _STRIP:
+            first = tokens[i - 1]
+            out.append((i - 1, j, first[: len(first) - len(first.lstrip(_STRIP))] + "%" + digits + tail))
+        else:
+            out.append((i, j, tokens[i][: len(tokens[i]) - len(tokens[i].lstrip(_STRIP))] + digits + tail))
+    return out
+
+
+def _tr_converted_alone(tokens: list[str], keys: list[str], found: list[tuple[int, int, str, int, str]],
+                        n: int, threshold: float) -> bool:
+    """Whether the one-word number `n` of `found` is converted (the module docstring's guards)."""
+    i, value, k = found[n][0], found[n][3], keys[found[n][0]]
+    if value < threshold and not _tr_joined(found, n, keys):
+        return False  # "iki", "ikiye" ("ikiye böldü")
+    if k in ("yedi", "bin") and (i + 1 >= len(keys) or tokens[i][-1:] in _STRIP or keys[i + 1] in _TR_JOIN):
+        return False  # the verb: "elmayı yedi.", "otobüse bin."
+    if k == "altı" and i > 0 and keys[i - 1].endswith(_TR_GENITIVE):
+        return False  # "masanın altı": underneath
+    face = (i > 0 and keys[i - 1] == "bir") or (i + 1 < len(keys) and keys[i + 1].startswith("yüz"))
+    return not (k == "yüz" and face)  # "bir yüz", "yüz yüze": a face
+
+
+def _tr_joined(found: list[tuple[int, int, str, int, str]], n: int, keys: list[str]) -> bool:
+    """Whether number `n` of `found` sits next to another one with "ve" / "veya" / "ila" between."""
+    i, j = found[n][0], found[n][1]
+    before = n > 0 and found[n - 1][1] == i - 1 and keys[i - 1] in _TR_JOIN
+    after = n + 1 < len(found) and found[n + 1][0] == j + 1 and keys[j] in _TR_JOIN
+    return before or after
 
 
 def replace_spans(text: str, spans: list[tuple[int, int, str]]) -> str:

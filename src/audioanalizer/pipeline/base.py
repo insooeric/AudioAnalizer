@@ -7,6 +7,10 @@ runner can validate ordering before any model is loaded.
 
 from __future__ import annotations
 
+import bisect
+import math
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Protocol
@@ -15,6 +19,13 @@ import numpy as np
 
 from audioanalizer.config import Config
 from audioanalizer.schema import output as S
+
+# Background imports and loads at the front of a run go one at a time: Diarization.prefetch holds
+# this from the start of its pyannote load (taken on the main thread, before its thread starts) to
+# the load's end, and Stt.prefetch's imports wait for it, so that they run beside pyannote's run on
+# the GPU, not beside its import (two threads importing at once split the GIL that the import the
+# main thread waits for needs, and take each other's module locks).
+FRONT_LOADS = threading.Lock()
 
 
 @dataclass
@@ -153,6 +164,9 @@ class Context:
     warnings: list[S.Warning] = field(default_factory=list)
     device: str = "cpu"
     extras: dict[str, Any] = field(default_factory=dict)
+    # set by the runner while ingest runs: ingest calls it once the probe has found the audio
+    # stream it will decode, and the later stages' loads start there, beside the decoding
+    on_audio_stream: Callable[[], None] | None = None
 
     def warn(self, code: str, message: str, start: float | None = None, end: float | None = None):
         self.warnings.append(S.Warning(code=code, message=message, start_sec=start, end_sec=end))
@@ -237,22 +251,112 @@ def union_spans(spans: list[tuple[float, float]]) -> list[tuple[float, float]]:
     return out
 
 
+class DiarIndex:
+    """`diar` (diar segments, or anything with start_sec and end_sec) looked up by time
+    (2026-11-19, review W1: align's rule 1 scanned every diar segment for every word, words x
+    segments on a long file): its items sorted by start, with the running maximum of their
+    ends, so the ones a span can overlap, or lie within a gap of, are found by bisection. They
+    come back in `diar`'s own order, and the ones left out are ones the scan finds no overlap
+    with (or a gap above the limit): every caller adds and compares the same values in the
+    same order, so its result is the scan's, bit for bit. Made on the first query; with few
+    items, a time that is not finite (NaN breaks the sort) or an inverted span, a query gets
+    `diar` whole."""
+
+    MIN_SEGMENTS = 16
+    _PAD = 1e-6  # seconds added to a gap bound: far above the rounding of `end + gap`
+
+    def __init__(self, diar):
+        self.diar = diar
+        self._starts: list[float] | None = None
+        self._ends: list[float] = []
+        self._order: list[int] | None = None  # None: diar is sorted by start already
+        self._made = False
+
+    def _make(self) -> None:
+        self._made = True
+        diar = self.diar
+        if len(diar) < self.MIN_SEGMENTS or not all(
+                math.isfinite(d.start_sec) and math.isfinite(d.end_sec) for d in diar):
+            return
+        order = sorted(range(len(diar)), key=lambda i: diar[i].start_sec)
+        self._order = None if all(i == k for k, i in enumerate(order)) else order
+        self._starts = [diar[i].start_sec for i in order]
+        top = -math.inf
+        for i in order:
+            top = max(top, diar[i].end_sec)
+            self._ends.append(top)
+
+    def _plain(self, start: float, end: float) -> bool:
+        if not self._made:
+            self._make()
+        return (self._starts is None or not (math.isfinite(start) and math.isfinite(end))
+                or end < start)
+
+    def _bounds(self, start: float, end: float) -> tuple[int, int] | None:
+        if self._plain(start, end):
+            return None
+        hi = bisect.bisect_left(self._starts, end)
+        return bisect.bisect_right(self._ends, start, 0, hi), hi
+
+    def overlapping(self, start: float, end: float):
+        """The items that may overlap [start, end]: all but ones starting at or after `end`
+        or ending at or before `start`."""
+        got = self._bounds(start, end)
+        if got is None:
+            return self.diar
+        if self._order is None:
+            return self.diar[got[0]:got[1]]
+        return [self.diar[i] for i in sorted(self._order[got[0]:got[1]])]
+
+    def overlapping_indices(self, start: float, end: float):
+        """`overlapping` as the items' indices in `diar`, ascending."""
+        got = self._bounds(start, end)
+        if got is None:
+            return range(len(self.diar))
+        if self._order is None:
+            return range(*got)
+        return sorted(self._order[got[0]:got[1]])
+
+    def within(self, start: float, end: float, gap: float):
+        """The items that may lie within `gap` of [start, end] (overlapping included)."""
+        if self._plain(start, end) or not math.isfinite(gap):
+            return self.diar
+        pad = gap + self._PAD
+        hi = bisect.bisect_right(self._starts, end + pad)
+        lo = bisect.bisect_left(self._ends, start - pad, 0, hi)
+        if self._order is None:
+            return self.diar[lo:hi]
+        return [self.diar[i] for i in sorted(self._order[lo:hi])]
+
+
 def subtract_spans(
     spans: list[tuple[float, float]], holes: list[tuple[float, float]]
 ) -> list[tuple[float, float]]:
-    """`spans` minus `holes` (both lists of (start, end)); the result is merged and sorted."""
+    """`spans` minus `holes` (both lists of (start, end)); the result is merged and sorted.
+
+    Both lists are merged and sorted first, so one pass over each suffices: a hole that ends
+    by a span's start ends before every later span too, and the first hole starting at or
+    after a span's end is past it (2026-11-16: the old scan of every hole for every span made
+    text_metrics' rate curve quadratic in a speaker's turns)."""
     holes = union_spans(holes)
     out: list[tuple[float, float]] = []
+    j, n = 0, len(holes)
     for s, e in union_spans(spans):
+        while j < n and holes[j][1] <= s:
+            j += 1
         cur = s
-        for hs, he in holes:
-            if he <= cur or hs >= e:
-                continue
-            if hs > cur:
-                out.append((cur, hs))
-            cur = max(cur, he)
-            if cur >= e:
+        k = j
+        while k < n:
+            hs, he = holes[k]
+            if hs >= e:
                 break
+            if he > cur:
+                if hs > cur:
+                    out.append((cur, hs))
+                cur = he
+                if cur >= e:
+                    break
+            k += 1
         if cur < e:
             out.append((cur, e))
     return out

@@ -58,18 +58,22 @@ def _isolated(monkeypatch, no_network):
     """Fresh model cache per test, and no socket may be opened."""
     monkeypatch.setattr(sentiment, "_AGENTS", {})
     monkeypatch.setattr(sentiment, "_LOAD_ERRORS", {})
+    monkeypatch.setattr(sentiment, "_PRELOADS", {})
 
 
 @pytest.fixture
 def install_laya(monkeypatch):
-    """Install a fake `laya` module whose load() returns `agent` or raises `load_error`."""
+    """Install a fake `laya` module whose load() returns `agent` or raises `load_error`
+    (after `gate`, a threading.Event, is set, when one is given)."""
 
-    def install(agent=None, *, load_error: BaseException | None = None):
+    def install(agent=None, *, load_error: BaseException | None = None, gate=None):
         module = types.ModuleType("laya")
         module.load_calls = []
 
         def load(model_id, **kwargs):
             module.load_calls.append(model_id)
+            if gate is not None:
+                gate.wait(10)
             if load_error is not None:
                 raise load_error
             return agent
@@ -201,7 +205,7 @@ def test_utterance_without_counted_words_weighs_one_word(install_laya):
 
 
 def test_all_utterances_go_to_one_predict_batch_call(install_laya):
-    # laya's predict_batch does its own bounded batching and keeps the input order.
+    # A predict_batch that takes no batch_size gets every state in one call, in order.
     states = [f"u{i}" for i in range(40)]
     table = {s: {"negative": 1.0 + i, "neutral": 2.0, "positive": 40.0 - i}
              for i, s in enumerate(states)}
@@ -214,6 +218,57 @@ def test_all_utterances_go_to_one_predict_batch_call(install_laya):
     assert batch == states and len(questions) == 3
     expected_negative = sum((1.0 + i) / 43.0 for i in range(40)) / 40
     assert probs["negative"] == round(expected_negative, 4)
+
+
+class SizedBatchAgent(FakeBatchAgent):
+    """laya's predict_batch: batch_size caps the states per forward pass, sort_by_length orders
+    them by length inside it, and the results come back in input order."""
+
+    def __init__(self, score=None):
+        super().__init__(score)
+        self.kwargs: list[dict] = []
+        self.passes: list[list[str]] = []
+
+    def predict_batch(self, states, questions, batch_size=None, sort_by_length=False):
+        self.requests.append((list(states), questions))
+        self.kwargs.append({"batch_size": batch_size, "sort_by_length": sort_by_length})
+        order = list(range(len(states)))
+        if sort_by_length and batch_size:
+            order.sort(key=lambda i: len(states[i]))
+        step = batch_size or len(states)
+        results = [None] * len(states)
+        for k in range(0, len(order), step):
+            part = order[k:k + step]
+            self.passes.append([states[i] for i in part])
+            for i in part:
+                results[i] = self._result(states[i], questions)
+        return results
+
+
+def test_a_speaker_past_laya_batch_size_goes_in_bounded_sorted_passes(install_laya):
+    # 2026-11-19: one pass over every utterance took 7.4 GB of CUDA on a 100-minute meeting.
+    states = [("x" * (i % 7 + 1)) + f"u{i}" for i in range(40)]
+    table = {s: {"negative": 1.0 + i, "neutral": 2.0, "positive": 40.0 - i}
+             for i, s in enumerate(states)}
+    one, sized = FakeBatchAgent(_by_label(table)), SizedBatchAgent(_by_label(table))
+    install_laya(one)
+    expected = sentiment.analyze([(s, 1) for s in states], _cfg(laya_batch_size=16))
+    sentiment._AGENTS.clear()
+    install_laya(sized)
+    assert sentiment.analyze([(s, 1) for s in states], _cfg(laya_batch_size=16)) == expected
+    assert sized.kwargs == [{"batch_size": 16, "sort_by_length": True}]
+    assert [len(p) for p in sized.passes] == [16, 16, 8]
+    assert sized.requests[0][0] == states  # laya gets them in order; it sorts inside
+
+
+@pytest.mark.parametrize(("n", "size"), [(16, 16), (5, 16), (40, 0)])
+def test_one_pass_when_the_speaker_fits_or_batching_is_off(install_laya, n, size):
+    # no more utterances than laya_batch_size, or laya_batch_size 0: one pass, as before
+    agent = SizedBatchAgent()
+    install_laya(agent)
+    sentiment.analyze([(f"u{i}", 1) for i in range(n)], _cfg(laya_batch_size=size))
+    assert agent.kwargs == [{"batch_size": None, "sort_by_length": False}]
+    assert [len(p) for p in agent.passes] == [n]
 
 
 def test_agent_without_predict_batch_gets_one_predict_per_utterance(install_laya):
@@ -402,3 +457,76 @@ def test_unexpected_load_errors_propagate(install_laya):
 def test_calibration_note_says_uncalibrated():
     assert isinstance(sentiment.CALIBRATION_NOTE, str)
     assert "uncalibrated" in sentiment.CALIBRATION_NOTE
+
+
+# ------------------------------------------------------------------ preload (opt-tail)
+
+
+def test_preload_loads_on_a_thread_and_analyze_waits_for_that_load(install_laya):
+    import threading
+
+    gate = threading.Event()
+    module = install_laya(FakeBatchAgent(), gate=gate)
+    sentiment.preload(_cfg())
+    thread = sentiment._PRELOADS[MODEL_ID]
+    assert thread.is_alive() and thread is not threading.current_thread()
+    threading.Timer(0.05, gate.set).start()
+    probs, reason = sentiment.analyze([("fine", 1)], _cfg())  # waits for the preload
+    assert reason is None and probs is not None
+    assert module.load_calls == [MODEL_ID]  # one load, the preload's
+    sentiment.settle()
+    assert not thread.is_alive()
+
+
+def test_preload_starts_nothing_for_another_backend_a_loaded_model_or_twice(install_laya):
+    module = install_laya(FakeBatchAgent())
+    sentiment.preload(TextConfig(sentiment_backend="none"))
+    assert sentiment._PRELOADS == {}
+    sentiment.preload(_cfg())
+    sentiment.preload(_cfg())
+    sentiment.settle()
+    assert list(sentiment._PRELOADS) == [MODEL_ID]
+    sentiment._PRELOADS.clear()
+    sentiment.preload(_cfg())  # loaded already
+    assert sentiment._PRELOADS == {}
+    assert module.load_calls == [MODEL_ID]
+
+
+def test_a_guarded_failure_in_preload_is_remembered_as_analyze_would(install_laya):
+    module = install_laya(load_error=OSError("no weights in the cache"))
+    sentiment.preload(_cfg())
+    sentiment.settle()
+    probs, reason = sentiment.analyze([("fine", 1)], _cfg())
+    assert probs is None and "no weights in the cache" in reason
+    assert module.load_calls == [MODEL_ID]  # not retried
+
+
+def test_an_unexpected_failure_in_preload_is_left_to_analyze_to_raise(install_laya):
+    module = install_laya(load_error=ValueError("bad question schema"))
+    sentiment.preload(_cfg())
+    sentiment.settle()
+    with pytest.raises(ValueError):
+        sentiment.analyze([("fine", 1)], _cfg())
+    assert module.load_calls == [MODEL_ID, MODEL_ID]
+
+
+def test_text_metrics_preloads_only_with_the_laya_backend_and_some_text(monkeypatch):
+    from pathlib import Path
+
+    from audioanalizer.config import Config
+    from audioanalizer.pipeline.base import Context, SttSegment
+    from audioanalizer.pipeline.stages.text_metrics import TextMetrics
+
+    asked = []
+    monkeypatch.setattr(sentiment, "preload", lambda tcfg: asked.append(tcfg.laya_model))
+    cfg = Config()
+    cfg.text.sentiment_backend = "laya"
+    ctx = Context(config=cfg, input_path=Path("x.wav"))
+    TextMetrics().preload(ctx)  # no transcript
+    ctx.stt_segments = [SttSegment(0.0, 1.0, "  ", "en", None, None)]
+    TextMetrics().preload(ctx)  # blank text only
+    ctx.stt_segments.append(SttSegment(1.0, 2.0, "fine", "en", None, None))
+    TextMetrics().preload(ctx)
+    cfg.text.sentiment_backend = "none"
+    TextMetrics().preload(ctx)
+    assert asked == [cfg.text.laya_model]

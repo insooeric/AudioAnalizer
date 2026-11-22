@@ -180,6 +180,9 @@ def prepare_env(cfg: Config, *, offline: bool) -> None:
     if not offline:
         for var in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
             os.environ.pop(var, None)
+        constants = sys.modules.get("huggingface_hub.constants")
+        if constants is not None:  # imported already, and maybe set offline by apply_env
+            constants.HF_HUB_OFFLINE = False
 
 
 def _is_local(model_id: str) -> bool:

@@ -70,3 +70,35 @@ def test_shipped_configs_load(name):
     cfg = Config.load(ROOT / "configs" / name)
     if name == "finetuned.yaml":  # every fine-tune route turns its spelled numbers into digits
         assert cfg.stt.per_language_models and cfg.stt.spelled_numbers == "per_language_models"
+
+
+def test_the_json_is_written_whole_or_not_at_all(korean_wav, tmp_path, monkeypatch, no_network):
+    """Review LOS-14: the result goes to a file beside the target and is renamed over it;
+    a failed write leaves the old file as it was and no temporary file behind."""
+    import os
+
+    target = tmp_path / "out.json"
+    res = runner.invoke(app, ["analyze", str(korean_wav), "-c", str(MODEL_FREE), "-o", str(target)])
+    assert res.exit_code == 0, res.output
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.json"]
+    first = target.read_bytes()
+    assert json.loads(first)["schema_version"]
+
+    target.write_text("old", encoding="utf-8")
+    real = os.replace
+
+    def refuse(src, dst):
+        if Path(dst) == target:
+            raise PermissionError(13, "locked", str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", refuse)
+    res = runner.invoke(app, ["analyze", str(korean_wav), "-c", str(MODEL_FREE), "-o", str(target)])
+    fallback = korean_wav.with_name(korean_wav.stem + ".analysis.json")
+    try:
+        assert res.exit_code != 0 and "the result is in" in res.output
+        assert target.read_text(encoding="utf-8") == "old"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["out.json"]
+        assert json.loads(fallback.read_bytes())["input"] == json.loads(first)["input"]
+    finally:
+        fallback.unlink(missing_ok=True)

@@ -25,7 +25,14 @@ Conventions:
 
 from __future__ import annotations
 
+import contextlib
+import math
+import os
+import queue
+import threading
 import warnings
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -58,7 +65,38 @@ THIRD_OCTAVE = 1.0 / 3.0
 _BLOCK_SAMPLES = 1 << 20  # chunk length for whole-file IIR filters (~65 s at 16 kHz)
 _WELCH_BLOCK_SEGMENTS = 256  # Welch segments materialised at once
 _TRUE_PEAK_PAD = 64  # input samples of context per block, > the 4x interpolator's half length
+_TRUE_PEAK_SUB = 2048  # frames per sub-window of a true-peak block (each checked against the bound)
+_METER_MIN_BLOCK = 1 << 15  # LevelMeter holds smaller pushes until it has this many frames
+_METER_QUEUE = 4  # blocks a LevelMeter worker thread may have waiting
 _MEDIAN_CHUNK = 1 << 16
+_F0_BLOCK_FRAMES = 512  # NCCF frames per block (any size gives the same values; this one is cache-sized)
+CPU_THREADS_ENV = "AUDIOANALIZER_CPU_THREADS"  # threads for the block loops (default: half the CPUs, at most 4)
+
+
+def cpu_threads() -> int:
+    """Threads run_blocks uses: AUDIOANALIZER_CPU_THREADS when it is a positive integer,
+    else half the CPUs, at most 4 (more gains little: the blocks share memory bandwidth)."""
+    try:
+        n = int(os.environ.get(CPU_THREADS_ENV, ""))
+    except ValueError:
+        n = 0
+    return n if n > 0 else max(1, min(4, (os.cpu_count() or 2) // 2))
+
+
+def run_blocks(fn: Callable[[int], None], starts: Iterable[int]) -> None:
+    """``fn(start)`` for every start, on up to ``cpu_threads()`` threads. For independent
+    blocks that write disjoint slices of preallocated arrays (numpy releases the GIL in
+    FFTs and array arithmetic), so the result does not depend on the order. An exception
+    in a block is raised here."""
+    starts = list(starts)
+    n = min(cpu_threads(), len(starts))
+    if n <= 1:
+        for a in starts:
+            fn(a)
+        return
+    with ThreadPoolExecutor(n, thread_name_prefix="dsp") as ex:
+        for _ in ex.map(fn, starts):
+            pass
 
 # --------------------------------------------------------------------------- basics
 
@@ -91,25 +129,57 @@ def hz_to_semitones(hz: np.ndarray | float, ref_hz: float = 27.5) -> np.ndarray 
 
 def frame_signal(
     x: np.ndarray, sr: int, frame_sec: float, hop_sec: float
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[Frames, np.ndarray]:
     """Slice ``x`` into centred, overlapping frames.
 
-    Returns ``(frames, times)`` where ``frames`` is a read-only *view*
-    ``[n_frames, frame_len]`` (no copy, so it is cheap for hour-long files) and
-    ``times[i] = i * hop / sr`` is the centre of frame ``i`` (``hop`` = ``hop_sec``
-    rounded to whole samples). ``n_frames = 1 + len(x) // hop`` so a track at hop ``h``
-    always has the same length for a given signal, whatever the window length.
+    Returns ``(frames, times)`` where ``frames`` (``Frames``) reads like a read-only
+    ``[n_frames, frame_len]`` array by slices of consecutive frames, each a view (no copy,
+    so it is cheap for hour-long files), and ``times[i] = i * hop / sr`` is the centre of
+    frame ``i`` (``hop`` = ``hop_sec`` rounded to whole samples). Frame ``i`` holds
+    ``x[i * hop - frame_len // 2:][:frame_len]``, zeros where that reaches past either end.
+    ``n_frames = 1 + len(x) // hop`` so a track at hop ``h`` always has the same length
+    for a given signal, whatever the window length.
     """
     x = np.asarray(x, dtype=np.float64).ravel()
     frame_len = max(1, round(frame_sec * sr))
     hop = max(1, round(hop_sec * sr))
     n_frames = 1 + len(x) // hop
-    pad = frame_len // 2
-    # Extra ``frame_len`` zeros at the tail guarantee the last frame is complete.
-    xp = np.pad(x, (pad, pad + frame_len))
-    frames = np.lib.stride_tricks.sliding_window_view(xp, frame_len)[: n_frames * hop : hop]
     times = np.arange(n_frames) * (hop / sr)
-    return frames, times
+    return Frames(x, frame_len, hop, n_frames), times
+
+
+class Frames:
+    """frame_signal's frames. ``frames[a:b]`` is a read-only (b - a, frame_len) view of
+    ``x`` with rows ``hop`` samples apart; frames that reach past either end of ``x`` are
+    a view of a zero-padded copy of only their own samples (review DSP-02: not a padded
+    float64 copy of the whole signal on every call). The rows are the same samples, with
+    the same strides, as those of one sliding window over the padded signal."""
+
+    def __init__(self, x: np.ndarray, frame_len: int, hop: int, n_frames: int):
+        self.x, self.frame_len, self.hop = x, frame_len, hop
+        self.shape = (n_frames, frame_len)
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def __getitem__(self, key: slice) -> np.ndarray:
+        if not isinstance(key, slice) or key.step not in (None, 1):
+            raise TypeError("frames are read in slices of consecutive frames")
+        a, b, _ = key.indices(self.shape[0])
+        flen, hop = self.frame_len, self.hop
+        if b <= a:
+            return np.empty((0, flen))
+        lo = a * hop - flen // 2  # the first sample of frame a
+        hi = (b - 1) * hop - flen // 2 + flen  # past the last sample of frame b - 1
+        n = len(self.x)
+        if lo >= 0 and hi <= n:
+            seg = self.x[lo:hi]
+        else:
+            seg = np.zeros(hi - lo)
+            s, e = max(lo, 0), min(hi, n)
+            if e > s:
+                seg[s - lo : e - lo] = self.x[s:e]
+        return np.lib.stride_tricks.sliding_window_view(seg, flen)[::hop]
 
 
 def rms_db_track(
@@ -250,6 +320,7 @@ def f0_track(
     *,
     noise_floor_db: float | None = None,
     voicing_margin_db: float = VOICING_MARGIN_DB,
+    rms_db: np.ndarray | None = None,
 ) -> F0Result:
     """Pitch track by normalised cross-correlation (NCCF, as in RAPT).
 
@@ -273,9 +344,14 @@ def f0_track(
 
     Mains hum is periodic: callers that know it is present pass
     ``notch(x, sr, hum_harmonics_hz(...))``.
+
+    ``rms_db``: ``rms_db_track(x, sr, frame_sec, hop_sec)[0]`` when the caller already has
+    it (computed here otherwise).
     """
     frames, times = frame_signal(x, sr, frame_sec, hop_sec)
-    rms, _ = rms_db_track(x, sr, frame_sec, hop_sec)
+    rms = rms_db_track(x, sr, frame_sec, hop_sec)[0] if rms_db is None else rms_db
+    if len(rms) != len(frames):
+        raise ValueError(f"rms_db has {len(rms)} frames, the framing {len(frames)}")
     n_frames, frame_len = frames.shape
     lag_min = max(2, int(np.floor(sr / f0_max_hz)))
     lag_max = int(np.ceil(sr / f0_min_hz))
@@ -286,24 +362,23 @@ def f0_track(
             f"(needs > {lag_hi + 1}); use frame_sec >= {(lag_hi + 2) / sr:.3f}"
         )
     nfft = int(2 ** np.ceil(np.log2(2 * frame_len)))
-    taus = np.arange(frame_len)
+    # Only the searched lags (with their guards) are normalised; lag_lo >= 1.
+    lags = np.arange(lag_lo, lag_hi + 1)
 
     f0 = np.full(n_frames, np.nan)
     clarity = np.zeros(n_frames)
-    chunk = 2048
-    for a in range(0, n_frames, chunk):
-        fr = np.asarray(frames[a : a + chunk], dtype=np.float64)
+
+    def block(a: int) -> None:
+        fr = np.asarray(frames[a : a + _F0_BLOCK_FRAMES], dtype=np.float64)
         # No taper: NCCF normalises each lag by both halves' energies, and a window
         # would make the two halves unequal in shape and pull the peak below 1.
         fr = fr - fr.mean(axis=1, keepdims=True)
         spec = np.fft.rfft(fr, nfft, axis=1)
-        r = np.fft.irfft(spec * np.conj(spec), nfft, axis=1)[:, :frame_len]
+        r = np.fft.irfft(spec * np.conj(spec), nfft, axis=1)[:, lag_lo : lag_hi + 1]
         sq = np.cumsum(fr * fr, axis=1)
-        total = sq[:, -1:]
-        e0 = sq[:, frame_len - 1 - taus]  # energy of x[0 .. N-1-tau]
-        e1 = total - np.concatenate([np.zeros((len(fr), 1)), sq[:, :-1]], axis=1)  # x[tau .. N-1]
-        ncc = r / np.sqrt(e0 * e1 + EPS)
-        seg = ncc[:, lag_lo : lag_hi + 1]
+        e0 = sq[:, frame_len - 1 - lags]  # energy of x[0 .. N-1-tau]
+        e1 = sq[:, -1:] - sq[:, lags - 1]  # energy of x[tau .. N-1]
+        seg = r / np.sqrt(e0 * e1 + EPS)  # NCCF at lags lag_lo .. lag_hi
         inner = seg[:, 1:-1]  # lags lag_min .. lag_max, each with both neighbours
         is_peak = (inner > seg[:, :-2]) & (inner >= seg[:, 2:])
         best_val = np.where(is_peak, inner, -np.inf).max(axis=1, keepdims=True)
@@ -315,8 +390,12 @@ def f0_track(
         denom = am - 2 * b + ap
         delta = np.where(np.abs(denom) > EPS, 0.5 * (am - ap) / np.where(denom == 0, 1, denom), 0.0)
         lag = k + np.clip(delta, -0.5, 0.5) + lag_lo
-        f0[a : a + chunk] = np.where(has, sr / lag, np.nan)
-        clarity[a : a + chunk] = np.where(has, np.clip(b, 0.0, 1.0), 0.0)
+        f0[a : a + _F0_BLOCK_FRAMES] = np.where(has, sr / lag, np.nan)
+        clarity[a : a + _F0_BLOCK_FRAMES] = np.where(has, np.clip(b, 0.0, 1.0), 0.0)
+
+    # Every frame's NCCF is its own (same values whatever the block size or order), and
+    # numpy's FFTs and array arithmetic release the GIL: the blocks run on a few threads.
+    run_blocks(block, range(0, n_frames, _F0_BLOCK_FRAMES))
 
     if noise_floor_db is not None:
         energy_gate = noise_floor_db + voicing_margin_db
@@ -569,6 +648,84 @@ def _true_peak_gain_bound(oversample: int) -> float:
     return _TRUE_PEAK_GAIN_BOUND[oversample]
 
 
+def _oversampling_taps(oversample: int) -> np.ndarray:
+    """The FIR filter resample_poly(x, oversample, 1) designs on every call (float64 x)."""
+    return signal.firwin(2 * 10 * oversample + 1, 1.0 / oversample, window=("kaiser", 5.0))
+
+
+def _oversampled_peak(seg: np.ndarray, a: int, n: int, oversample: int, taps: np.ndarray,
+                      bound: float, peak: float) -> float:
+    """max(peak, the largest |value| of seg[a : a + n] oversampled with the rest of seg as
+    its context); seg is (frames, channels).
+
+    A block that cannot raise the peak (its sample peak times `bound` is not above it, or
+    it holds a NaN) is skipped whole. Else it goes in sub-windows of _TRUE_PEAK_SUB frames,
+    loudest first, each oversampled with _TRUE_PEAK_PAD frames of context (2026-11-19,
+    review DSP-03: speech is mostly far under its peak, so most of a loud block need not be
+    oversampled). A window is oversampled only while its context's sample peak times
+    `bound` is above the peak found so far; the values it gets are those of the whole
+    block's oversampling, bit for bit (more context than the filter reaches, and the same
+    filter), so the peak is the same. A block with an infinite sample goes whole, as its
+    NaNs leave it. The windows' contexts cover seg when its context sides are no longer
+    than _TRUE_PEAK_PAD (LevelMeter's are), so their sample peaks give the block's."""
+    if n <= _TRUE_PEAK_SUB:
+        top = float(np.abs(seg).max(initial=0.0))
+        windows = []
+    else:
+        windows = []
+        for s in range(a, a + n, _TRUE_PEAK_SUB):
+            c0, c1 = max(0, s - _TRUE_PEAK_PAD), min(len(seg), s + _TRUE_PEAK_SUB + _TRUE_PEAK_PAD)
+            windows.append((float(np.abs(seg[c0:c1]).max()), s, c0, c1))
+        top = float(np.max([w[0] for w in windows]))  # a NaN stays a NaN
+        if a > _TRUE_PEAK_PAD or len(seg) - a - n > _TRUE_PEAK_PAD:
+            top = max(top, float(np.abs(seg).max()))  # sides past the windows' reach
+    if not top * bound > peak:
+        return peak
+    if top == math.inf or not windows:
+        up = signal.resample_poly(seg, oversample, 1, axis=0, window=taps)
+        return max(peak, float(np.abs(up[a * oversample : (a + n) * oversample]).max()))
+    windows.sort(key=lambda w: -w[0])
+    for loud, s, c0, c1 in windows:
+        if not loud * bound > peak:
+            break  # the rest are quieter still
+        e = min(s + _TRUE_PEAK_SUB, a + n)
+        up = signal.resample_poly(seg[c0:c1], oversample, 1, axis=0, window=taps)
+        peak = max(peak, float(np.abs(up[(s - c0) * oversample : (e - c0) * oversample]).max()))
+    return peak
+
+
+class _InOrder:
+    """Calls `fn` on each item put, in order, on a thread of its own; `put` waits while
+    _METER_QUEUE items are waiting. An exception of `fn` drops the items after it and is
+    raised by the next `put` or by `close`."""
+
+    def __init__(self, fn: Callable[[np.ndarray], None], name: str):
+        self._fn = fn
+        self._q: queue.Queue = queue.Queue(_METER_QUEUE)
+        self._exc: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while (x := self._q.get()) is not None:
+            if self._exc is None:
+                try:
+                    self._fn(x)
+                except BaseException as exc:  # noqa: BLE001 - handed to the caller
+                    self._exc = exc
+
+    def put(self, x: np.ndarray) -> None:
+        if self._exc is not None:
+            raise self._exc
+        self._q.put(x)
+
+    def close(self) -> None:
+        self._q.put(None)
+        self._thread.join()
+        if self._exc is not None:
+            raise self._exc
+
+
 @dataclass
 class Levels:
     """What LevelMeter measured: loudness steps, true peak, clipping."""
@@ -588,7 +745,17 @@ class LevelMeter:
 
     The results equal ``loudness_steps``, ``true_peak_dbtp`` and ``clipping`` over the
     whole signal, with memory of a few blocks. Use: ``start(sr, channels)`` once,
-    ``push(block)`` with (frames, channels) arrays, then ``result()``."""
+    ``push(block)`` with (frames, channels) arrays, then ``result()`` (or ``abort()`` when
+    the signal will not be finished).
+
+    Pushes shorter than _METER_MIN_BLOCK frames are held and measured together once that
+    many frames are in (2026-11-19: Media Foundation hands out one AAC frame, 1,024 frames,
+    at a time, and the per-block work cost more than the measuring: 3.1 s of a 5-minute
+    48 kHz stereo m4a's 4.7 s ingest on the laptop). Pushes of that size or more are
+    measured as they come. ``threaded`` measures on two threads of its own, loudness and
+    clipping on one and the true peak on the other, each block in order, so the work runs
+    beside the decoding that feeds it (reviews MED-01, MED-07); the results are the same
+    bits as without."""
 
     def __init__(
         self,
@@ -597,13 +764,16 @@ class LevelMeter:
         clip_merge_gap_sec: float = 0.05,
         oversample: int = 4,
         block_sec: float = TRUE_PEAK_BLOCK_SEC,
+        threaded: bool = False,
     ):
         self.clip_threshold = clip_threshold
         self.clip_min_run = clip_min_run
         self.clip_merge_gap_sec = clip_merge_gap_sec
         self.oversample = oversample
         self.block_sec = block_sec
+        self.threaded = threaded
         self.sr = 0
+        self._workers: tuple[_InOrder, ...] = ()
 
     def start(self, sr: int, channels: int) -> None:
         self.sr, self.channels = int(sr), int(channels)
@@ -616,6 +786,7 @@ class LevelMeter:
         # true peak: blocks of _tp_block frames with _TRUE_PEAK_PAD frames of context
         self._tp_block = max(1, round(self.block_sec * self.sr))
         self._tp_bound = _true_peak_gain_bound(self.oversample)
+        self._tp_taps = _oversampling_taps(self.oversample)
         self._tp_left = np.zeros((0, self.channels))
         self._tp_pending: list[np.ndarray] = []
         self._tp_pending_n = 0
@@ -625,23 +796,40 @@ class LevelMeter:
         self._clipped = 0
         self._spans: list[list[int]] = []
         self._gap = round(self.clip_merge_gap_sec * self.sr)
+        self._held: list[np.ndarray] = []
+        self._held_n = 0
+        self.abort()
+        if self.threaded:
+            try:
+                self._workers = (_InOrder(self._levels, "level-meter"),
+                                 _InOrder(self._peaks, "level-meter-peak"))
+            except RuntimeError:  # no thread to be had: measured on the caller's
+                self.abort()
 
     def push(self, block: np.ndarray) -> None:
-        x = np.asarray(block, dtype=np.float64)
+        x = np.array(block, dtype=np.float64)  # a copy of its own: it may be measured later
         x = x.reshape(len(x), -1)
         if not len(x):
             return
         if x.shape[1] != self.channels:
             raise ValueError(f"expected {self.channels} channels, got {x.shape[1]}")
-        self._loudness(x)
-        self._clipping(x)
-        self._tp_pending.append(x)
-        self._tp_pending_n += len(x)
-        while self._tp_pending_n >= self._tp_block + _TRUE_PEAK_PAD:
-            self._true_peak(final=False)
-        self._frames += len(x)
+        if self._held_n or len(x) < _METER_MIN_BLOCK:
+            self._held.append(x)
+            self._held_n += len(x)
+            if self._held_n < _METER_MIN_BLOCK:
+                return
+            x = np.concatenate(self._held)
+            self._held, self._held_n = [], 0
+        self._measure(x)
 
     def result(self) -> Levels:
+        if self._held_n:
+            x = np.concatenate(self._held)
+            self._held, self._held_n = [], 0
+            self._measure(x)
+        workers, self._workers = self._workers, ()
+        for w in workers:
+            w.close()
         while self._tp_pending_n:
             self._true_peak(final=True)
         for c, start in enumerate(self._open):
@@ -665,7 +853,33 @@ class LevelMeter:
         return Levels(steps, peak, self._clipped / total if total else 0.0, spans,
                       self.sr, self.channels)
 
+    def abort(self) -> None:
+        """Stop the worker threads of a signal that will not be finished."""
+        workers, self._workers = self._workers, ()
+        for w in workers:
+            with contextlib.suppress(BaseException):
+                w.close()
+
     # ------------------------------------------------------------------ internals
+
+    def _measure(self, x: np.ndarray) -> None:
+        if self._workers:
+            for w in self._workers:
+                w.put(x)
+        else:
+            self._levels(x)
+            self._peaks(x)
+
+    def _levels(self, x: np.ndarray) -> None:
+        self._loudness(x)
+        self._clipping(x)
+        self._frames += len(x)
+
+    def _peaks(self, x: np.ndarray) -> None:
+        self._tp_pending.append(x)
+        self._tp_pending_n += len(x)
+        while self._tp_pending_n >= self._tp_block + _TRUE_PEAK_PAD:
+            self._true_peak(final=False)
 
     def _loudness(self, x: np.ndarray) -> None:
         xk, self._zi = signal.sosfilt(self._sos, x, axis=0, zi=self._zi)
@@ -685,16 +899,16 @@ class LevelMeter:
         self._energy.append(np.concatenate([[first], energy]))
 
     def _true_peak(self, final: bool) -> None:
-        pending = np.concatenate(self._tp_pending) if len(self._tp_pending) > 1 else self._tp_pending[0]
-        n_own = len(pending) if final else min(self._tp_block, len(pending) - _TRUE_PEAK_PAD)
-        right = pending[n_own : n_own + _TRUE_PEAK_PAD]
-        seg = np.concatenate([self._tp_left, pending[:n_own], right])
-        if float(np.abs(seg).max(initial=0.0)) * self._tp_bound > self._peak:
-            up = signal.resample_poly(seg, self.oversample, 1, axis=0)
-            a = len(self._tp_left) * self.oversample
-            self._peak = max(self._peak, float(np.abs(up[a : a + n_own * self.oversample]).max()))
-        self._tp_left = np.concatenate([self._tp_left, pending[:n_own]])[-_TRUE_PEAK_PAD:]
-        rest = pending[n_own:]
+        # the left context and the pending frames in one copy: the block with its context
+        # (left, own, right) is a view of it
+        a = len(self._tp_left)
+        frames = np.concatenate([self._tp_left, *self._tp_pending])
+        n_own = self._tp_pending_n if final else min(self._tp_block, self._tp_pending_n - _TRUE_PEAK_PAD)
+        end = a + n_own
+        self._peak = _oversampled_peak(frames[: end + _TRUE_PEAK_PAD], a, n_own, self.oversample,
+                                       self._tp_taps, self._tp_bound, self._peak)
+        self._tp_left = frames[max(0, end - _TRUE_PEAK_PAD) : end].copy()
+        rest = frames[end:]
         self._tp_pending = [rest] if len(rest) else []
         self._tp_pending_n = len(rest)
 
@@ -918,12 +1132,83 @@ def robust_z(
 # --------------------------------------------------------------------------- spectral
 
 
-def _welch_sum(x: np.ndarray, sr: int, nperseg: int) -> tuple[np.ndarray, np.ndarray, int]:
+_PSD_WINDOWS: dict[tuple[int, float], np.ndarray] = {}
+
+
+def _psd_window(nperseg: int, sr: float) -> np.ndarray:
+    """The Hann window scipy.signal.welch multiplies each segment by, already scaled to
+    a power spectral density (scipy's ShortTimeFFT with scale_to='psd'), cached."""
+    key = (nperseg, float(sr))
+    win = _PSD_WINDOWS.get(key)
+    if win is None:
+        sft = signal.ShortTimeFFT(signal.get_window("hann", nperseg), nperseg - nperseg // 2, sr,
+                                  fft_mode="onesided", mfft=nperseg, scale_to="psd",
+                                  phase_shift=None)
+        win = _PSD_WINDOWS[key] = np.asarray(sft.win, dtype=np.float64)
+    return win
+
+
+def _welch_block_mean(
+    xb: np.ndarray, sr: int, nperseg: int, k: int, bins: slice | None = None
+) -> np.ndarray:
+    """``scipy.signal.welch(xb, fs=sr, nperseg=nperseg)[1]`` for a block holding exactly
+    ``k`` segments, in whole-array steps: scipy (1.18) runs the same steps one segment at
+    a time in Python (mean removed, psd-scaled window, rfft, |X|^2, all bins but DC and
+    Nyquist doubled, mean over segments). Differs from it in the last bit only, where the
+    FFT library vectorises over several segments. ``bins``: only those (_welch_bins)."""
+    from scipy import fft as sfft
+
+    step = nperseg - nperseg // 2
+    frames = np.lib.stride_tricks.sliding_window_view(xb, nperseg)[::step][:k]
+    if bins is not None:
+        return _welch_bins(frames, sr, nperseg, bins)
+    fr = frames - frames.mean(axis=-1, keepdims=True)
+    spec = sfft.rfft(fr * _psd_window(nperseg, sr), n=nperseg, axis=-1)
+    p = spec.real**2 + spec.imag**2
+    p[:, 1 : -1 if nperseg % 2 == 0 else None] *= 2
+    return np.ascontiguousarray(p.T).mean(axis=-1)  # scipy averages a (freq, segment) array
+
+
+_WELCH_FFT_VALUES = 1 << 21  # samples per FFT batch of _welch_bins (64000-point: 32 rows)
+
+
+def _welch_bins(frames: np.ndarray, sr: int, nperseg: int, bins: slice) -> np.ndarray:
+    """_welch_block_mean of the segments ``frames`` for the bins ``bins`` only (review
+    DSP-01: hum reads 35-75 Hz, 161 of 32001 bins of a 64000-point PSD). |X|^2, the
+    doubling and the mean over segments for those bins alone, the same operations per bin;
+    the FFTs in batches of a multiple of 8 rows, so a few MB at a time instead of several
+    131 MB arrays (a row's FFT and window product are the same in any batch: rows are
+    taken in vector-width groups from the first)."""
+    from scipy import fft as sfft
+
+    k = len(frames)
+    n_bins = nperseg // 2 + 1
+    lo, hi, _ = bins.indices(n_bins)
+    hi = max(lo, hi)
+    win = _psd_window(nperseg, sr)
+    p = np.empty((k, hi - lo))
+    m = max(8, _WELCH_FFT_VALUES // nperseg // 8 * 8)
+    for a in range(0, k, m):
+        fr = frames[a : a + m]
+        fr = fr - fr.mean(axis=-1, keepdims=True)
+        spec = sfft.rfft(fr * win, n=nperseg, axis=-1)[:, lo:hi]
+        p[a : a + m] = spec.real**2 + spec.imag**2
+    d0, d1 = max(lo, 1), min(hi, n_bins - 1 if nperseg % 2 == 0 else n_bins)
+    if d1 > d0:  # all bins but DC and Nyquist
+        p[:, d0 - lo : d1 - lo] *= 2
+    return np.ascontiguousarray(p.T).mean(axis=-1)
+
+
+def _welch_sum(
+    x: np.ndarray, sr: int, nperseg: int, bins: slice | None = None
+) -> tuple[np.ndarray, np.ndarray, int]:
     """Sum of the Welch segment periodograms of ``x`` (scipy.signal.welch defaults:
     Hann window, 50 % overlap, per-segment mean removed), computed a few hundred
     segments at a time. Returns ``(freqs, sum, n_segments)``; 0 segments when ``x`` is
-    shorter than ``nperseg``."""
+    shorter than ``nperseg``. ``bins``: only those frequency bins (the same values)."""
     freqs = np.fft.rfftfreq(nperseg, 1.0 / sr)
+    if bins is not None:
+        freqs = freqs[bins]
     total = np.zeros(len(freqs))
     if len(x) < nperseg:
         return freqs, total, 0
@@ -932,22 +1217,28 @@ def _welch_sum(x: np.ndarray, sr: int, nperseg: int) -> tuple[np.ndarray, np.nda
     for s0 in range(0, n_seg, _WELCH_BLOCK_SEGMENTS):
         k = min(_WELCH_BLOCK_SEGMENTS, n_seg - s0)
         a = s0 * step
-        _, p = signal.welch(x[a : a + (k - 1) * step + nperseg], fs=sr, nperseg=nperseg)
-        total += p * k
+        total += _welch_block_mean(x[a : a + (k - 1) * step + nperseg], sr, nperseg, k, bins) * k
     return freqs, total, n_seg
 
 
 def welch_psd(
-    x: np.ndarray, sr: int, nperseg: int = WELCH_NPERSEG
+    x: np.ndarray, sr: int, nperseg: int = WELCH_NPERSEG,
+    f_range: tuple[float, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Long-term power spectral density (Welch), equal to
     ``scipy.signal.welch(x, fs=sr, nperseg=min(nperseg, len(x)))`` but in blocks.
-    Empty arrays for fewer than 8 samples."""
+    Empty arrays for fewer than 8 samples. ``f_range`` (lo, hi) Hz: only the bins with
+    lo <= f <= hi, each the same value as in the whole PSD."""
     x = np.asarray(x, dtype=np.float64).ravel()
     nperseg = int(min(nperseg, len(x)))
     if nperseg < 8:
         return np.zeros(0), np.zeros(0)
-    f, total, n = _welch_sum(x, sr, nperseg)
+    bins = None
+    if f_range is not None:
+        sel = np.flatnonzero((np.fft.rfftfreq(nperseg, 1.0 / sr) >= f_range[0])
+                             & (np.fft.rfftfreq(nperseg, 1.0 / sr) <= f_range[1]))
+        bins = slice(int(sel[0]), int(sel[-1]) + 1) if len(sel) else slice(0, 0)
+    f, total, n = _welch_sum(x, sr, nperseg, bins)
     return f, total / n
 
 
@@ -1078,7 +1369,9 @@ def hum_frequency_hz(
     x = np.asarray(x, dtype=np.float64)
     if min(len(x), 4 * sr) < sr:  # need >= 1 s for any meaningful low-frequency resolution
         return None
-    f, p = welch_psd(x, sr, nperseg=4 * sr)  # ~0.25 Hz resolution
+    # ~0.25 Hz resolution; only the bins _peak_excess_db reads (+-15 Hz), and a margin
+    f, p = welch_psd(x, sr, nperseg=4 * sr,
+                     f_range=(min(candidates) - 16.0, max(candidates) + 16.0))
     pdb = db(p)
     excess = {fc: _peak_excess_db(f, pdb, fc) for fc in candidates}
     best = max(excess, key=excess.get, default=None)

@@ -35,6 +35,12 @@ ml = [
   # forced aligner all run on transformers; 5.13 is the first with Qwen3-ASR. The qwen-asr
   # package is not used (it pins transformers 4.57 and pulls soynlp, LGPL / GPL).
   "transformers>=5.13",
+  # Apache-2.0 (pulls psutil, BSD-3-Clause). With it installed transformers takes a
+  # device_map, and the STT and aligner models load straight onto the GPU instead of into
+  # RAM and then moved: the same weights bit for bit, peak RAM per load 1.2-2.5 GB instead
+  # of 2.8-5.5 GB, each load 0.2-0.6 s sooner (stt_models.LOAD_ON_DEVICE). Without it,
+  # the CPU load and the move, as before.
+  "accelerate>=1.0",
   # 4.x loads pyannote/speaker-diarization-community-1 (segmentation, embedding and PLDA
   # in one gated repo; the weights are CC-BY-4.0, credited in NOTICE.md); 3.x cannot, and
   # 5.x is untested.

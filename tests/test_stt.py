@@ -8,8 +8,11 @@ detect_language); torch and transformers are never imported. No weights, no netw
 
 from __future__ import annotations
 
+import contextlib
+import random
 import string
 import sys
+import threading
 import types
 from pathlib import Path
 from typing import ClassVar
@@ -514,6 +517,34 @@ def test_whisper_keeps_dtw_words_when_not_retimed(fake_whisper, monkeypatch):
         assert [(w.start_sec, w.end_sec) for w in words] == [(1.0, 3.0), (3.0, 5.0)]
 
 
+class PauseAligner(EvenAligner):
+    """Times "Next" from the end of "there." across the silence, as Qwen3-ForcedAligner
+    does after a long pause (FLEURS ko, 2026-11-22)."""
+
+    def align(self, clip, sr, text, language):
+        return [{"text": "Hello", "start_time": 0.0, "end_time": 1.0},
+                {"text": "there", "start_time": 1.0, "end_time": 2.0},
+                {"text": "Next", "start_time": 2.0, "end_time": 7.0},
+                {"text": "words", "start_time": 7.0, "end_time": 8.0}]
+
+
+def test_aligner_words_are_snapped_to_the_speech(monkeypatch):
+    """A word the aligner starts in the pause before it (2 s of its 5 s here, 6 of 7 s on
+    FLEURS ko) is pulled into the VAD speech it overlaps most, as Whisper's DTW words are:
+    otherwise its midpoint falls in the sentence before, which a session's utterance or a
+    speaker turn then gets."""
+    monkeypatch.setattr(M, "QwenAligner", PauseAligner)
+    ctx = _ctx([(1.0, 3.0), (7.0, 9.0)])
+    seg = SttSegment(start_sec=1.0, end_sec=9.0, text="Hello there. Next words.", language="en",
+                     avg_logprob=None, no_speech_prob=None, words=[])
+    state = stt_mod._Pass()
+    state.untimed.append(seg)
+    out = Stt()._align_untimed(ctx, ctx.config.stt, ctx.audio, state)
+    assert [(w.text, w.start_sec, w.end_sec) for s in out for w in s.words] == [
+        ("Hello", 1.0, 2.0), ("there.", 2.0, 3.0), ("Next", 7.0, 8.0), ("words.", 8.0, 9.0)]
+    assert [s.text for s in out] == ["Hello there.", "Next words."]
+
+
 class FlakyAligner(EvenAligner):
     """EvenAligner that raises the first `fail_first` calls, and every call on `fail_on`."""
 
@@ -931,6 +962,28 @@ def test_spelled_numbers_become_digits_on_fine_tune_routes(fake_whisper, mode):
     assert "STT_NUMBERS_NOT_CONVERTED" not in _codes(ctx)
 
 
+@pytest.mark.parametrize("on", [True, False])
+def test_romanian_segments_get_s_and_t_with_the_comma_below(fake_whisper, on):
+    """stt.standard_letters: the Romanian fine-tune's cedilla s / t (U+015F, U+0163) become the
+    comma-below letters (U+0219, U+021B) in the text and the words; Turkish keeps its cedillas."""
+    lid = _lid([(1.0, 5.0, "ro", 0.95), (5.0, 9.0, "ro", 0.95),
+                (12.0, 16.0, "tr", 0.95), (16.0, 20.0, "tr", 0.95)], min_dwell_sec=4.0)
+    ctx = _ctx([(1.0, 9.0), (12.0, 20.0)], language=lid)
+    ctx.config.stt.per_language_models = {"ro": "org/whisper-ro"}
+    ctx.config.stt.standard_letters = on
+    fake_whisper.texts = {"ro": " Aşa ţară și el.", "tr": " Kaş ve taş."}
+    Stt()(ctx)
+    ro = [s for s in ctx.stt_segments if s.language == "ro"]
+    tr = [s for s in ctx.stt_segments if s.language == "tr"]
+    want = "Așa țară și el." if on else "Aşa ţară și el."
+    assert [s.text for s in ro] == [want]
+    assert "".join(w.text for w in ro[0].words).replace(" ", "") == want.replace(" ", "")
+    if on:  # the raw text too, which rebuilds the segment
+        assert not any("ş" in (w.raw or "") or "ţ" in (w.raw or "") for w in ro[0].words)
+    assert [s.text for s in tr] == ["Kaş ve taş."]
+    assert Config().stt.standard_letters is True
+
+
 def test_spelled_numbers_without_text2num_warn_once(fake_whisper, monkeypatch):
     monkeypatch.setattr(stt_mod.numbers, "available", lambda: False)
     fake_whisper.texts = {"it": " Ha pagato cento cinquanta euro."}
@@ -1036,6 +1089,1497 @@ def test_wrapper_rejects_a_language_it_has_no_token_for():
                               keywords=[], word_timestamps=True)
 
 
+class _FakeExtractor:
+    """WhisperFeatureExtractor's call: features [1, 2, 3] all equal to the clip's sum plus the
+    rate; each call's first sample (the clip's key here) and thread logged. A clip whose first
+    sample is in `fail` raises, once."""
+
+    def __init__(self, torch, fail=(), log=None):
+        self.torch, self.fail = torch, set(fail)
+        self.calls: list[float] = []
+        self.threads: list[str] = []
+        self.log = log if log is not None else []
+
+    def __call__(self, clip, sampling_rate, return_tensors):
+        assert return_tensors == "pt" and clip.dtype == np.float32
+        key = float(clip[0])
+        self.calls.append(key)
+        self.threads.append(threading.current_thread().name)
+        self.log.append(("features", key))
+        if key in self.fail:
+            self.fail.discard(key)
+            raise RuntimeError("odd clip")
+        value = float(clip.astype(np.float64).sum()) + sampling_rate
+        return types.SimpleNamespace(input_features=self.torch.full((1, 2, 3), value))
+
+
+def _featured_wrapper(torch, fail=(), log=None) -> M.Whisper:
+    w = _wrapper()
+    w.model.device, w.model.dtype = torch.device("cpu"), torch.float32
+    w.processor.feature_extractor = _FakeExtractor(torch, fail, log)
+    return w
+
+
+def _two_clips():
+    a = np.linspace(1.0, 2.0, SR, dtype=np.float32)
+    b = np.linspace(2.0, 3.0, SR, dtype=np.float32)
+    return a, b
+
+
+def test_features_made_ahead_are_those_made_when_asked_and_are_taken_once():
+    torch = pytest.importorskip("torch")
+    a, b = _two_clips()
+    want = _featured_wrapper(torch)._features([a, b], SR)
+    w = _featured_wrapper(torch)
+    fe = w.processor.feature_extractor
+    w._features_ahead([a, b], SR)
+    assert fe.calls == [1.0, 2.0]
+    got = w._features([a, b], SR)
+    assert fe.calls == [1.0, 2.0] and torch.equal(got, want)  # taken, not made again
+    assert torch.equal(w._features([a], SR), want[:1])
+    assert fe.calls == [1.0, 2.0, 1.0]  # taken once
+
+
+def test_features_made_ahead_are_not_taken_for_other_samples_or_another_rate():
+    torch = pytest.importorskip("torch")
+    a, _b = _two_clips()
+    w = _featured_wrapper(torch)
+    fe = w.processor.feature_extractor
+    w._features_ahead([a], SR)
+    other = a.copy()
+    other[-1] = 0.5  # the same shape and first sample
+    w._features([other], SR)
+    w._features([a[:-1]], SR)
+    w._features([a], 8000)
+    assert fe.calls == [1.0] * 4  # each made when asked
+    assert torch.equal(w._features([a], SR), _featured_wrapper(torch)._features([a], SR))
+    assert len(fe.calls) == 4  # still kept, and taken now
+
+
+def test_features_made_ahead_hold_the_samples_as_they_were_then():
+    torch = pytest.importorskip("torch")
+    a, _b = _two_clips()
+    w = _featured_wrapper(torch)
+    fe = w.processor.feature_extractor
+    w._features_ahead([a], SR)
+    a[5] = 9.0  # the caller's buffer written again
+    assert torch.equal(w._features([a], SR), _featured_wrapper(torch)._features([a], SR))
+    assert len(fe.calls) == 2  # made for the new samples
+
+
+def test_features_made_ahead_on_the_worker_thread_are_the_same():
+    torch = pytest.importorskip("torch")
+    a, b = _two_clips()
+    want = _featured_wrapper(torch)._features([a, b], SR)
+    w = _featured_wrapper(torch)
+    fe = w.processor.feature_extractor
+    w._features_ahead([a, b], SR, thread=True)
+    assert torch.equal(w._features([a, b], SR), want)
+    assert fe.calls == [1.0, 2.0]
+    assert all(name.startswith("features") for name in fe.threads)
+
+
+@pytest.mark.parametrize("thread", [False, True])
+def test_features_that_fail_ahead_are_made_when_asked(thread):
+    torch = pytest.importorskip("torch")
+    a, b = _two_clips()
+    want = _featured_wrapper(torch)._features([a, b], SR)
+    w = _featured_wrapper(torch, fail={1.0})
+    fe = w.processor.feature_extractor
+    w._features_ahead([a, b], SR, thread=thread)  # a's fails, quietly
+    assert torch.equal(w._features([a, b], SR), want)
+    # a's made again, b's taken (on the worker pool b's may finish after a's second making)
+    assert sorted(fe.calls) == [1.0, 1.0, 2.0]
+
+
+def test_features_made_ahead_are_dropped_by_the_next_unless_kept_and_by_forget():
+    torch = pytest.importorskip("torch")
+    a, b = _two_clips()
+    w = _featured_wrapper(torch)
+    fe = w.processor.feature_extractor
+    w._features_ahead([a], SR)
+    w._features_ahead([b], SR)  # a's dropped
+    w._features([a], SR)
+    assert fe.calls == [1.0, 2.0, 1.0]
+    w._features_ahead([a], SR, keep=True)  # b's kept beside it
+    w._features([b, a], SR)
+    assert fe.calls == [1.0, 2.0, 1.0, 1.0]
+    w._features_ahead([a], SR)
+    w.forget_encoding()
+    w._features([a], SR)
+    assert fe.calls == [1.0, 2.0, 1.0, 1.0, 1.0, 1.0]
+
+
+def test_detection_makes_the_next_clips_features_while_this_ones_encoder_is_queued(monkeypatch):
+    torch = pytest.importorskip("torch")
+    a, b = _two_clips()
+    log: list = []
+
+    def detector(**kw):
+        w = _featured_wrapper(torch, log=log)
+        w.model.get_encoder = lambda: lambda feats: log.append(("encode", float(feats[0, 0, 0]))) or feats
+        monkeypatch.setattr(w, "_language_probs", lambda enc: log.append("probs") or [
+            ("en", 0.75 + float(enc[0, 0, 0]) * 1e-9), ("de", 0.25)])
+        return w
+
+    plain = detector()
+    want = [plain.detect_language(a, SR), plain.detect_language(b, SR)]
+    log.clear()
+    w = detector()
+    got = [w.detect_language(a, SR, ahead=b), w.detect_language(b, SR)]
+    assert got == want
+    fa, fb = (float(x.astype(np.float64).sum()) + SR for x in (a, b))
+    assert log == [("features", 1.0), ("encode", fa), ("features", 2.0), "probs",
+                   ("encode", fb), "probs"]  # b's features made once, after a's encoder
+    assert M.Whisper.detects_ahead
+
+
+def _scored_wrapper(monkeypatch, bad=()):
+    """A wrapper whose decoder is stood in for: _generate writes [11, 12] at every temperature,
+    _score finds tokens in `bad` improbable (a fallback) and the rest fine, _decode joins ids."""
+    w = _wrapper()
+    calls = []
+
+    def gen(enc, language, prompt, beam_size, temperature, *, timestamps=False):
+        calls.append(temperature)
+        return [11, 12]
+
+    def score(enc, prompt, init, tokens, n_frames, *, attention):
+        logp = -2.0 if tuple(tokens) in bad else -0.1
+        return M.WhisperScore(list(tokens), logp, 0.01, np.full(len(tokens), 0.9))
+
+    monkeypatch.setattr(w, "_generate", gen)
+    monkeypatch.setattr(w, "_score", score)
+    monkeypatch.setattr(w, "_decode", lambda ids: " ".join(map(str, ids)))
+    return w, calls
+
+
+def test_a_first_decode_already_made_is_not_made_again(monkeypatch):
+    w, calls = _scored_wrapper(monkeypatch, bad={(99,)})
+    out = w._finish(None, SR, "en", None, 1, [], False, first=[5, 6])
+    assert out.text == "5 6" and calls == []
+    out = w._finish(None, SR, "en", None, 1, [], False, first=[99])  # improbable: fallback
+    assert out.text == "11 12" and calls == [0.2]
+    out = w._finish(None, SR, "en", None, 1, [], False)
+    assert out.text == "11 12" and calls == [0.2, 0.0]
+
+
+def test_with_eager_attention_the_kept_attempt_scores_and_times_words_in_one_pass(monkeypatch):
+    """Eager attention: every attempt's scoring pass keeps the alignment heads' weights and the kept attempt's
+    time the words (no second pass). sdpa: the score without weights, then the timing pass on the kept tokens."""
+    w, _calls = _scored_wrapper(monkeypatch)
+    passes, timed = [], []
+
+    def score(enc, prompt, init, tokens, n_frames, *, attention):
+        passes.append((tuple(tokens), attention))
+        weights = np.ones((2, len(tokens) + 5, 10)) if attention else None
+        return M.WhisperScore(list(tokens), -2.0 if tuple(tokens) == (99,) else -0.1, 0.01,
+                              np.full(len(tokens), 0.9), weights)
+
+    monkeypatch.setattr(w, "_score", score)
+    monkeypatch.setattr(M, "align_words",
+                        lambda tokens, weights, **kw: timed.append((tuple(tokens), weights is not None)) or [])
+    w._finish(None, SR, "en", None, 1, [], True, first=[5, 6])
+    assert passes == [((5, 6), True)] and timed == [((5, 6), True)]
+    passes.clear(), timed.clear()
+    w._finish(None, SR, "en", None, 1, [], True, first=[99])  # improbable: the fallback's attempt is kept
+    assert passes == [((99,), True), ((11, 12), True)] and timed == [((11, 12), True)]
+    passes.clear()
+    w._finish(None, SR, "en", None, 1, [], False, first=[5, 6])  # no word timings: no weights
+    assert passes == [((5, 6), False)]
+    passes.clear(), timed.clear()
+    w.model.config._attn_implementation = "sdpa"
+    w._finish(None, SR, "en", None, 1, [], True, first=[5, 6])
+    assert passes == [((5, 6), False), ((5, 6), True)] and timed == [((5, 6), True)]
+
+
+class _Out:
+    def __init__(self, last_hidden_state):
+        self.last_hidden_state = last_hidden_state
+
+
+def test_transcribe_many_encodes_and_first_decodes_every_clip_at_once(monkeypatch):
+    import contextlib
+
+    monkeypatch.setattr(M, "_torch", lambda: types.SimpleNamespace(inference_mode=contextlib.nullcontext))
+    w, calls = _scored_wrapper(monkeypatch, bad={(12,)})
+    hidden = np.arange(3.0)[:, None, None] * np.ones((3, 4, 2))
+    encoded, batched, scored = [], [], []
+    monkeypatch.setattr(w, "_encode_many", lambda clips, sr: encoded.append(len(clips)) or _Out(hidden))
+
+    def generate_many(enc, language, prompt, beam_size, temperature, *, timestamps=False):
+        batched.append((enc.last_hidden_state.shape[0], temperature, timestamps))
+        return [[10 + i] for i in range(enc.last_hidden_state.shape[0])]
+
+    def score(enc, prompt, init, tokens, n_frames, *, attention):
+        scored.append((float(enc.last_hidden_state[0, 0, 0]), tuple(tokens)))
+        logp = -2.0 if tuple(tokens) == (12,) else -0.1
+        return M.WhisperScore(list(tokens), logp, 0.01, np.full(len(tokens), 0.9))
+
+    monkeypatch.setattr(w, "_generate_many", generate_many)
+    monkeypatch.setattr(w, "_score", score)
+    outs = w.transcribe_many([np.zeros(SR, np.float32)] * 3, SR, language="en", beam_size=1,
+                             keywords=[], word_timestamps=False)
+    assert encoded == [3] and batched == [(3, 0.0, False)]
+    # clip 2's first decode was improbable: only it decodes again, alone, on its own states
+    assert [o.text for o in outs] == ["10", "11", "11 12"] and calls == [0.2]
+    assert scored == [(0.0, (10,)), (1.0, (11,)), (2.0, (12,)), (2.0, (11, 12))]
+    assert w.transcribe_many([], SR, language="en", beam_size=1, keywords=[],
+                             word_timestamps=False) == []
+    with pytest.raises(ValueError, match="'sw'"):
+        w.transcribe_many([np.zeros(SR)], SR, language="sw", beam_size=1, keywords=[],
+                          word_timestamps=False)
+
+
+def test_sampling_is_seeded_and_leaves_the_random_state_alone():
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(123)
+    before = torch.get_rng_state()
+    with M._seeded(torch, "cpu", enabled=True):
+        a = torch.rand(4)
+    assert torch.equal(torch.get_rng_state(), before)
+    with M._seeded(torch, torch.device("cpu"), enabled=True):
+        b = torch.rand(4)
+    assert torch.equal(a, b)
+    with M._seeded(torch, "cpu", enabled=False):
+        c = torch.rand(4)
+    assert not torch.equal(c, a)  # not seeded: the global stream goes on
+
+
+def test_the_same_audio_asked_again_is_encoded_once(monkeypatch):
+    w = _wrapper()
+    runs = []
+    monkeypatch.setattr(w, "_encode_many", lambda clips, sr: runs.append(len(clips)) or object())
+    a = np.linspace(-1, 1, SR, dtype=np.float32)
+    first = w._encode(a, SR)
+    assert w._encode(a.copy(), SR) is first and runs == [1]  # equal samples: kept output
+    a[0] = 0.5  # the caller's array changed: the kept copy does not match it any more
+    assert w._encode(a, SR) is not first and runs == [1, 1]
+    assert w._encode(a[: SR // 2], SR) is not None and runs == [1, 1, 1]
+    w._encode(a[: SR // 2], 8000)  # another rate
+    assert runs == [1, 1, 1, 1]
+    w.forget_encoding()
+    w._encode(a[: SR // 2], 8000)
+    assert runs == [1, 1, 1, 1, 1]
+    w.remember_encoding = False  # as DiCoW: every call encodes
+    w._encode(a, SR)
+    w._encode(a, SR)
+    assert runs == [1] * 7
+
+
+def test_dicow_never_reuses_an_encoding():
+    from audioanalizer.pipeline.stages.speaker_stt import Dicow
+
+    assert Dicow.remember_encoding is False and M.Whisper.remember_encoding is True
+
+
+def test_cuda_cache_is_freed_only_past_the_slack():
+    freed = []
+
+    def fake(reserved, allocated, available=True):
+        cuda = types.SimpleNamespace(is_available=lambda: available, memory_reserved=lambda: reserved,
+                                     memory_allocated=lambda: allocated,
+                                     empty_cache=lambda: freed.append(reserved))
+        return types.SimpleNamespace(cuda=cuda)
+
+    mb = 2**20
+    M._trim_cuda_cache(fake(4000 * mb, 3600 * mb))  # 400 MB idle: kept for the next batch
+    assert freed == []
+    M._trim_cuda_cache(fake(5000 * mb, 3600 * mb))
+    assert freed == [5000 * mb]
+    M._trim_cuda_cache(fake(5000 * mb, 3600 * mb, available=False))
+    M._trim_cuda_cache(types.SimpleNamespace())  # no cuda at all
+    assert freed == [5000 * mb]
+
+
+def test_pad_batch_pads_text_left_and_audio_right_and_refuses_unknown_keys():
+    torch = pytest.importorskip("torch")
+    how = {"ids": ("left", 0), "feats": ("right", -1.0)}
+    a = {"ids": torch.tensor([[5, 6, 7]]), "feats": torch.ones(1, 2, 4)}
+    b = {"ids": torch.tensor([[8]]), "feats": torch.ones(1, 2, 2)}
+    out = M._pad_batch(torch, [a, b], how)
+    assert out["ids"].tolist() == [[5, 6, 7], [0, 0, 8]]
+    assert out["feats"][1].tolist() == [[1, 1, -1, -1], [1, 1, -1, -1]]
+    assert out["feats"].dtype == a["feats"].dtype and out["ids"].dtype == a["ids"].dtype
+    with pytest.raises(ValueError, match="cannot pad"):
+        M._pad_batch(torch, [{**a, "extra": torch.ones(1, 1)}, {**b, "extra": torch.ones(1, 1)}], how)
+    with pytest.raises(ValueError, match="different keys"):
+        M._pad_batch(torch, [a, {"ids": b["ids"]}], how)
+
+
+def test_qwen_transcribe_many_pads_each_clips_own_inputs_and_decodes_them_together():
+    torch = pytest.importorskip("torch")
+
+    class Feat(dict):
+        def to(self, *_a):
+            return self
+
+    class Proc:
+        feature_extractor = types.SimpleNamespace(padding_value=0.0)
+        tokenizer = types.SimpleNamespace(pad_token_id=0, eos_token_id=9)
+
+        def apply_transcription_request(self, audio, language, prompt):
+            n = len(audio) // SR  # a second of audio: one prompt token, 100 frames
+            return Feat(input_ids=torch.full((1, 2 + n), 3), attention_mask=torch.ones(1, 2 + n,
+                        dtype=torch.long), input_features=torch.ones(1, 2, 100 * n),
+                        input_features_mask=torch.ones(1, 100 * n, dtype=torch.int32))
+
+        def decode(self, ids, return_format):
+            ids = [int(t) for t in ids]
+            return {"language": "Korean", "transcription": " ".join(str(t) for t in ids if t != 9)}
+
+    class Model:
+        device, dtype = "cpu", torch.float32
+        generation_config = types.SimpleNamespace(eos_token_id=[9])
+
+        def __init__(self):
+            self.calls = []
+
+        def generate(self, *, logits_processor, max_new_tokens, **batch):
+            self.calls.append(batch)
+            rows = len(batch["input_ids"])
+            new = torch.tensor([[10 + j, 20 + j, 9] if j % 2 == 0 else [10 + j, 9, 9]
+                                for j in range(rows)])
+            for _k in range(new.shape[1]):
+                logits_processor(batch["input_ids"], torch.zeros(rows, 30))
+            return types.SimpleNamespace(sequences=torch.cat([batch["input_ids"], new], dim=1))
+
+    q = M.QwenAsr(Proc(), Model(), "cpu")
+    clips = [np.zeros(2 * SR, np.float32), np.zeros(SR, np.float32), np.zeros(3 * SR, np.float32)]
+    outs = q.transcribe_many(clips, SR, languages=["ko", None, "ko"], keywords=[],
+                             max_new_tokens=8)
+    (batch,) = q.model.calls
+    assert batch["input_ids"].tolist() == [[0, 3, 3, 3, 3], [0, 0, 3, 3, 3], [3, 3, 3, 3, 3]]
+    assert batch["attention_mask"].tolist() == [[0, 1, 1, 1, 1], [0, 0, 1, 1, 1], [1] * 5]
+    assert batch["input_features"].shape == (3, 2, 300)
+    assert batch["input_features_mask"].sum(-1).tolist() == [200, 100, 300]
+    assert float(batch["input_features"][1, :, 100:].abs().sum()) == 0.0
+    assert [o.text for o in outs] == ["10 20", "11", "12 22"]
+    assert [o.n_tokens for o in outs] == [3, 2, 3]  # up to the first end token, as alone
+    assert all(o.language == "ko" for o in outs)
+    assert outs[0].avg_logprob == pytest.approx(-np.log(30), rel=1e-6)
+    with pytest.raises(ValueError, match="2 clips for 1"):
+        q.transcribe_many(clips[:2], SR, languages=["ko"], keywords=[], max_new_tokens=8)
+
+
+def test_graph_decoding_is_off_where_it_cannot_run():
+    class Wrapper(M._GraphDecoding):
+        def __init__(self, model):
+            self.model, self.processor = model, None
+
+    off = Wrapper(types.SimpleNamespace())  # no language model / head: generate decodes
+    assert off._greedy_decoder() is None and off._greedy_off
+    cpu = Wrapper(types.SimpleNamespace(
+        model=types.SimpleNamespace(language_model=types.SimpleNamespace(
+            config=types.SimpleNamespace(_attn_implementation="sdpa"))),
+        lm_head=types.SimpleNamespace(weight=types.SimpleNamespace(is_cuda=False))))
+    assert not M._GraphGreedy.usable(cpu.model)
+    cpu.model.lm_head.weight.is_cuda = True
+    assert M._GraphGreedy.usable(cpu.model)
+    cpu.model.model.language_model.config._attn_implementation = "eager"  # the step's mask is sdpa's
+    assert not M._GraphGreedy.usable(cpu.model)
+    cpu.model.model.language_model.config._attn_implementation = "sdpa"
+    cpu.model._hf_peft_config_loaded = True  # Granite's generate switches adapters per call
+    assert not M._GraphGreedy.usable(cpu.model)
+    switched = Wrapper(None)
+    switched.graph_decode = False
+    assert switched._greedy_decoder() is None and not switched._greedy_off
+    assert M.GraniteSpeech.graph_decode and M.QwenAsr.graph_decode
+    assert M.GraniteSpeech._graph_remap == "audio_token_id" and M.QwenAsr._graph_remap is None
+
+
+def test_a_greedy_decoder_that_cannot_be_built_leaves_generate_to_decode(monkeypatch):
+    """A checkpoint whose config lacks the id the graph step remaps (Granite's audio_token_id)
+    gets no graph decoder and generate's path from then on, not a failed chunk (SML-16)."""
+
+    class Wrapper(M._GraphDecoding):
+        _graph_remap = "audio_token_id"
+
+        def __init__(self, model):
+            self.model = model
+            self.processor = types.SimpleNamespace(tokenizer=None)
+
+    monkeypatch.setattr(M._GraphGreedy, "usable", staticmethod(lambda model: True))
+    w = Wrapper(types.SimpleNamespace(
+        generation_config=types.SimpleNamespace(eos_token_id=[2], pad_token_id=None),
+        config=types.SimpleNamespace()))  # no audio_token_id
+    assert w._greedy_decoder() is None
+    assert w._greedy is None and w._greedy_off
+    assert w._greedy_decoder() is None
+
+
+def test_a_failed_graph_decode_falls_back_to_generate_and_stays_off():
+    torch = pytest.importorskip("torch")
+
+    class Feat(dict):
+        def to(self, *_a):
+            return self
+
+    class Proc:
+        feature_extractor = types.SimpleNamespace(padding_value=0.0)
+        tokenizer = types.SimpleNamespace(pad_token_id=0, eos_token_id=9)
+
+        def apply_transcription_request(self, audio, language, prompt):
+            return Feat(input_ids=torch.full((1, 3), 3), attention_mask=torch.ones(1, 3, dtype=torch.long),
+                        input_features=torch.ones(1, 2, 100),
+                        input_features_mask=torch.ones(1, 100, dtype=torch.int32))
+
+        def decode(self, ids, return_format):
+            return {"language": "Korean", "transcription": "x"}
+
+    class Model:
+        device, dtype = "cpu", torch.float32
+        generation_config = types.SimpleNamespace(eos_token_id=[9])
+        calls = 0
+
+        def generate(self, *, max_new_tokens, **kw):
+            Model.calls += 1
+            rows = len(kw["input_ids"])
+            new = torch.tensor([[10, 9]] * rows)
+            if "logits_processor" in kw:
+                for _ in range(2):
+                    kw["logits_processor"](kw["input_ids"], torch.zeros(rows, 30))
+            return types.SimpleNamespace(sequences=torch.cat([kw["input_ids"], new], dim=1), scores=None)
+
+    class Broken:
+        def decode(self, *a, **k):
+            raise RuntimeError("capture failed")
+
+        decode_rows = decode
+
+    q = M.QwenAsr(Proc(), Model(), "cpu")
+    q._greedy = Broken()
+    outs = q.transcribe_many([np.zeros(SR, np.float32)] * 2, SR, languages=["ko", "ko"], keywords=[],
+                             max_new_tokens=8)
+    assert [o.n_tokens for o in outs] == [2, 2] and Model.calls == 1
+    assert q._greedy is None and q._greedy_off  # later calls go straight to generate
+    assert q._greedy_decoder() is None
+
+
+def test_graph_greedy_decodes_the_tokens_generate_decodes():
+    """A tiny random Qwen3 language model (float64, so no rounding can flip a token): the graph decode of
+    one row and of a left-padded batch gives generate's tokens and log-probabilities, a row ends at its first end
+    token, a step is reused for the next call and grown when a prompt needs a longer cache; once a batched step
+    exists, one-row prompts run in its spare rows; decode_rows of unpadded prompts gives each prompt's own decode."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA graphs need a GPU")
+    cfg = transformers.Qwen3Config(vocab_size=64, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+                                   num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+                                   max_position_embeddings=2048)
+    cfg._attn_implementation = "sdpa"
+    torch.manual_seed(0)
+    lm = transformers.Qwen3ForCausalLM(cfg).to("cuda", torch.float64).eval()
+    shim = types.SimpleNamespace(model=types.SimpleNamespace(language_model=lm.model), lm_head=lm.lm_head)
+    assert M._GraphGreedy.usable(shim)
+
+    def reference(ids, mask, eos, pad, n):
+        with torch.inference_mode():
+            out = lm.generate(input_ids=ids, attention_mask=mask, max_new_tokens=n, do_sample=False,
+                              eos_token_id=eos, pad_token_id=pad, output_scores=True,
+                              return_dict_in_generate=True)
+        rows = []
+        for j in range(ids.shape[0]):
+            new = out.sequences[j, ids.shape[1]:].tolist()
+            k = next((i + 1 for i, t in enumerate(new) if t == eos), len(new))
+            lp = torch.stack([torch.log_softmax(s[j].float(), -1).max() for s in out.scores[:k]])
+            rows.append((new[:k], float(lp.mean())))
+        return rows
+
+    gen = torch.Generator().manual_seed(1)
+    ids = torch.randint(2, 64, (3, 9), generator=gen).cuda()
+    mask = torch.ones_like(ids)
+    mask[1, :3] = 0
+    mask[2, :6] = 0
+    ids = ids.masked_fill(mask == 0, 0)
+    eos = reference(ids, mask, None, 0, 20)[0][0][4]  # row 0's fifth token ends it
+    greedy = M._GraphGreedy(shim, eos={eos}, pad_id=0, remap=None)
+
+    def decode(i, m, n):
+        with torch.inference_mode():
+            return greedy.decode(lm.generate, {"input_ids": i, "attention_mask": m, "eos_token_id": eos,
+                                               "pad_token_id": 0}, m, max_new_tokens=n)
+
+    for i, m in [(ids[:1], mask[:1]), (ids, mask), (ids[1:2], mask[1:2])]:
+        want = reference(i, m, eos, 0, 20)
+        got = decode(i, m, 20)
+        assert [t for t, _ in got] == [t for t, _ in want]
+        assert [lp for _, lp in got] == pytest.approx([lp for _, lp in want], abs=1e-6)
+    assert len(want[0][0]) <= 20 and len(reference(ids[:1], mask[:1], eos, 0, 20)[0][0]) <= 5
+    # the three-row step freed the one-row step before its capture, and the last row ran in its spare rows
+    assert sorted(greedy.steps) == [3] and greedy.steps[3].length == 64  # 9 + 20, rounded up to ALIGN 64
+    long_ids = torch.randint(2, 64, (1, 300), generator=gen).cuda()
+    long_mask = torch.ones_like(long_ids)
+    assert [t for t, _ in decode(long_ids, long_mask, 20)] == [
+        t for t, _ in reference(long_ids, long_mask, eos, 0, 20)]
+    assert sorted(greedy.steps) == [3] and greedy.steps[3].length == 320  # 300 + 20, a multiple of 64
+    # the one-row step captured first was freed while the three-row step lives: then empty_cache, as the
+    # wrappers' _trim_cuda_cache does (the opt-wgraph crash, before the shared graph pool)
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    two = decode(ids[1:], mask[1:], 20)  # two rows run in the three-row step's spare row
+    assert [t for t, _ in two] == [t for t, _ in reference(ids[1:], mask[1:], eos, 0, 20)]
+    assert sorted(greedy.steps) == [3]
+    # decode_rows: each prompt unpadded, prefilled alone, decoded in the three-row step (lengths 9, 6, 3, and 2 rows)
+    alone = [(ids[j:j + 1, mask[j] == 1], mask[j:j + 1, mask[j] == 1]) for j in range(3)]
+    for prompts in (alone, alone[1:]):
+        with torch.inference_mode():
+            got = greedy.decode_rows(lm.generate, [({"input_ids": i, "attention_mask": m, "eos_token_id": eos,
+                                                      "pad_token_id": 0}, m) for i, m in prompts], max_new_tokens=20)
+        want = [reference(i, m, eos, 0, 20)[0] for i, m in prompts]
+        assert [t for t, _ in got] == [t for t, _ in want]
+        assert [lp for _, lp in got] == pytest.approx([lp for _, lp in want], abs=1e-6)
+    assert sorted(greedy.steps) == [3]
+
+
+def test_graph_greedy_frees_the_steps_it_replaces_before_capturing_the_new_one(monkeypatch):
+    """A step that grows (or the other batched size) is gone before the new step is captured, not after; a batched
+    step frees the one-row step too, and then takes one-row prompts in its spare rows."""
+    import weakref
+
+    made, alive_at_capture = [], []
+
+    class Step:
+        def __init__(self, torch, lm, head, *, rows, length, eos, pad_id, remap):
+            alive_at_capture.append(sorted((s.rows, s.length) for s in (r() for r in made) if s is not None))
+            self.rows, self.length = rows, length
+            made.append(weakref.ref(self))
+
+    monkeypatch.setattr(M, "_GraphStep", Step)
+    shim = types.SimpleNamespace(model=types.SimpleNamespace(language_model=None), lm_head=None)
+    g = M._GraphGreedy(shim, eos={2}, pad_id=0, remap=None)
+    g._step(None, 1, 100)  # (1, 128): ALIGN 64
+    g._step(None, 1, 300)  # (1, 320) in place of (1, 128)
+    g._step(None, 4, 100)  # (4, 320) in place of (1, 320)
+    g._step(None, 4, 600)  # (4, 640) in place of (4, 320)
+    assert g._step(None, 2, 100) is g.steps[4]  # two rows in the four-row step
+    assert g._step(None, 1, 300) is g.steps[4]  # and one
+    g._step(None, 1, 900)  # (4, 960): a longer one row grows the four-row step
+    assert alive_at_capture == [[], [], [], [], []]
+    assert sorted((s.rows, s.length) for s in g.steps.values()) == [(4, 960)]
+
+
+def test_graph_greedy_keeps_a_batched_steps_cache_within_the_row_budget(monkeypatch):
+    """Granite's language model (40 layers, 8 key/value heads of 64, bf16): 80 KB a row's position. Under a 160 MiB
+    budget past one row, a step of 768 or 1024 positions takes 3 rows; decode_rows' groups and a grown step keep to
+    that, and a captured step that takes a batch as it is costs nothing more."""
+    made = []
+
+    class Step:
+        def __init__(self, torch, lm, head, *, rows, length, eos, pad_id, remap):
+            self.rows, self.length = rows, length
+            made.append((rows, length))
+
+    monkeypatch.setattr(M, "_GraphStep", Step)
+    cfg = types.SimpleNamespace(num_hidden_layers=40, num_attention_heads=32, num_key_value_heads=8, head_dim=64,
+                                hidden_size=2048)
+    lm = types.SimpleNamespace(config=cfg, parameters=lambda: iter([types.SimpleNamespace(element_size=lambda: 2)]))
+    shim = types.SimpleNamespace(model=types.SimpleNamespace(language_model=lm), lm_head=None)
+    g = M._GraphGreedy(shim, eos={2}, pad_id=0, remap=None)
+    assert g.ROW_BUDGET == 160 * 2**20 and g._position_bytes() == 40 * 2 * 8 * 64 * 2
+    assert g._row_cap(768) == 3 and g._row_cap(1024) == 3 and g._row_cap(4096) == 1
+    assert g.next_group([300] * 4, 448) == 3  # 748 -> 768 positions
+    assert g.next_group([330, 300], 448) == 2  # 778 -> 832 positions
+    assert g.next_group([300], 448) == 1
+    g._step(None, 3, 300 + 448)  # (3, 768)
+    assert g.next_group([300] * 4, 448) == 3
+    monkeypatch.setattr(g, "ROW_BUDGET", 50 * 2**20)  # now one row's cache at 768 (60 MiB) is past it
+    assert g.next_group([300] * 4, 448) == 3  # the 3-row step takes them as it is
+    assert g.next_group([600] * 4, 448) == 1  # it would grow (1088 positions): one at a time
+    assert g._step(None, 1, 600 + 448).rows == 1  # grown, the step keeps no more rows than allowed
+    assert made == [(3, 768), (1, 1088)] and list(g.steps) == [1]
+    shim_lm = types.SimpleNamespace(model=types.SimpleNamespace(language_model=None), lm_head=None)
+    assert M._GraphGreedy(shim_lm, eos={2}, pad_id=0, remap=None).next_group([300] * 9, 448) == 9  # no config
+
+
+def test_decode_rows_longest_first_groups_the_longest_prompts_and_answers_in_the_order_given(monkeypatch):
+    """stt.llm_sort_rows: decode_rows with longest_first decodes the longest prompts together (equal lengths in the
+    order given) and gives each prompt's row back where it was given; without it the groups follow the order given."""
+    shim = types.SimpleNamespace(model=types.SimpleNamespace(language_model=None), lm_head=None)
+    g = M._GraphGreedy(shim, eos={2}, pad_id=0, remap=None)
+    monkeypatch.setattr(g, "_row_cap", lambda length: 3)
+    groups = []
+
+    def group(generate, prompts, *, max_new_tokens):
+        groups.append([inputs["k"] for inputs, _mask in prompts])
+        return [([inputs["k"]], -0.5) for inputs, _mask in prompts]
+
+    monkeypatch.setattr(g, "_decode_group", group)
+    lengths = [5, 30, 12, 30, 7, 20, 3]
+    prompts = [({"k": k}, types.SimpleNamespace(shape=(1, n))) for k, n in enumerate(lengths)]
+    got = g.decode_rows(None, prompts, max_new_tokens=8, longest_first=True)
+    assert groups == [[1, 3, 5], [2, 4, 0], [6]]
+    assert got == [([k], -0.5) for k in range(7)]
+    groups.clear()
+    assert g.decode_rows(None, prompts, max_new_tokens=8) == got
+    assert groups == [[0, 1, 2], [3, 4, 5], [6]]
+
+
+@pytest.mark.parametrize("cls", ["GraniteSpeech", "QwenAsr"])
+@pytest.mark.parametrize("on", [True, False])
+def test_speech_llm_batches_ask_decode_rows_for_their_sort_rows(monkeypatch, cls, on):
+    """transcribe_many hands decode_rows its wrapper's sort_rows (stt.llm_sort_rows, which the stage sets at load)."""
+    seen = []
+
+    class Greedy:
+        def decode_rows(self, generate, prompts, *, max_new_tokens, longest_first=False):
+            seen.append(longest_first)
+            return [([7], -0.1) for _ in prompts]
+
+    monkeypatch.setattr(M, "_runtime", lambda device: (types.SimpleNamespace(inference_mode=contextlib.nullcontext),
+                                                       None))
+    monkeypatch.setattr(M, "_prompt_mask", lambda torch, inputs: None)
+    monkeypatch.setattr(M, "_trim_cuda_cache", lambda torch: None)
+    w = object.__new__(getattr(M, cls))
+    w.processor = types.SimpleNamespace(tokenizer=types.SimpleNamespace(decode=lambda ids, **k: "x"))
+    w.model, w.device, w._greedy = types.SimpleNamespace(generate=None), "cpu", Greedy()
+    w._inputs = (lambda clip, language, keywords: {}) if cls == "GraniteSpeech" else (
+        lambda clip, language, keywords: ({}, None))
+    w._result = lambda new, n, forced, lp: M.LlmTranscript("x", None, lp, n)
+    w.sort_rows = on
+    outs = w.transcribe_many([np.zeros(SR, np.float32)] * 2, SR, languages=["en", "en"], keywords=[],
+                             max_new_tokens=8)
+    assert seen == [on] and [o.n_tokens for o in outs] == [1, 1]
+    assert not (M.GraniteSpeech.sort_rows or M.QwenAsr.sort_rows or Config().stt.llm_sort_rows)  # off
+
+
+def test_the_stt_stage_sets_each_speech_llm_s_sort_rows_from_the_config_at_load(monkeypatch):
+    class Loaded:
+        sort_rows = False
+
+        @classmethod
+        def load(cls, repo, **kw):
+            return cls()
+
+    monkeypatch.setattr(M, "GraniteSpeech", Loaded)
+    ctx = _ctx([(0.0, 1.0)])
+    ctx.config.stt.llm_sort_rows = True
+    assert stt_mod.Stt()._load(ctx, stt_mod.Route("granite", "g")).sort_rows is True
+
+
+def test_granite_asks_for_twelve_chunks_at_a_time_with_the_graph_decoder_and_qwen_for_one():
+    """stt.llm_batch unset: Granite 12 chunks a turn (groups of 2, 3 or 4 rows come out full), one at a time
+    without the graph decoder (generate would pad them into one batch); Qwen3-ASR one at a time either way (its
+    batched rows cost a real error on FLEURS Korean, opt-new2-quick)."""
+    g = object.__new__(M.GraniteSpeech)
+    g._greedy_decoder = lambda: object()
+    assert g.batch_ahead() == M.GraniteSpeech.BATCH_AHEAD == 12
+    g._greedy_decoder = lambda: None
+    assert g.batch_ahead() == 1
+    q = object.__new__(M.QwenAsr)
+    q._greedy_decoder = lambda: object()
+    assert q.batch_ahead() == M.QwenAsr.BATCH_AHEAD == 1
+    q._greedy_decoder = lambda: None
+    assert q.batch_ahead() == 1
+
+
+def test_graphs_in_the_shared_pool_survive_an_earlier_graph_freed_and_empty_cache():
+    """opt-gfree-toy (2026-11-16, torch 2.14): with a pool per graph, a graph freed after a later graph's capture,
+    then empty_cache, made the later graph's next replay an illegal memory access. In _graph_pool's one pool the
+    later graph replays and gives its eager result."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA graphs need a GPU")
+    dev = torch.device("cuda")
+    w = torch.randn(512, 1536, device=dev, dtype=torch.float16) / 512**0.5
+
+    def f(x):
+        return torch.relu(x @ w) @ w.T @ w
+
+    def capture():
+        x = torch.randn(4, 512, device=dev, dtype=torch.float16)
+        out = torch.zeros(4, 1536, device=dev, dtype=torch.float16)
+        side = torch.cuda.Stream(device=dev)
+        side.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(side):
+            out.copy_(f(x))
+        torch.cuda.current_stream(dev).wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=M._graph_pool(torch, dev)):
+            out.copy_(f(x))
+        return graph, x, out
+
+    earlier = capture()
+    graph, x, out = capture()
+    del earlier
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.allclose(out.float(), f(x).float(), rtol=1e-3, atol=1e-2)
+    here = f"cuda:{torch.cuda.current_device()}"
+    assert M._graph_pool(torch, dev) == M._graph_pool(torch, here)  # one pool per device
+
+
+def test_reorder_self_attention_leaves_the_cross_attention_cache():
+    calls = []
+    part = lambda name: types.SimpleNamespace(reorder_cache=lambda idx: calls.append((name, idx)))
+    cache = types.SimpleNamespace(self_attention_cache=part("self"), cross_attention_cache=part("cross"))
+    assert M._reorder_self_attention(cache, [1, 0]) is cache and calls == [("self", [1, 0])]
+    plain = part("plain")  # not an encoder-decoder cache: reordered whole
+    assert M._reorder_self_attention(plain, [0]) is plain and calls[-1] == ("plain", [0])
+
+
+def test_a_reorder_in_eight_byte_words_moves_the_same_values():
+    """_wide: a cache layer's float16 / float32 / float64 keys seen as int64 words, reordered over their first
+    positions with repeated beams, hold bit for bit what the plain reorder leaves (CUDA too where there is one);
+    rows that are no multiple of 8 bytes, or a slice, are left as they are."""
+    torch = pytest.importorskip("torch")
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    gen = torch.Generator().manual_seed(1)
+    for dev in devices:
+        for dtype in (torch.float16, torch.float32, torch.float64):
+            full = torch.randn((5, 3, 40, 64), generator=gen).to(dev, dtype)
+            idx = torch.tensor([2, 2, 0, 4, 1], device=dev)
+            for upto in (40, 17, 1):
+                plain, wide = full.clone(), full.clone()
+                part = plain[:, :, :upto]
+                part.copy_(part.index_select(0, idx))
+                words = M._wide(wide)
+                assert words.dtype == torch.int64 and words.data_ptr() == wide.data_ptr()
+                part = words[:, :, :upto]
+                part.copy_(part.index_select(0, idx))
+                assert torch.equal(wide.view(torch.int16 if dtype == torch.float16 else wide.dtype),
+                                   plain.view(torch.int16 if dtype == torch.float16 else plain.dtype))
+                assert torch.equal(plain[:, :, upto:], full[:, :, upto:])
+    odd = torch.zeros((2, 3, 6), dtype=torch.float16)  # 12-byte rows
+    assert M._wide(odd) is odd
+    sliced = torch.zeros((2, 3, 8), dtype=torch.float16)[:, :2]
+    assert M._wide(sliced) is sliced
+    ints = torch.zeros((2, 4), dtype=torch.int32)
+    assert M._wide(ints) is ints
+
+
+def test_beam_search_without_reordering_the_cross_attention_cache_finds_the_same_beams():
+    """A tiny random Whisper, two inputs at three beams: the same sequences and scores with the cross-attention
+    cache left in place as with generate's own reordering of it."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from transformers.generation.utils import GenerationMixin
+
+    cfg = transformers.WhisperConfig(vocab_size=96, num_mel_bins=16, d_model=32, encoder_layers=2,
+                                     decoder_layers=2, encoder_attention_heads=4, decoder_attention_heads=4,
+                                     encoder_ffn_dim=64, decoder_ffn_dim=64, max_source_positions=50,
+                                     max_target_positions=64, decoder_start_token_id=1, pad_token_id=0,
+                                     eos_token_id=2, bos_token_id=1)
+    torch.manual_seed(0)
+    model = transformers.WhisperForConditionalGeneration(cfg).eval()
+    feats = torch.randn(2, 16, 100, generator=torch.Generator().manual_seed(3))
+
+    def run():
+        with torch.inference_mode():
+            out = GenerationMixin.generate(model, input_features=feats, decoder_input_ids=torch.ones(2, 1).long(),
+                                           num_beams=3, max_new_tokens=12, do_sample=False,
+                                           output_scores=True, return_dict_in_generate=True)
+        return out.sequences.tolist(), out.sequences_scores.tolist()
+
+    plain = run()
+    model._reorder_cache = M._reorder_self_attention
+    assert run() == plain
+
+
+def test_whisper_graph_decoding_is_off_where_it_cannot_run_and_after_a_failure():
+    torch = pytest.importorskip("torch")
+    from transformers.modeling_outputs import BaseModelOutput
+
+    w = _wrapper()
+    assert w.graph_decode and w._whisper_graph() is None and w._wgraph_off  # no CUDA parameters
+    off = _wrapper()
+    off.graph_decode = False
+    assert off._whisper_graph() is None and not off._wgraph_off
+    calls = []
+
+    def generate(**kw):
+        calls.append(sorted(kw))
+        if "cache_implementation" in kw:
+            raise RuntimeError("capture failed")
+        return torch.tensor([[50258, 50259, 50360, 50364, 11, 12, 50257]])
+
+    w.model.generate, w.model.device = generate, "cpu"
+    groups = []
+
+    @contextlib.contextmanager
+    def active(group):
+        groups.append(group)
+        yield
+
+    w._wgraph_off, w._wgraph = False, types.SimpleNamespace(active=active)
+    enc = BaseModelOutput(last_hidden_state=torch.zeros(1, 4, 8))
+    assert w._generate_many(enc, "en", [], 5, 0.0) == [[11, 12]]
+    assert len(calls) == 2 and "cache_implementation" in calls[0] and "cache_implementation" not in calls[1]
+    assert groups == [5]  # rows per input: the beams
+    assert w._wgraph is None and w._wgraph_off and w._whisper_graph() is None
+    assert w._generate_many(enc, "en", [], 5, 0.0) == [[11, 12]] and len(calls) == 3  # generate alone
+
+
+def _late_stop(torch):
+    """A _LaggedStop on the CPU: a plain flags tensor and events that do nothing."""
+
+    class Event:
+        def record(self):
+            pass
+
+        def synchronize(self):
+            pass
+
+    lag = object.__new__(M._LaggedStop)
+    lag.flags, lag.events = torch.ones(2, dtype=torch.bool), (Event(), Event())
+    lag._reset()
+    return lag
+
+
+def test_the_late_stop_check_ends_a_decode_one_step_late_and_never_past_the_buffers():
+    """generate's loop as _beam_search runs it: the step's new length to the heuristic, then the
+    stop condition. Read late, the loop ends one step after the first false flag (the first,
+    even when a later one is true again), reads nothing back at once until the step whose
+    length is one short of max_length, and never takes a step past it."""
+    torch = pytest.importorskip("torch")
+
+    class Flag:  # a one-element CUDA tensor's face; bool() is a read back from the device
+        device = types.SimpleNamespace(type="cuda")
+        reads = 0
+
+        def __init__(self, value):
+            self.value = value
+
+        def numel(self):
+            return 1
+
+        def reshape(self, *_shape):
+            return torch.tensor([self.value])
+
+        def __bool__(self):
+            Flag.reads += 1
+            return self.value
+
+    class Model:
+        @staticmethod
+        def _check_early_stop_heuristic(**kw):
+            return kw["cur_len"]
+
+        @staticmethod
+        def _beam_search_has_unfinished_sequences(flag, *_rest):
+            return flag
+
+    def loop(model, flags, start, limit):
+        cur, steps, finished = start, 0, False
+        while not finished:
+            assert cur < limit  # a step writes position cur of buffers max_length long
+            cur += 1
+            steps += 1
+            model._check_early_stop_heuristic(cur_len=cur, max_length=limit)
+            finished = not model._beam_search_has_unfinished_sequences(Flag(flags(cur)), None, None, False)
+        return steps
+
+    lag, model = _late_stop(torch), Model()
+    cases = [  # (flag at each new length, start, limit, steps as generate takes them, read late, reads)
+        (lambda c: c < 7, 4, 100, 3, 4, 0),
+        (lambda c: c != 5, 4, 100, 1, 2, 0),  # false once, true again after
+        (lambda c: False, 4, 100, 1, 2, 0),
+        (lambda c: c < 10, 4, 10, 6, 6, 2),  # to max_length: lengths 9 and 10 read at once
+        (lambda c: c < 9, 4, 10, 5, 5, 1),  # false one short of it: read at once there
+        (lambda c: c < 8, 4, 10, 4, 5, 0),  # false at 8, read at 9 (no read: it ends)
+    ]
+    for flags, start, limit, plain, late, reads in cases:
+        assert loop(Model(), flags, start, limit) == plain
+        Flag.reads = 0
+        with lag.active(model):
+            assert loop(model, flags, start, limit) == late
+        assert Flag.reads == reads
+        assert "_check_early_stop_heuristic" not in vars(model)
+        assert "_beam_search_has_unfinished_sequences" not in vars(model)
+        assert lag.pending is None and lag.calls == 0
+    # a heuristic called without the lengths by name: every step read at once, as generate does
+
+    def positional(model, flags):
+        finished, steps = False, 0
+        while not finished:
+            steps += 1
+            model._check_early_stop_heuristic(steps)
+            finished = not model._beam_search_has_unfinished_sequences(Flag(flags(steps)), None, None, False)
+        return steps
+
+    Model._check_early_stop_heuristic = staticmethod(lambda *a, **kw: None)
+    Flag.reads = 0
+    with lag.active(model):
+        assert positional(model, lambda s: s < 3) == 3
+    assert Flag.reads == 3
+
+
+def test_whisper_reads_beam_searchs_stop_late_only_for_beams_and_again_at_once_after_an_index_error():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from transformers.modeling_outputs import BaseModelOutput
+
+    w = _wrapper()
+    seen, fail = [], [True]
+
+    class Lag:
+        active_now = False
+
+        @contextlib.contextmanager
+        def active(self, model):
+            assert model is w.model
+            Lag.active_now = True
+            try:
+                yield
+            finally:
+                Lag.active_now = False
+
+    def generate(**kw):
+        seen.append((kw.get("num_beams"), Lag.active_now))
+        if Lag.active_now and fail[0]:
+            raise IndexError("index 448 is out of bounds for dimension 2 with size 448")
+        return torch.tensor([[50258, 50259, 50360, 50364, 11, 12, 50257]])
+
+    w.model.generate, w.model.device = generate, "cpu"
+    w._wgraph_off, w._lag = True, Lag()
+    enc = BaseModelOutput(last_hidden_state=torch.zeros(1, 4, 8))
+    fail[0] = False
+    assert w._generate_many(enc, "en", [], 5, 0.0) == [[11, 12]]
+    assert w._generate_many(enc, "en", [], 5, 0.4) == [[11, 12]]  # sampling: read at once
+    assert w._generate_many(enc, "en", [], 1, 0.0) == [[11, 12]]  # one beam: generate's greedy steps
+    assert seen == [(5, True), (1, False), (1, False)]
+    seen.clear()
+    fail[0] = True
+    assert w._generate_many(enc, "en", [], 5, 0.0) == [[11, 12]]
+    assert seen == [(5, True), (5, False)] and w._lag_off and w._lagged() is None
+    seen.clear()
+    assert w._generate_many(enc, "en", [], 5, 0.0) == [[11, 12]] and seen == [(5, False)]
+    switched = _wrapper()
+    switched._lag, switched.lagged_stop = Lag(), False
+    assert switched._lagged() is None and not switched._lag_off
+    cpu = _wrapper()
+    cpu.model.device = types.SimpleNamespace(type="cpu")
+    assert cpu._lagged() is None and cpu._lag_off  # pinned copies and events need CUDA
+
+
+def test_whisper_sdpa_switch_and_the_eager_alignment_pass():
+    w = _wrapper()
+    w.model.config._attn_implementation = "eager"
+    w._wgraph = object()
+    w.set_sdpa(True)
+    assert w.model.config._attn_implementation == "sdpa" and w._wgraph is None  # captured steps dropped
+    with w._eager():
+        assert w.model.config._attn_implementation == "eager"
+    assert w.model.config._attn_implementation == "sdpa"
+    w.set_sdpa(False)
+    with w._eager():
+        assert w.model.config._attn_implementation == "eager"
+    assert w.model.config._attn_implementation == "eager"
+
+
+def test_timestamp_rules_on_the_device_give_transformers_scores_bit_for_bit():
+    """_vector_timestamps: WhisperTimeStampLogitsProcessor's call on whole batches against transformers' own
+    row-by-row call: random rows of text, special and timestamp tokens (in order and out of it) after a 2-token
+    prompt, at the begin index and 1-12 tokens past it, with and without the initial cap and the log-probability
+    rule, float32 and float16 scores with some already -inf, on the CPU and on CUDA where there is one."""
+    torch = pytest.importorskip("torch")
+    lp = pytest.importorskip("transformers.generation.logits_process")
+    M._vector_timestamps()
+    patched = dict(M._TIMESTAMPS_PATCHED)
+    cls = lp.WhisperTimeStampLogitsProcessor
+    assert cls in patched and cls.__call__ is not patched[cls]
+    plain = patched[cls]
+    eos, notimestamps, vocab, rows = 20, 24, 40, 7  # timestamps from 25 on
+    gen = torch.Generator().manual_seed(4)
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    masked = 0
+    for dev in devices:
+        for detect in (True, False):
+            for cap in (None, 3):
+                cfg = types.SimpleNamespace(no_timestamps_token_id=notimestamps, eos_token_id=eos, bos_token_id=1,
+                                            max_initial_timestamp_index=cap)
+                proc = cls(cfg, begin_index=2, _detect_timestamp_from_logprob=detect)
+                for n in (0, 1, 2, 3, 5, 12):
+                    for dtype in (torch.float32, torch.float16):
+                        for rep in range(6):
+                            stamp = torch.rand((rows, n), generator=gen) < 0.45
+                            text = torch.randint(2, notimestamps + 1, (rows, n), generator=gen)
+                            times = torch.randint(notimestamps + 1, vocab, (rows, n), generator=gen)
+                            if rep % 2:  # timestamps in order, as the rules make them
+                                times = times.sort(dim=1).values
+                            body = torch.where(stamp, times, text)
+                            ids = torch.cat([torch.ones((rows, 2), dtype=torch.long), body], dim=1).to(dev)
+                            scores = (torch.randn((rows, vocab), generator=gen) * 3).to(dev, dtype)
+                            scores[0, 5] = scores[3, 30] = -float("inf")
+                            before = scores.clone()
+                            want = plain(proc, ids, scores)
+                            got = proc(ids, scores)
+                            assert got.dtype == want.dtype and torch.equal(got, want), (dev, detect, cap, n, dtype)
+                            assert torch.equal(scores, before)  # its input untouched, as transformers'
+                            masked += int(torch.isinf(want).sum()) > 2 * rows
+    assert masked > 100  # the rules masked more than the no-timestamps token
+
+
+def test_suppress_masks_are_made_once_per_processor_and_give_generates_scores(monkeypatch):
+    torch = pytest.importorskip("torch")
+    lp = pytest.importorskip("transformers.generation.logits_process")
+    M._cache_suppress_masks()
+    assert lp.SuppressTokensLogitsProcessor in M._SUPPRESS_PATCHED  # this transformers is patched
+    M.forget_suppress_masks()
+
+    def reference(scores, tokens):  # transformers' own: the mask made at every step
+        hit = torch.isin(torch.arange(scores.shape[-1]), torch.tensor(tokens))
+        return torch.where(hit, -float("inf"), scores)
+
+    calls = []
+    isin = torch.isin
+    monkeypatch.setattr(torch, "isin", lambda *a, **k: calls.append(1) or isin(*a, **k))
+    tokens = [3, 7, 50, 51, 90]
+    sup = lp.SuppressTokensLogitsProcessor(tokens)
+    torch.manual_seed(0)
+    for step in range(4):
+        scores = torch.randn(5, 96)
+        ids = torch.zeros(5, 3 + step, dtype=torch.long)
+        assert torch.equal(sup(ids, scores), reference(scores, tokens))
+    wide = torch.randn(2, 120)  # another vocabulary size: made again
+    assert torch.equal(sup(torch.zeros(2, 1, dtype=torch.long), wide), reference(wide, tokens))
+    assert len(calls) == 2 + 5  # the processor's: once at 96, once at 120; the reference's: 5
+    begin = lp.SuppressTokensAtBeginLogitsProcessor([4, 9], 3)
+    scores = torch.randn(5, 96)
+    assert begin(torch.zeros(5, 2, dtype=torch.long), scores) is scores  # not at the begin index
+    assert torch.equal(begin(torch.zeros(5, 3, dtype=torch.long), scores), reference(scores, [4, 9]))
+
+
+def test_whisper_loads_in_one_stt_stage_share_the_processor(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    made = []
+
+    class Processor:
+        def __init__(self, repo):
+            self.repo = repo
+            self.tokenizer = types.SimpleNamespace(eos_token_id=50257)
+
+        @classmethod
+        def from_pretrained(cls, repo, **kw):
+            made.append((repo, kw))
+            return cls(repo)
+
+    def model(*a, **k):
+        gen = types.SimpleNamespace(lang_to_id={"<|en|>": 50259}, decoder_start_token_id=50258,
+                                    no_timestamps_token_id=50363, task_to_id={"transcribe": 50359},
+                                    alignment_heads=[])
+        return types.SimpleNamespace(generation_config=gen, eval=lambda: None,
+                                     config=types.SimpleNamespace(median_filter_width=7,
+                                                                  max_target_positions=448))
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.WhisperProcessor = Processor
+    fake_tf.WhisperForConditionalGeneration = object
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setattr(M, "_torch", lambda: types.SimpleNamespace(float16="f16", float32="f32"))
+    monkeypatch.setattr(M, "_from_pretrained", model)
+    M.forget_processors()
+    a = M.Whisper.load("openai/whisper-large-v3", device="cpu", cache_dir=tmp_path, offline=True)
+    b = M.Whisper.load("openai/whisper-large-v3", device="cpu", cache_dir=tmp_path, offline=True)
+    assert a.processor is b.processor and len(made) == 1  # the second load takes the first one's
+    other = M.Whisper.load("openai/whisper-small", device="cpu", cache_dir=tmp_path, offline=True)
+    assert other.processor.repo == "openai/whisper-small" and len(made) == 2
+    M.Whisper.load("openai/whisper-large-v3", device="cpu", cache_dir=tmp_path, offline=False)
+    assert len(made) == 3  # another lookup (online): its own
+    M.forget_processors()
+    c = M.Whisper.load("openai/whisper-large-v3", device="cpu", cache_dir=tmp_path, offline=True)
+    assert c.processor is not a.processor and len(made) == 4
+    M.forget_processors()
+
+
+def test_suppress_masks_are_kept_across_generate_calls(monkeypatch):
+    torch = pytest.importorskip("torch")
+    lp = pytest.importorskip("transformers.generation.logits_process")
+    M._cache_suppress_masks()
+    M.forget_suppress_masks()
+
+    def reference(scores, tokens):
+        hit = torch.isin(torch.arange(scores.shape[-1]), torch.tensor(tokens))
+        return torch.where(hit, -float("inf"), scores)
+
+    calls = []
+    isin = torch.isin
+    monkeypatch.setattr(torch, "isin", lambda *a, **k: calls.append(1) or isin(*a, **k))
+    torch.manual_seed(1)
+    tokens = [3, 7, 50, 51, 90]
+    for _ in range(3):  # a processor per generate call, the same tokens
+        sup = lp.SuppressTokensLogitsProcessor(list(tokens))
+        scores = torch.randn(4, 96)
+        got = sup(torch.zeros(4, 2, dtype=torch.long), scores)
+        monkeypatch.setattr(torch, "isin", isin)
+        assert torch.equal(got, reference(scores, tokens))
+        monkeypatch.setattr(torch, "isin", lambda *a, **k: calls.append(1) or isin(*a, **k))
+    assert len(calls) == 1
+    other = lp.SuppressTokensLogitsProcessor([3, 8])  # other tokens: their own mask
+    scores = torch.randn(4, 96)
+    got = other(torch.zeros(4, 2, dtype=torch.long), scores)
+    assert len(calls) == 2
+    monkeypatch.setattr(torch, "isin", isin)
+    assert torch.equal(got, reference(scores, [3, 8]))
+    begin = lp.SuppressTokensAtBeginLogitsProcessor([3, 7, 50, 51, 90], 2)  # the same tokens
+    monkeypatch.setattr(torch, "isin", lambda *a, **k: calls.append(1) or isin(*a, **k))
+    scores = torch.randn(4, 96)
+    got = begin(torch.zeros(4, 2, dtype=torch.long), scores)
+    assert len(calls) == 2
+    monkeypatch.setattr(torch, "isin", isin)
+    assert torch.equal(got, reference(scores, tokens))
+    tensor_given = lp.SuppressTokensLogitsProcessor([np.int64(t) for t in tokens])  # not ints: its own
+    assert tensor_given.__dict__.get("_aa_tokens") is None
+    assert len(M._SUPPRESS_MASKS) == 2
+    M.forget_suppress_masks()
+    assert not M._SUPPRESS_MASKS
+
+
+def test_whisper_sdpa_gives_eager_logits_and_the_eager_pass_gives_weights():
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    cfg = transformers.WhisperConfig(vocab_size=96, num_mel_bins=16, d_model=32, encoder_layers=2,
+                                     decoder_layers=2, encoder_attention_heads=4, decoder_attention_heads=4,
+                                     encoder_ffn_dim=64, decoder_ffn_dim=64, max_source_positions=50,
+                                     max_target_positions=64, decoder_start_token_id=1, pad_token_id=0,
+                                     eos_token_id=2, bos_token_id=1)
+    cfg._attn_implementation = "eager"
+    torch.manual_seed(0)
+    model = transformers.WhisperForConditionalGeneration(cfg).eval()
+    w = _wrapper()
+    w.model = model
+    feats = torch.randn(1, 16, 100, generator=torch.Generator().manual_seed(3))
+    ids = torch.tensor([[1, 5, 6, 7]])
+    with torch.inference_mode():
+        eager = model(input_features=feats, decoder_input_ids=ids).logits
+        w.set_sdpa(True)
+        layers = [*model.model.encoder.layers, *model.model.decoder.layers]
+        assert all(lay.self_attn.config is model.config for lay in layers)  # one switch for all
+        sdpa = model(input_features=feats, decoder_input_ids=ids).logits
+        with w._eager():
+            weighted = model(input_features=feats, decoder_input_ids=ids, output_attentions=True)
+    assert model.config._attn_implementation == "sdpa"
+    assert torch.allclose(sdpa, eager, atol=1e-5) and torch.allclose(weighted.logits, eager, atol=1e-6)
+    assert weighted.cross_attentions[0].shape == (1, 4, 4, 50)
+
+
+@pytest.mark.parametrize("attn_impl", ["eager", "sdpa"])
+def test_score_keeps_the_alignment_heads_weights_output_attentions_gives(attn_impl):
+    """_score(attention=True) takes the alignment heads' cross-attention by forward hooks: the same weights, bit for
+    bit, as output_attentions=True gives, the same logits; under eager its score is attention=False's exactly."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    cfg = transformers.WhisperConfig(vocab_size=96, num_mel_bins=16, d_model=32, encoder_layers=2,
+                                     decoder_layers=3, encoder_attention_heads=4, decoder_attention_heads=4,
+                                     encoder_ffn_dim=64, decoder_ffn_dim=64, max_source_positions=50,
+                                     max_target_positions=64, decoder_start_token_id=1, pad_token_id=0,
+                                     eos_token_id=2, bos_token_id=1)
+    cfg._attn_implementation = "eager"
+    torch.manual_seed(0)
+    model = transformers.WhisperForConditionalGeneration(cfg).eval()
+    w = _wrapper()
+    w.model = model
+    w._sot, w._eot, w._no_speech, w._max_tokens = 1, 90, 3, 64
+    w._heads = [(2, 1), (0, 3), (2, 0)]
+    init, tokens = [1, 4, 5, 6], [10, 11, 12, 13]
+    feats = torch.randn(1, 16, 100, generator=torch.Generator().manual_seed(3))
+    with torch.inference_mode():
+        enc = model.get_encoder()(feats)
+        ids = torch.tensor([init + tokens + [w._eot]])
+        ref = model(encoder_outputs=enc, decoder_input_ids=ids, use_cache=False, output_attentions=True)
+        hooks = sum(len(m._forward_hooks) for m in model.modules())  # transformers' own recorders, if any
+        w.set_sdpa(attn_impl == "sdpa")
+        kept = w._score(enc, [], init, tokens, 100, attention=True)
+        plain = w._score(enc, [], init, tokens, 100, attention=False)
+    want = torch.stack([ref.cross_attentions[lay][0, head] for lay, head in w._heads])[:, :, :50]
+    assert np.array_equal(kept.weights, want.float().numpy()) and plain.weights is None
+    assert sum(len(m._forward_hooks) for m in model.modules()) == hooks  # _score's hooks went
+    if attn_impl == "eager":
+        assert (kept.avg_logprob, kept.no_speech_prob) == (plain.avg_logprob, plain.no_speech_prob)
+        assert np.array_equal(kept.token_probs, plain.token_probs)
+
+
+class _KeptStep:
+    """A graph step's cross-attention part, as Whisper._kept_projections reads it."""
+
+    def __init__(self, cross, enc_len):
+        self.cross, self.enc_len = cross, enc_len
+        self.epoch, self.cross_ready, self.split = 1, True, True
+
+
+@pytest.mark.parametrize("attn_impl", ["eager", "sdpa"])
+def test_score_reads_the_decode_s_cross_attention_projections(attn_impl):
+    """Review SMW-01: a scoring pass on a row of the encoder output the last graph decode was given takes the
+    decoder's cross-attention keys and values from that decode's step, projected from that row alone: the same
+    score, weights and probabilities bit for bit, with k_proj / v_proj not run on the encoder output. Another
+    input, a step begun again since, or a step gone, is projected as before; the projections' forwards are put
+    back."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    import weakref
+
+    from transformers.modeling_outputs import BaseModelOutput
+
+    cfg = transformers.WhisperConfig(vocab_size=96, num_mel_bins=16, d_model=32, encoder_layers=2,
+                                     decoder_layers=3, encoder_attention_heads=4, decoder_attention_heads=4,
+                                     encoder_ffn_dim=64, decoder_ffn_dim=64, max_source_positions=50,
+                                     max_target_positions=64, decoder_start_token_id=1, pad_token_id=0,
+                                     eos_token_id=2, bos_token_id=1)
+    cfg._attn_implementation = "eager"
+    torch.manual_seed(0)
+    model = transformers.WhisperForConditionalGeneration(cfg).to(torch.float64).eval()
+    w = _wrapper()
+    w.model = model
+    w._sot, w._eot, w._no_speech, w._max_tokens = 1, 90, 3, 64
+    w._heads = [(2, 1), (0, 3)]
+    w.set_sdpa(attn_impl == "sdpa")
+    init, tokens = [1, 4, 5, 6], [10, 11, 12, 13]
+    feats = torch.randn(2, 16, 100, generator=torch.Generator().manual_seed(3), dtype=torch.float64)
+    calls = []
+    layers = model.get_decoder().layers
+    for lay, layer in enumerate(layers):  # count the projections run on an encoder output (50 positions)
+        for name in ("k_proj", "v_proj"):
+            lin = getattr(layer.encoder_attn, name)
+
+            def counted(x, _plain=lin.forward, _key=(lay, name)):
+                calls.append(_key)
+                return _plain(x)
+
+            lin.forward = counted
+    with torch.inference_mode():
+        hidden = model.get_encoder()(feats).last_hidden_state.contiguous()
+        cross = []
+        for layer in layers:
+            attn = layer.encoder_attn
+            kv = [torch.cat([lin(hidden[j:j + 1]).view(1, -1, 4, 8).transpose(1, 2) for j in range(2)])
+                  for lin in (attn.k_proj, attn.v_proj)]
+            cross.append((kv[0].contiguous(), kv[1].contiguous()))
+        step = _KeptStep(cross, 50)
+
+        def score(j):
+            enc = BaseModelOutput(last_hidden_state=hidden[j:j + 1])  # the encoder's output type
+            out = [w._score(enc, [], init, tokens, 100, attention=a) for a in (True, False)]
+            return [(s.avg_logprob, s.no_speech_prob, s.token_probs.tolist(),
+                     None if s.weights is None else s.weights.tolist()) for s in out]
+
+        calls.clear()
+        want = [score(j) for j in range(2)]
+        assert len(calls) == 2 * 2 * 2 * 3  # rows x passes x (k, v) x layers
+        w._kept_cross = (weakref.ref(hidden), weakref.ref(step), 1)
+        calls.clear()
+        assert [score(j) for j in range(2)] == want
+        assert calls == []
+        other = hidden.clone()  # the same values elsewhere: not the decode's input
+        enc = BaseModelOutput(last_hidden_state=other[1:2])
+        w._score(enc, [], init, tokens, 100, attention=True)
+        assert len(calls) == 2 * 3
+        step.epoch = 2  # the step began another call
+        calls.clear()
+        assert score(0) == want[0] and len(calls) == 2 * 2 * 3
+    for layer in layers:  # the counters (instance attributes) are back
+        assert vars(layer.encoder_attn.k_proj)["forward"].__name__ == "counted"
+    w._kept_cross = (weakref.ref(hidden), weakref.ref(step), 2)
+    del step
+    with torch.inference_mode():
+        calls.clear()
+        assert score(1) == want[1] and len(calls) == 2 * 2 * 3
+
+
+@pytest.mark.parametrize("attn_impl", ["eager", "sdpa"])
+def test_cross_attention_once_per_input_equals_whisper_attention(attn_impl):
+    """_cross_attention: keys and values from each input's first row, the beams' queries side by side, gives
+    WhisperAttention's own cross-attention over the beam-expanded encoder output (prompt, then a step)."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    cfg = transformers.WhisperConfig(vocab_size=96, num_mel_bins=16, d_model=32, encoder_layers=1, decoder_layers=2,
+                                     encoder_attention_heads=4, decoder_attention_heads=4, encoder_ffn_dim=64,
+                                     decoder_ffn_dim=64, max_source_positions=50, max_target_positions=64,
+                                     decoder_start_token_id=1, pad_token_id=0, eos_token_id=2, bos_token_id=1)
+    cfg._attn_implementation = attn_impl
+    torch.manual_seed(0)
+    model = transformers.WhisperForConditionalGeneration(cfg).to(torch.float64).eval()
+    attn = model.get_decoder().layers[1].encoder_attn
+    enc = torch.randn(2, 50, 32, dtype=torch.float64).repeat_interleave(3, dim=0)  # 2 inputs, 3 beams
+    step = types.SimpleNamespace(group=3, cross_ready=False,
+                                 cross=[(torch.zeros(2, 4, 50, 8, dtype=torch.float64),) * 2,
+                                        (torch.zeros(2, 4, 50, 8, dtype=torch.float64),
+                                         torch.zeros(2, 4, 50, 8, dtype=torch.float64))])
+    with torch.inference_mode():
+        for t in (3, 1):  # the prompt's forward fills the keys and values; a step reads them
+            hidden = torch.randn(6, t, 32, dtype=torch.float64)
+            want, _ = attn(hidden, key_value_states=enc)
+            got, _ = M._cross_attention(step, attn, hidden, enc if not step.cross_ready else None)
+            step.cross_ready = True
+            assert torch.allclose(got, want, atol=1e-12)
+    split = types.SimpleNamespace(group=3, cross_ready=False, split=True,
+                                  cross=[(torch.zeros(2, 4, 50, 8, dtype=torch.float64),) * 2,
+                                         (torch.zeros(2, 4, 50, 8, dtype=torch.float64),
+                                          torch.zeros(2, 4, 50, 8, dtype=torch.float64))])
+    with torch.inference_mode():
+        hidden = torch.randn(6, 3, 32, dtype=torch.float64)
+        got, _ = M._cross_attention(split, attn, hidden, enc)
+        assert torch.allclose(got, attn(hidden, key_value_states=enc)[0], atol=1e-12)
+        for j in range(2):  # each input's keys and values: its own rows projected alone
+            alone = enc[3 * j:3 * j + 1]
+            assert torch.equal(split.cross[1][0][j], attn.k_proj(alone).view(1, -1, 4, 8).transpose(1, 2)[0])
+            assert torch.equal(split.cross[1][1][j], attn.v_proj(alone).view(1, -1, 4, 8).transpose(1, 2)[0])
+
+
+def test_whisper_graph_steps_decode_what_generate_decodes():
+    """A tiny random Whisper on CUDA (float64, so no rounding can flip a token), two inputs: beam search at three
+    beams and sampling, each with its decoding steps replayed from a captured step on a static cache, give the
+    sequences and scores of generate's own steps; a later call of the same shape reuses the captured step. The
+    cross-attention keys and values are held once per input, not per beam (the static cache's copy unused)."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA graphs need a GPU")
+    from transformers.generation.utils import GenerationMixin
+    from transformers.modeling_outputs import BaseModelOutput
+
+    cfg = transformers.WhisperConfig(vocab_size=96, num_mel_bins=16, d_model=32, encoder_layers=2,
+                                     decoder_layers=2, encoder_attention_heads=4, decoder_attention_heads=4,
+                                     encoder_ffn_dim=64, decoder_ffn_dim=64, max_source_positions=50,
+                                     max_target_positions=64, decoder_start_token_id=1, pad_token_id=0,
+                                     eos_token_id=2, bos_token_id=1)
+    cfg._attn_implementation = "eager"
+    torch.manual_seed(0)
+    model = transformers.WhisperForConditionalGeneration(cfg).to("cuda", torch.float64).eval()
+    model._reorder_cache = M._reorder_self_attention
+    assert M._WhisperGraph.usable(model)
+    feats = torch.randn(2, 16, 100, generator=torch.Generator().manual_seed(3)).to("cuda", torch.float64)
+    with torch.inference_mode():
+        hidden = model.get_encoder()(feats).last_hidden_state
+    prompt = torch.tensor([[1, 5, 6]] * 2, device="cuda")
+    graph = M._WhisperGraph(model)
+
+    def run(beams, sample, use_graph):
+        kw = {"num_beams": beams, "max_new_tokens": 12, "output_scores": True, "return_dict_in_generate": True}
+        kw.update(do_sample=True, top_k=0, temperature=0.9) if sample else kw.update(do_sample=False)
+        ctx = contextlib.nullcontext()
+        if use_graph:
+            kw.update(cache_implementation="static", max_cache_len=64, disable_compile=True)
+            ctx = graph.active(group=beams)
+        torch.manual_seed(7)
+        with torch.inference_mode(), ctx:
+            out = GenerationMixin.generate(model, encoder_outputs=BaseModelOutput(last_hidden_state=hidden),
+                                           decoder_input_ids=prompt, **kw)
+        scores = out.sequences_scores if beams > 1 else torch.stack(out.scores).amax(-1)
+        return out.sequences.tolist(), scores.cpu()
+
+    for beams, sample in [(3, False), (1, True)]:
+        want_seq, want_scores = run(beams, sample, False)
+        got_seq, got_scores = run(beams, sample, True)
+        assert got_seq == want_seq
+        assert got_scores.flatten().tolist() == pytest.approx(want_scores.flatten().tolist(), abs=1e-9)
+        assert len(want_seq[0]) > prompt.shape[1] + 1  # the decode ran steps after the prompt
+    # (rows, encoder length, rows per input): sampling, three beams
+    assert sorted(graph.steps) == [(2, 50, 1), (6, 50, 3)]
+    step = graph.steps[(6, 50, 3)]
+    assert step.cross[0][0].shape == (2, 4, 50, 8) and len(step.cross) == 2
+    # review SMW-02: the two steps (two inputs each) hold one set of cross-attention keys and values, and a
+    # call begun on either counts for both (a decode's keys and values are its own only until the next call)
+    sampler = graph.steps[(2, 50, 1)]
+    assert sampler.cross is step.cross and sampler.shared is step.shared
+    assert all(a is b for pair_a, pair_b in zip(sampler.cross, step.cross, strict=True)
+               for a, b in zip(pair_a, pair_b, strict=True))
+    before = step.epoch
+    with torch.inference_mode():  # as generate calls it: the cache's tensors are inference tensors
+        sampler.begin()
+    assert step.epoch == sampler.epoch == before + 1
+    # beam search again after the sampling call wrote over the shared set: generate's own beams
+    assert run(3, False, True)[0] == run(3, False, False)[0]
+    del sampler
+    assert not any(layer.is_initialized for layer in step.cache.cross_attention_cache.layers)
+    # beam search's reorders replayed from graphs, one per bucket of written positions
+    assert step.reorders and set(step.reorders) <= {32, 64}
+    captured, reorders = step.graph, dict(step.reorders)
+    again, _ = run(3, False, True)
+    assert again == run(3, False, False)[0] and graph.steps[(6, 50, 3)] is step and step.graph is captured
+    assert step.reorders == reorders  # the same graphs replayed
+    assert "forward" not in vars(model.get_decoder().layers[0].encoder_attn)
+    # the class's methods again after the context
+    assert "forward" not in vars(model) and "_prepare_static_cache" not in vars(model)
+    # the cache's reorder hook does not keep its step alive: dropped from steps, it is freed at once
+    import weakref
+
+    alive, kv = weakref.ref(step), weakref.ref(step.shared)
+    del step, captured, reorders
+    graph.steps.clear()
+    assert alive() is None
+    assert kv() is None and len(graph._cross) == 0  # the shared set goes with the last step holding it
+
+
+def test_whisper_beam_search_read_late_decodes_what_generate_decodes():
+    """A tiny random Whisper on CUDA (float64), four inputs, beam search with its stop condition read one step late
+    (_LaggedStop) against generate's own: the same sequences, scores and beam indices, with generate's steps and
+    with the graph's, at 2-5 beams, early_stopping off and on, decodes that end on the end token (made likely by a
+    logits processor) and decodes that run to max_length."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    if not torch.cuda.is_available():
+        pytest.skip("pinned copies and events need a GPU")
+    from transformers.generation.utils import GenerationMixin
+    from transformers.modeling_outputs import BaseModelOutput
+
+    cfg = transformers.WhisperConfig(vocab_size=96, num_mel_bins=16, d_model=32, encoder_layers=2,
+                                     decoder_layers=2, encoder_attention_heads=4, decoder_attention_heads=4,
+                                     encoder_ffn_dim=64, decoder_ffn_dim=64, max_source_positions=50,
+                                     max_target_positions=64, decoder_start_token_id=1, pad_token_id=0,
+                                     eos_token_id=2, bos_token_id=1)
+    cfg._attn_implementation = "eager"
+    torch.manual_seed(0)
+    model = transformers.WhisperForConditionalGeneration(cfg).to("cuda", torch.float64).eval()
+    model._reorder_cache = M._reorder_self_attention
+    feats = torch.randn(4, 16, 100, generator=torch.Generator().manual_seed(5)).to("cuda", torch.float64)
+    with torch.inference_mode():
+        hidden = model.get_encoder()(feats).last_hidden_state
+    prompt = torch.tensor([[1, 5, 6]] * 4, device="cuda")
+    graph = M._WhisperGraph(model)
+    lag = M._LaggedStop(torch)
+    late_reads = []
+    read = lag._read
+
+    def counted(flag):
+        late_reads.append(lag.calls)  # reads so far that did not wait
+        return read(flag)
+
+    lag._read = counted
+
+    class Boost:  # the end token this much more likely
+        def __init__(self, by):
+            self.by = by
+
+        def __call__(self, input_ids, scores):
+            scores[:, 2] += self.by
+            return scores
+
+    def run(beams, new, early, by, use_graph, late):
+        # output_scores: generate gives sequences_scores only with it (scores then holds the late step's too)
+        kw = {"num_beams": beams, "max_new_tokens": new, "output_scores": True, "return_dict_in_generate": True,
+              "do_sample": False, "early_stopping": early, "output_logits": False,
+              "logits_processor": transformers.LogitsProcessorList([Boost(by)])}
+        ctx = contextlib.nullcontext()
+        if use_graph:
+            kw.update(cache_implementation="static", max_cache_len=64, disable_compile=True)
+            ctx = graph.active(group=beams)
+        with torch.inference_mode(), ctx, lag.active(model) if late else contextlib.nullcontext():
+            out = GenerationMixin.generate(model, encoder_outputs=BaseModelOutput(last_hidden_state=hidden),
+                                           decoder_input_ids=prompt, **kw)
+        return out.sequences.tolist(), out.sequences_scores.tolist()
+
+    ended = full = 0
+    for beams, new, early, by, use_graph in [(3, 12, False, 0.0, False), (3, 12, False, 0.0, True),
+                                             (5, 40, False, 3.0, True), (2, 61, False, 1.5, True),
+                                             (4, 30, True, 3.0, True), (4, 30, True, 3.0, False),
+                                             (3, 61, False, 0.0, True), (5, 8, "never", 2.0, True)]:
+        want = run(beams, new, early, by, use_graph, False)
+        got = run(beams, new, early, by, use_graph, True)
+        assert got[0] == want[0], (beams, new, early, by, use_graph)
+        assert got[1] == pytest.approx(want[1], abs=1e-12)
+        ended += len(want[0][0]) < prompt.shape[1] + new
+        full += len(want[0][0]) == prompt.shape[1] + new
+    assert ended and full  # both ways a decode ends were taken
+    assert max(late_reads) > 10  # the lengths reached the check: read late
+    assert "_beam_search_has_unfinished_sequences" not in vars(model) and lag.pending is None
+
+
 def test_text_tokens_strip_start_tokens_prompt_and_end():
     w = _wrapper()
     assert w._text_tokens([50258, 50259, 50360, 50364, 11, 12, 13, 50257]) == [11, 12, 13]
@@ -1116,16 +2660,33 @@ def test_load_uses_eager_attention_the_dtype_and_the_cache(monkeypatch, tmp_path
     transformers.WhisperForConditionalGeneration = WhisperForConditionalGeneration
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.delitem(sys.modules, "transformers.utils", raising=False)  # the real one's
 
     w = M.Whisper.load(WHISPER, device="cuda", cache_dir=tmp_path / "hub", offline=True)
     assert seen["processor"] == {"repo": WHISPER, "cache_dir": str(tmp_path / "hub"),
                                  "local_files_only": True}
+    # by default straight onto the GPU only where transformers takes a device_map (accelerate
+    # installed); this fake transformers has no transformers.utils: onto the CPU, then .to
     assert seen["model"] == {"repo": WHISPER, "dtype": "f16", "attn_implementation": "eager",
                              "cache_dir": str(tmp_path / "hub"), "local_files_only": True}
-    assert seen["to"] == {"device": "cuda"}
+    assert seen.pop("to") == {"device": "cuda"}
     assert w._medfilt == 7  # config without median_filter_width: openai-whisper's default
+    utils = types.ModuleType("transformers.utils")
+    monkeypatch.setitem(sys.modules, "transformers.utils", utils)
+    for accelerate, on_device in ((False, False), (True, True)):
+        utils.is_accelerate_available = lambda a=accelerate: a
+        M.Whisper.load(WHISPER, device="cuda", cache_dir=tmp_path / "hub", offline=True)
+        assert ("device_map" in seen["model"]) is on_device
+        assert (seen.pop("to", None) == {"device": "cuda"}) is not on_device
+    monkeypatch.setattr(M, "LOAD_ON_DEVICE", False)  # forced off: accelerate or not
+    M.Whisper.load(WHISPER, device="cuda", cache_dir=tmp_path / "hub", offline=True)
+    assert "device_map" not in seen["model"] and seen.pop("to") == {"device": "cuda"}
+    monkeypatch.setattr(M, "LOAD_ON_DEVICE", True)  # straight onto the GPU, no .to() after
+    M.Whisper.load(WHISPER, device="cuda", cache_dir=tmp_path / "hub", offline=True)
+    assert seen["model"]["device_map"] == "cuda" and "to" not in seen
     M.Whisper.load(WHISPER, device="cpu", cache_dir=tmp_path / "hub", offline=False)
     assert seen["model"]["dtype"] == "f32" and seen["model"]["local_files_only"] is False
+    assert "device_map" not in seen["model"] and seen["to"] == {"device": "cpu"}
 
 
 # ---------------------------------------------- decoding fallback (openai-whisper)
@@ -1139,6 +2700,61 @@ def test_compression_ratio_flags_repetition():
     assert M.compression_ratio("ha " * 60) > M.WHISPER_MAX_COMPRESSION
     assert M.compression_ratio("The quick brown fox jumps over the lazy dog.") < 2.4
     assert M.compression_ratio("") == 0.0
+
+
+def _compression_ratio_before(text: str) -> float:
+    """compression_ratio before 2026-11-19 (openai-whisper's: UTF-8 bytes for every script)."""
+    import zlib
+
+    data = text.encode("utf-8")
+    return len(data) / len(zlib.compress(data)) if data else 0.0
+
+
+_TAMIL = ("இன்று காலை நான் சந்தைக்குச் சென்றேன். அங்கே பல வகையான காய்கறிகளும் பழங்களும் விற்கப்பட்டன. "
+          "என் அம்மா எனக்கு ஒரு பட்டியல் கொடுத்திருந்தார், அதில் தக்காளி, வெங்காயம், கத்தரிக்காய் இருந்தன. "
+          "கடைக்காரர் மிகவும் அன்பாகப் பேசினார், விலையும் நியாயமாக இருந்தது. "
+          "வீட்டுக்குத் திரும்பும் வழியில் மழை பெய்யத் தொடங்கியது.")
+_GEORGIAN = ("დღეს დილით ბაზარში წავედი. იქ ბევრი სხვადასხვა ხილი და ბოსტნეული იყიდებოდა. "
+             "დედამ სია მომცა, რომელშიც პომიდორი, ხახვი და ბადრიჯანი ეწერა. გამყიდველი ძალიან "
+             "თბილად მელაპარაკა და ფასიც სამართლიანი იყო. სახლში დაბრუნებისას წვიმა დაიწყო.")
+
+
+@pytest.mark.parametrize("text", [
+    "The museum opens at nine, and the guided tour starts at half past ten every Sunday.",
+    "Über die Brücke fährt jeden Morgen ein grüner Bus, der Schüler zur Schule bringt.",
+    "À côté de la gare, un café très ancien sert des crêpes et du thé à prix modéré.",
+    "今朝は駅の近くの小さな店でパンを買って、公園で友達と一緒に食べました。",
+    "今天早上我在车站附近的小店买了面包，然后和朋友在公园里一起吃了。",
+    "오늘 아침에 역 근처 작은 가게에서 빵을 사서 공원에서 친구와 함께 먹었어요.",
+    "Сегодня утром я купил хлеб в маленьком магазине у вокзала и съел его в парке.",
+    "اشتريت هذا الصباح خبزا من متجر صغير قرب المحطة وأكلته مع صديقي في الحديقة.",
+    "ha " * 60, "",
+])
+def test_compression_ratio_of_other_scripts_is_openai_whisper_s_to_the_bit(text):
+    assert M.compression_ratio(text) == _compression_ratio_before(text)
+
+
+@pytest.mark.parametrize("text", [_TAMIL, _GEORGIAN])
+def test_natural_tamil_and_georgian_are_not_taken_for_repetition(text):
+    # in UTF-8 bytes natural text read as repetition, and the same said twice as a loop
+    assert _compression_ratio_before(text) > M.WHISPER_MAX_COMPRESSION
+    twice = f"{text} {text}"
+    assert _compression_ratio_before(twice) > M.REPEAT_KEEP_MAX_COMPRESSION
+    assert M.compression_ratio(text) < 1.8  # as English
+    assert M.WHISPER_MAX_COMPRESSION < M.compression_ratio(twice) <= M.REPEAT_KEEP_MAX_COMPRESSION
+    word = text.split()[1]
+    assert M.compression_ratio(f"{word} " * 60) > 10  # a loop is still a loop
+    assert M.transcript_problem(text) is None
+    assert "repeats itself" in M.transcript_problem(f"{word} " * 60)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_compression_ratio_is_never_above_openai_whisper_s(seed):
+    rng = random.Random(seed)
+    pool = [*_TAMIL.split(), *_GEORGIAN.split(), "the", "bus", "stops", "at", "nine", "多謝", "ok", "123"]
+    for _ in range(50):
+        text = " ".join(rng.choice(pool) for _ in range(rng.randrange(1, 80)))
+        assert M.compression_ratio(text) <= _compression_ratio_before(text)
 
 
 def test_fallback_stops_at_the_first_good_temperature():
@@ -1199,6 +2815,43 @@ def test_fallback_keeps_a_sentence_said_twice_over_high_temperature_noise():
     assert not silent and best.tokens == [0]
 
 
+@pytest.mark.parametrize("loops", [(), (0.6,), (0.0, 0.2), M.WHISPER_TEMPERATURES])
+def test_fallback_lets_go_of_the_weights_of_attempts_it_cannot_keep(loops):
+    """Every attempt fails: the one kept is the one the old rule keeps (the same object, its
+    weights intact), and while the ladder runs only that rule's choice so far holds its
+    alignment weights; the other attempts' are freed (review SMW-14)."""
+    import gc
+    import weakref
+
+    temps = M.WHISPER_TEMPERATURES
+    avgs = dict(zip(temps, (-1.6, -1.2, -1.4, -0.5, -1.8, -1.2)))
+    scores: list[weakref.ref] = []
+    weights: list[weakref.ref] = []
+    alive: list[list[bool]] = []
+
+    def choice(n: int) -> int:  # the old rule over the first n attempts
+        pool = [k for k in range(n) if temps[k] not in loops] or list(range(n))
+        return max(pool, key=lambda k: avgs[temps[k]])
+
+    def attempt(t):
+        gc.collect()
+        alive.append([r() is not None for r in weights])
+        w = np.full((2, 3, 4), t)
+        s = M.WhisperScore([temps.index(t)], avgs[t], 0.01, np.ones(1), w)
+        scores.append(weakref.ref(s))
+        weights.append(weakref.ref(w))
+        return s
+
+    def text(toks):
+        return "ha " * 60 if temps[toks[0]] in loops else "lo " * 14  # all fail the 2.4 check
+
+    best, silent = M.decode_with_fallback(attempt, text)
+    assert not silent and best is scores[choice(len(temps))]()
+    assert best.weights is not None and best.weights.flat[0] == temps[choice(len(temps))]
+    for n in range(1, len(temps)):
+        assert alive[n] == [k == choice(n) for k in range(n)]
+
+
 # ------------------------------------------------ word timings (openai-whisper)
 
 
@@ -1243,6 +2896,41 @@ def test_dtw_matches_openai_whisper(shape):
     np.testing.assert_array_equal(rows, ref_rows)
     np.testing.assert_array_equal(cols, ref_cols)
     assert rows[0] == cols[0] == 0 and rows[-1] == shape[0] - 1 and cols[-1] == shape[1] - 1
+
+
+@pytest.mark.parametrize("kind", ["ties", "flat", "wide"])
+def test_dtw_breaks_ties_as_openai_whisper(kind):
+    """The anti-diagonal storage keeps dtw_cpu's tie-breaking: matrices with many equal costs (small integers, all
+    zeros) and a wide one (frames far more than tokens) give openai-whisper's path."""
+    rng = np.random.default_rng(len(kind))
+    for _ in range(20):
+        n, m = int(rng.integers(1, 15)), int(rng.integers(1, 60))
+        if kind == "ties":
+            x = rng.integers(-2, 3, (n, m)).astype(np.float64)
+        elif kind == "flat":
+            x = np.zeros((n, m))
+        else:
+            x = rng.standard_normal((n, 25 * n + 3))
+        rows, cols = M.dtw(x)
+        ref_rows, ref_cols = _reference_dtw(x)
+        np.testing.assert_array_equal(rows, ref_rows)
+        np.testing.assert_array_equal(cols, ref_cols)
+
+
+def test_median_filter_on_cuda_gives_scipys_values(monkeypatch):
+    """On a CUDA device the median filter gives scipy's values exactly (a median picks one of its window's values),
+    also across pieces; without one it is scipy's."""
+    torch = pytest.importorskip("torch")
+    x = np.random.default_rng(5).standard_normal((3, 17, 400))
+    assert np.array_equal(M.median_filter(x, 7, "cpu"), M.median_filter(x, 7))  # not CUDA: scipy
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    want = M.median_filter(x, 7)
+    assert np.array_equal(M.median_filter(x, 7, "cuda"), want)
+    monkeypatch.setattr(M, "_MEDIAN_PIECE_BYTES", 400 * 7 * 8 * 5)  # pieces of 5 rows
+    assert np.array_equal(M.median_filter(x, 7, torch.device("cuda")), want)
+    short = x[..., :4]  # 4 frames: reflected by 3, as scipy's mirror
+    assert np.array_equal(M.median_filter(short, 7, "cuda"), M.median_filter(short, 7))
 
 
 def test_median_filter_reflects_without_repeating_the_edge():
@@ -1552,3 +3240,101 @@ def test_whisper_output_loses_its_subtitle_credits(fake_whisper, on):
     assert (text == "Hello world.") is on
     assert ("watching" in text) is not on
     assert ("STT_FILLER_REMOVED" in _codes(ctx)) is on
+
+
+def test_whisper_encoding_kept_in_host_memory_serves_the_same_weights_loaded_again():
+    """Whisper.kept_encoding (the last encoding, in host memory) seeded into another model of the
+    same weights: those samples are not encoded again there, and give what was kept; other
+    samples are encoded as before; a model that keeps no encoding (DiCoW) takes no seed."""
+    torch = pytest.importorskip("torch")
+
+    class Out:  # the encoder's output container
+        def __init__(self, last_hidden_state):
+            self.last_hidden_state = last_hidden_state
+
+    encoded = []
+
+    def model():
+        w = object.__new__(M.Whisper)
+        w.model = types.SimpleNamespace(device=torch.device("cpu"))
+
+        def encode_many(clips, sr):
+            encoded.append(len(clips[0]))
+            return Out(torch.tensor(np.stack(clips)[:, None, :8] * 2, dtype=torch.float16))
+
+        w._encode_many = encode_many
+        return w
+
+    a, b = model(), model()
+    clip = np.linspace(-1, 1, 1600, dtype=np.float32)
+    first = a._encode(clip, 16000)
+    kept = a.kept_encoding()
+    assert kept[3].device.type == "cpu" and torch.equal(kept[3], first.last_hidden_state)
+    b.seed_encoding(kept)
+    again = b._encode(clip.copy(), 16000)
+    assert encoded == [1600] and type(again) is Out
+    assert torch.equal(again.last_hidden_state, first.last_hidden_state)
+    b._encode(clip[::-1].copy(), 16000)
+    assert encoded == [1600, 1600]
+    c = model()
+    c.remember_encoding = False
+    c.seed_encoding(kept)
+    assert getattr(c, "_last_encoding", None) is None
+
+
+def test_detect_languages_detects_its_clips_together_in_sdpa_and_keeps_no_encoding(monkeypatch):
+    """stt.detect_batch / stt.detect_sdpa: one encoder call and one decoder step for every clip, in sdpa when
+    detect_sdpa (the attention setting back after it), the next clips' features made while the encoder is queued,
+    and no encoding left kept (a decode of the same samples encodes them in its own kernels)."""
+    import contextlib
+
+    monkeypatch.setattr(M, "_torch", lambda: types.SimpleNamespace(inference_mode=contextlib.nullcontext))
+    w = _wrapper()
+    w.model.config._attn_implementation = "eager"
+    w._last_encoding = (np.zeros(3, np.float32), SR, "an older clip's")
+    log: list = []
+    attn = lambda: w.model.config._attn_implementation
+    monkeypatch.setattr(w, "_encode_many",
+                        lambda clips, sr: log.append(("encode", len(clips), attn())) or _Out(np.zeros((2, 1, 1))))
+    monkeypatch.setattr(w, "_features_ahead", lambda clips, sr: log.append(("ahead", len(clips))))
+    ranks = [[("en", 0.9), ("ko", 0.1)], [("ko", 0.6), ("en", 0.4)]]
+    monkeypatch.setattr(w, "_language_probs_many", lambda enc: log.append(("probs", attn())) or ranks)
+    clips = [np.zeros(SR, np.float32), np.ones(SR, np.float32)]
+    w.detect_sdpa = True
+    got = w.detect_languages(clips, SR, ahead=[np.zeros(SR // 2, np.float32)])
+    assert got == [("en", 0.9, ranks[0]), ("ko", 0.6, ranks[1])]
+    assert log == [("encode", 2, "sdpa"), ("ahead", 1), ("probs", "sdpa")]
+    assert attn() == "eager" and w.kept_encoding() is None
+    log.clear()
+    w.detect_sdpa = False
+    w.detect_languages(clips, SR)
+    assert log == [("encode", 2, "eager"), ("probs", "eager")]
+    assert (M.Whisper.detect_batch, M.Whisper.detect_sdpa) == (1, False)  # until the stage sets them at load
+
+
+class _RowLm:
+    """A decoder whose logits after <|startoftranscript|> are rows[k] for an encoder row holding k."""
+
+    device = "cpu"
+
+    def __init__(self, rows, sot, config, generation_config):
+        self.rows, self.sot, self.config, self.generation_config = rows, sot, config, generation_config
+
+    def __call__(self, encoder_outputs, decoder_input_ids, use_cache):
+        k = encoder_outputs.last_hidden_state[:, 0, 0].long()
+        assert decoder_input_ids.tolist() == [[self.sot]] * len(k) and use_cache is False
+        return types.SimpleNamespace(logits=self.rows[k])
+
+
+def test_language_probs_many_gives_each_row_what_language_probs_gives_it_alone():
+    torch = pytest.importorskip("torch")
+    w = _wrapper()
+    rows = torch.randn(3, 1, 51866, generator=torch.Generator().manual_seed(0))
+    w.model = _RowLm(rows, w._sot, w.model.config, w.model.generation_config)
+    hidden = torch.arange(3.0).view(3, 1, 1)
+    many = w._language_probs_many(_Out(hidden))
+    alone = [w._language_probs(_Out(hidden[i:i + 1])) for i in range(3)]
+    assert [[c for c, _p in r] for r in many] == [[c for c, _p in r] for r in alone]
+    for got, want in zip(many, alone):
+        assert [p for _c, p in got] == pytest.approx([p for _c, p in want], rel=1e-6)
+    assert all(abs(sum(p for _c, p in r) - 1.0) < 1e-5 for r in many)

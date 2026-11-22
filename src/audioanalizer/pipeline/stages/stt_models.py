@@ -35,9 +35,14 @@ Model facts (checked 2026-11-09):
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
+import functools
 import itertools
 import re
 import string
+import threading
+import weakref
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -45,6 +50,7 @@ from pathlib import Path
 
 import numpy as np
 
+from audioanalizer import _cudagraph, _qwen_cu, _tokjson
 from audioanalizer.pipeline.base import SttWord
 
 GRANITE_SPEECH_LANGUAGES = frozenset({"en", "fr", "de", "es", "pt", "ja"})
@@ -98,6 +104,64 @@ def _pretrained_kwargs(cache_dir: Path, offline: bool) -> dict[str, object]:
     return {"cache_dir": str(cache_dir), "local_files_only": offline}
 
 
+# Whisper.load's processors by (repo, cache dir, offline) for one STT stage (review LDI-10): a
+# file whose first route is another model loads Whisper twice, for the detection and for its
+# own route after the other model, and the processor (tokenizer files parsed, the feature
+# extractor) is the same both times; nothing changes it after the load. The STT stage lets
+# them go at its end (forget_processors).
+_PROCESSORS: dict = {}
+
+
+def forget_processors() -> None:
+    """Let the processors Whisper.load kept go."""
+    _PROCESSORS.clear()
+
+
+# True: from_pretrained straight onto the GPU (a device_map) instead of onto the CPU and then
+# .to(), each weight going from the file to the card once; False: onto the CPU first; None:
+# straight onto the GPU when transformers takes a device_map, which it does only with
+# accelerate installed (opt-load-bench, 2026-11-16 23:35: every device_map load raised
+# ValueError without it).
+LOAD_ON_DEVICE: bool | None = None
+
+
+def _load_on_device(device: str) -> bool:
+    if not str(device).startswith("cuda"):
+        return False
+    if LOAD_ON_DEVICE is not None:
+        return LOAD_ON_DEVICE
+    try:
+        from transformers.utils import is_accelerate_available
+    except ImportError:
+        return False
+    return bool(is_accelerate_available())
+
+
+# Whisper's model module, imported by import_whisper (stt.Stt.prefetch's thread) or Whisper.load
+WHISPER_MODULE = "transformers.models.whisper.modeling_whisper"
+
+
+def import_whisper() -> None:
+    """Import what Whisper.load imports: transformers and its Whisper classes."""
+    from transformers import WhisperForConditionalGeneration, WhisperProcessor  # noqa: F401
+
+
+def _from_pretrained(cls, repo: str, device: str, **kw):
+    """`cls.from_pretrained(repo, **kw)` on `device` (see LOAD_ON_DEVICE); straight onto a
+    CUDA device its weights are read by audioanalizer._fastload (the same bytes through
+    pinned buffers, not through fresh pageable memory per weight). Its construction holds
+    audioanalizer._dtypelock's lock (torch's default dtype is one for the whole process)."""
+    from audioanalizer import _dtypelock
+
+    _dtypelock.install()
+    if _load_on_device(device):
+        from audioanalizer import _fastload
+
+        with _fastload.engaged(device):
+            return cls.from_pretrained(repo, device_map=device, **kw)
+    return cls.from_pretrained(repo, **kw).to(device)
+
+
 def _avg_logprob(model, out, n_new: int) -> float | None:
     """Mean log-probability of the generated tokens (None when scores are unavailable)."""
     try:
@@ -109,8 +173,874 @@ def _avg_logprob(model, out, n_new: int) -> float | None:
         return None
 
 
-class GraniteSpeech:
+class _StepLogprobs:
+    """A logits processor recording, per generation step and row, the largest log-probability
+    of the scores it is given. Generate runs it after its own processors, so it sees the
+    scores greedy search takes the largest of: the value is the log-probability of the token
+    taken, what ``compute_transition_scores(normalize_logits=True)`` gathers from stored
+    scores, without storing a vocabulary-sized row per step."""
+
+    def __init__(self) -> None:
+        self.steps: list = []
+        self._table: np.ndarray | None = None
+
+    def __call__(self, input_ids, scores):
+        torch = _torch()
+        self.steps.append(torch.log_softmax(scores.float(), dim=-1).amax(dim=-1))
+        self._table = None
+        return scores
+
+    def mean(self, row: int, n: int) -> float | None:
+        """Mean over the first `n` steps of `row` (non-finite steps left out), as
+        ``_avg_logprob`` takes it; None without steps."""
+        if not self.steps:
+            return None
+        if self._table is None:
+            self._table = _torch().stack(self.steps).cpu().numpy()  # [steps, rows]
+        vals = self._table[:n, row]
+        vals = vals[np.isfinite(vals)]
+        return float(vals.mean()) if vals.size else None
+
+
+class _FloorScores:
+    """The logits processor of a _SampleFloor: the log-softmax of the scores generate samples
+    from (it runs after generate's own processors), times the temperature, kept for the
+    criterion; the scores pass unchanged."""
+
+    def __init__(self, floor) -> None:
+        self.floor = floor
+
+    def __call__(self, input_ids, scores):
+        self.floor.prev = _torch().log_softmax(scores.float() * self.floor.temperature, dim=-1)
+        return scores
+
+
+@functools.lru_cache(maxsize=1)
+def _sample_floor_class():
+    """_SampleFloor, a transformers StoppingCriteria (imported when first needed)."""
+    from transformers import StoppingCriteria
+
+    class _SampleFloor(StoppingCriteria):
+        """One sampling decode's running sum of its tokens' log-probabilities, and its stop
+        below `floor` (Whisper._finish under stt.alt_sample_floor). ``processor`` keeps the
+        log-softmax of the scores each token is sampled from times the temperature: the
+        model's logits with the suppressed tokens left out, so each value is at least the
+        full-vocabulary log-probability the scoring pass takes. The criterion adds the token
+        just sampled, up to the first special token (where the text ends: _text_tokens) and
+        for at most `room` tokens (what the scoring pass takes), and ends a row once its sum
+        is below `floor`. No score or token changes; the sums stay on the device until
+        ``stopped`` reads them, once."""
+
+        def __init__(self, floor: float, temperature: float, eot: int, room: int) -> None:
+            self.floor, self.temperature = float(floor), float(temperature)
+            self.eot, self.room = int(eot), int(room)
+            self.prev = self.total = self.open = self.count = None
+            self.processor = _FloorScores(self)
+
+        def __call__(self, input_ids, scores, **kwargs):
+            torch = _torch()
+            if self.prev is None:  # nothing sampled from a kept row yet
+                return torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
+            tok = input_ids[:, -1]
+            lp = self.prev.gather(-1, tok[:, None])[:, 0]
+            if self.total is None:
+                self.total = torch.zeros_like(lp)
+                self.open = torch.ones_like(tok, dtype=torch.bool)
+                self.count = torch.zeros_like(tok)
+            self.open &= tok < self.eot
+            self.count += self.open.long()
+            self.open &= self.count <= self.room
+            self.total += torch.where(self.open, lp, torch.zeros_like(lp))
+            return self.total < self.floor
+
+        def stopped(self) -> bool:
+            return self.total is not None and bool((self.total < self.floor).any())
+
+    return _SampleFloor
+
+
+class _LaggedStop:
+    """transformers' beam search reads its stop condition back from the device after every
+    step (``this_peer_finished = not self._beam_search_has_unfinished_sequences(...)``), so the
+    GPU waits while Python prepares each next step (2026-11-19, opt-stt-phases-long-n34: a
+    beam decode to the token limit about 20 ms a step). Within ``active(model)`` the condition
+    is read one step late: each step's flag is copied to pinned host memory without waiting,
+    and the step after reads it, while its own work is queued. A decode then ends one step
+    after it would have; that step changes no output: once a batch item can no longer improve
+    (or every beam is done under early_stopping), _update_finished_beams gives every candidate
+    -1e9, so its finished rows stay; when every running beam has hit a stopping criterion,
+    those beams carry -1e9 into the extra step, so nothing from it can rank above a real
+    finished sequence; generate returns only the top finished rows, and its length is theirs
+    (with output_scores, which no decode here asks for, ``scores`` holds the late step's too).
+    Batched decodes already take such steps for the items that ended first. The step that
+    would reach the length of generate's buffers (max_length) is never taken: a step whose
+    length is one short of it reads its condition at once, as before, and so does any step
+    whose length did not reach the wrapper. A stop read late is still the first: the loop
+    ends at the first false flag it reads, which is the first false one generate computed."""
+
+    def __init__(self, torch) -> None:
+        self.flags = torch.ones(2, dtype=torch.bool, pin_memory=True)
+        self.events = (torch.cuda.Event(), torch.cuda.Event())
+        self._reset()
+
+    def _reset(self) -> None:
+        self.calls = 0
+        self.pending: int | None = None
+        self.length = self.limit = None
+
+    @contextlib.contextmanager
+    def active(self, model):
+        names = ("_check_early_stop_heuristic", "_beam_search_has_unfinished_sequences")
+        before = {n: model.__dict__[n] for n in names if n in model.__dict__}
+        heuristic = model._check_early_stop_heuristic
+        unfinished = model._beam_search_has_unfinished_sequences
+        self._reset()
+
+        def check_heuristic(*args, **kwargs):  # called with each step's new length
+            self.length, self.limit = kwargs.get("cur_len"), kwargs.get("max_length")
+            return heuristic(*args, **kwargs)
+
+        def has_unfinished(*args, **kwargs):
+            return self._read(unfinished(*args, **kwargs))
+
+        model._check_early_stop_heuristic = check_heuristic
+        model._beam_search_has_unfinished_sequences = has_unfinished
+        try:
+            yield
+        finally:
+            for n in names:
+                if n in before:
+                    setattr(model, n, before[n])
+                else:
+                    model.__dict__.pop(n, None)
+            self._reset()
+
+    def _previous(self) -> bool:
+        if self.pending is None:
+            return True
+        self.events[self.pending].synchronize()
+        ok = bool(self.flags[self.pending])
+        self.pending = None
+        return ok
+
+    def _read(self, flag) -> bool:
+        length, limit = self.length, self.limit
+        self.length = None  # every step sets it again
+        if (type(length) is not int or type(limit) is not int or length + 1 >= limit
+                or getattr(flag, "device", None) is None or flag.device.type != "cuda"
+                or flag.numel() != 1):
+            return self._previous() and bool(flag)  # at once
+        slot = self.calls % 2
+        self.calls += 1
+        self.flags[slot : slot + 1].copy_(flag.reshape(1), non_blocking=True)
+        self.events[slot].record()
+        ok = self._previous()  # the other slot: the step before's flag
+        self.pending = slot
+        return ok
+
+
+# stt.loop_stop: a Whisper decode of a clip ends once every hypothesis it runs has looped.
+# A loop compresses to 10 and more (REPEAT_KEEP_MAX_COMPRESSION: three sayings of a sentence
+# are about 3.2-3.6); checked every LOOP_STOP_EVERY tokens from LOOP_STOP_MIN_TOKENS on, so
+# a decode of fewer tokens is never read, and one to the 444-token limit about 22 times.
+LOOP_STOP_RATIO = 4.0
+LOOP_STOP_MIN_TOKENS = 96
+LOOP_STOP_EVERY = 16
+
+
+class _LoopCut(list):
+    """The text tokens of a decode stt.loop_stop ended as a loop (``_LoopStop``)."""
+
+
+@functools.lru_cache(maxsize=1)
+def _loop_stop_class():
+    """_LoopStop, a transformers StoppingCriteria (imported when first needed)."""
+    from transformers import StoppingCriteria
+
+    class _LoopStop(StoppingCriteria):
+        """stt.loop_stop for the decode of `items` clips at once (each its own beam search or
+        sampled row; generate passes each clip's candidates of a step together, best first):
+        beam search (`keep` = num_beams: the 2 x num_beams candidates of each clip, the first
+        `keep` those an <|endoftext|> would finish) or sampling and greedy decoding (`keep` =
+        1, one row a clip). Every LOOP_STOP_EVERY generated tokens from LOOP_STOP_MIN_TOKENS
+        on, the candidates of each clip none of whose top candidates has ended so far
+        (``ended``, kept on the device between reads) are read (``text_of``: a row's ids ->
+        its text); when every one compresses past LOOP_STOP_RATIO the criterion holds for
+        that clip's rows from then on. For beam search the clip's best candidates of that
+        step are then its finished hypotheses and its running ones fall a billion below
+        them, so nothing after changes its result and generate ends once no clip runs on
+        (with one clip: no valid continuation); a sampled or greedy row is done. ``fired``:
+        each clip's generated tokens at that point, else None (``fired_at``: the first's).
+        No score or token of a clip changes before it, nor any of a clip it does not hold for.
+        `past_ended` (beam search only; stt.loop_stop_ended): a clip one of whose top candidates
+        ended earlier is read as well; ``unsure`` marks the clips it then held for, whose best
+        hypothesis may be that ended one rather than the loop (``Whisper._generate_many``).
+        """
+
+        def __init__(self, text_of, eot: int, keep: int, items: int = 1, *,
+                     past_ended: bool = False) -> None:
+            self.text_of, self.eot, self.keep, self.items = text_of, int(eot), int(keep), int(items)
+            self.past_ended = bool(past_ended) and self.keep > 1
+            self.start: int | None = None
+            self.ended = None
+            self.fired: list[int | None] = [None] * self.items
+            self.unsure: list[bool] = [False] * self.items
+            self._out = None  # the rows it holds for, on the device
+
+        @property
+        def fired_at(self) -> int | None:
+            return self.fired[0]
+
+        def looped(self, rows: list[list[int]]) -> bool:
+            return all(compression_ratio(self.text_of(r)) > LOOP_STOP_RATIO for r in rows)
+
+        def __call__(self, input_ids, scores, **kwargs):
+            torch = _torch()
+            n_rows, length = input_ids.shape
+            group = n_rows // self.items
+            if self.start is None:  # the decoder prompt, and the token just chosen
+                self.start = length - 1
+            if self._out is None or self._out.shape[0] != n_rows:
+                self._out = torch.zeros(n_rows, dtype=torch.bool, device=input_ids.device)
+            if all(f is not None for f in self.fired):
+                return self._out
+            hit = (input_ids.view(self.items, group, length)[:, : self.keep, -1] == self.eot).any(dim=1)
+            self.ended = hit if self.ended is None else self.ended | hit
+            n = length - self.start
+            if n >= LOOP_STOP_MIN_TOKENS and n % LOOP_STOP_EVERY == 0:
+                ended = self.ended.tolist()
+                open_ = [i for i in range(self.items)
+                         if self.fired[i] is None and (self.past_ended or not ended[i])]
+                new = [i for i in open_
+                       if self.looped(input_ids[i * group:(i + 1) * group].tolist())]
+                if new:
+                    out = self._out.clone()  # a new tensor: generate may keep the last one
+                    for i in new:
+                        self.fired[i], self.unsure[i] = n, bool(ended[i])
+                        out[i * group:(i + 1) * group] = True
+                    self._out = out
+            return self._out
+
+    return _LoopStop
+
+
+# Cached but unused CUDA memory past which a batched decode gives it back. Batches of other
+# lengths fragment the cache; on Windows a reserve past the card's memory spills into shared
+# (host) memory and every later step runs slower instead of failing (FLEURS ko at B=4 and 8:
+# 6 GB spilled with 5.4 GB allocated at most).
+_CUDA_CACHE_SLACK = 512 * 2**20
+
+
+def _trim_cuda_cache(torch) -> None:
+    """Free the CUDA cache when it holds more than _CUDA_CACHE_SLACK beyond what is allocated
+    (no effect on any result: only memory nothing uses goes)."""
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None or not cuda.is_available():
+        return
+    if cuda.memory_reserved() - cuda.memory_allocated() > _CUDA_CACHE_SLACK:
+        cuda.empty_cache()
+
+
+_SUPPRESS_PATCHED: list = []  # the processor classes whose __call__ _cache_suppress_masks replaced
+# (vocabulary size, device, stream, token tuple) -> the mask, across generate calls (review
+# SMW-09); a few at most, emptied when the STT lets a model go (forget_suppress_masks)
+_SUPPRESS_MASKS: dict = {}
+_SUPPRESS_MASKS_MAX = 8
+
+
+def forget_suppress_masks() -> None:
+    """Let the suppress-token masks kept across generate calls go (their CUDA memory)."""
+    _SUPPRESS_MASKS.clear()
+
+
+def _token_tuple(tokens) -> tuple[int, ...] | None:
+    """A processor's tokens as given, when they are a list of ints (no device read)."""
+    if isinstance(tokens, list | tuple) and all(type(t) is int for t in tokens):
+        return tuple(tokens)
+    return None
+
+
+def _cache_suppress_masks() -> None:
+    """Whisper's suppress-token masks made once per generate call instead of at every step
+    (2026-11-16). transformers' SuppressTokensLogitsProcessor builds its vocabulary mask with
+    torch.isin at each step; with Whisper's ~90 suppressed tokens isin takes its sort path on
+    CUDA: 2.1 ms and 3 synchronizations a step (opt-isin-bench) against 0.05 ms for a mask
+    made once (the scores the same, bit for bit). SuppressTokensAtBeginLogitsProcessor builds
+    its mask at every step too and uses it only at the begin index. A processor is made per
+    generate call, so its mask is cached on the instance (vocabulary size and device checked
+    at every step). The patch applies only to the transformers whose processors have the
+    attributes it reads; otherwise generate keeps its own. Across generate calls (review
+    SMW-09): a processor given its tokens as a list of ints takes the mask made for the same
+    tokens, vocabulary size, device and CUDA stream by an earlier one (_SUPPRESS_MASKS; the
+    same stream, so the mask is made before it is read)."""
+    if _SUPPRESS_PATCHED:
+        return
+    try:
+        torch = _torch()
+        from transformers.generation import logits_process as lp
+    except ImportError:  # a wrapper over a stand-in model (tests without torch)
+        return
+
+    sup = getattr(lp, "SuppressTokensLogitsProcessor", None)
+    begin = getattr(lp, "SuppressTokensAtBeginLogitsProcessor", None)
+    if sup is None or begin is None:
+        return
+
+    def mask(proc, scores, tokens):
+        key = (scores.shape[-1], scores.device)
+        got = proc.__dict__.get("_aa_suppress_mask")
+        if got is None or got[0] != key:
+            listed, shared, made = proc.__dict__.get("_aa_tokens"), None, None
+            if listed is not None:
+                dev = scores.device
+                stream = torch.cuda.current_stream(dev).cuda_stream if dev.type == "cuda" else 0
+                shared = (*key, stream, listed)
+                made = _SUPPRESS_MASKS.get(shared)
+            if made is None:
+                vocab = torch.arange(scores.shape[-1], device=scores.device)
+                made = torch.isin(vocab, tokens.to(scores.device))
+                if shared is not None:
+                    while len(_SUPPRESS_MASKS) >= _SUPPRESS_MASKS_MAX:
+                        _SUPPRESS_MASKS.pop(next(iter(_SUPPRESS_MASKS)))
+                    _SUPPRESS_MASKS[shared] = made
+            got = (key, made)
+            proc._aa_suppress_mask = got
+        return got[1]
+
+    sup_init, begin_init = sup.__init__, begin.__init__
+
+    def sup_init_listed(self, *args, **kwargs):
+        sup_init(self, *args, **kwargs)
+        self._aa_tokens = _token_tuple(args[0] if args else kwargs.get("suppress_tokens"))
+
+    def begin_init_listed(self, *args, **kwargs):
+        begin_init(self, *args, **kwargs)
+        self._aa_tokens = _token_tuple(args[0] if args else kwargs.get("begin_suppress_tokens"))
+
+    def sup_call(self, input_ids, scores):
+        return torch.where(mask(self, scores, self.suppress_tokens), -float("inf"), scores)
+
+    def begin_call(self, input_ids, scores):
+        if input_ids.shape[-1] != self.begin_index:
+            return scores
+        return torch.where(mask(self, scores, self.begin_suppress_tokens), -float("inf"), scores)
+
+    probe_s, probe_b = sup([1]), begin([1], 1)
+    if not (hasattr(probe_s, "suppress_tokens") and hasattr(probe_b, "begin_suppress_tokens")
+            and hasattr(probe_b, "begin_index")):
+        return
+    sup.__call__, begin.__call__ = sup_call, begin_call
+    sup.__init__, begin.__init__ = sup_init_listed, begin_init_listed
+    _SUPPRESS_PATCHED.extend([sup, begin])
+
+
+_TIMESTAMPS_PATCHED: list = []  # (WhisperTimeStampLogitsProcessor, its own __call__) once patched
+
+
+def _vector_timestamps() -> None:
+    """Whisper's timestamp rules (transformers' WhisperTimeStampLogitsProcessor) on the device,
+    for the whole batch at once (2026-11-19). transformers reads every row's tokens back to the
+    host at each step (``input_ids.tolist()``: a synchronization), walks them in Python and masks
+    row by row, a kernel launch a row; DiCoW decodes its timestamped windows at 8 windows x 5
+    beams. ``_timestamp_rules`` sets the same positions to -inf from the tokens on the device, so
+    the scores are the same bit for bit (tests compare both on random batches). A processor
+    whose ids are not plain ints, or a transformers without these attributes, keeps
+    transformers' own call."""
+    if _TIMESTAMPS_PATCHED:
+        return
+    try:
+        torch = _torch()
+        from transformers.generation import logits_process as lp
+    except ImportError:  # a wrapper over a stand-in model (tests without torch)
+        return
+    cls = getattr(lp, "WhisperTimeStampLogitsProcessor", None)
+    if cls is None:
+        return
+    plain = cls.__call__
+    names = ("timestamp_begin", "eos_token_id", "no_timestamps_token_id", "begin_index")
+
+    def call(self, input_ids, scores):
+        ids = [getattr(self, n, None) for n in names]
+        cap = getattr(self, "max_initial_timestamp_index", None)
+        if (not all(type(v) is int for v in ids) or not (cap is None or type(cap) is int)
+                or not hasattr(self, "_detect_timestamp_from_logprob")
+                or input_ids.dim() != 2 or scores.dim() != 2):
+            return plain(self, input_ids, scores)
+        return _timestamp_rules(torch, self, input_ids, scores, *ids)
+
+    cls.__call__ = call
+    _TIMESTAMPS_PATCHED.append((cls, plain))
+
+
+def _timestamp_rules(torch, proc, input_ids, scores, tb: int, eos: int, notimestamps: int,
+                     begin: int):
+    """transformers' WhisperTimeStampLogitsProcessor.__call__ without the host: the same -inf
+    positions for every row. After the begin index a timestamp just written after text (the
+    first of a pair) forbids text up to the end token, one written after a timestamp forbids
+    timestamps; a row's timestamps below its latest (below it plus one, but for the first of a
+    pair) are forbidden; at the begin index text is, and timestamps past the initial cap; then,
+    on those scores, text is forbidden where the timestamps' total log-probability beats the
+    best text token's."""
+    neg = -float("inf")
+    out = scores.clone()
+    out[:, notimestamps] = neg
+    seq = input_ids[:, begin:]
+    n = int(seq.shape[1])
+    vocab = torch.arange(out.shape[-1], device=out.device)
+    if n:
+        stamp = seq >= tb
+        last = stamp[:, -1]
+        before = stamp[:, -2] if n >= 2 else torch.ones_like(last)
+        opens = last & ~before  # a timestamp after text: the first of a pair
+        out.masked_fill_(((last & before)[:, None] & (vocab >= tb)[None, :])
+                         | (opens[:, None] & (vocab < eos)[None, :]), neg)
+        at = torch.where(stamp, torch.arange(n, device=seq.device), -1).amax(dim=1)
+        latest = seq.gather(1, at.clamp(min=0)[:, None])[:, 0]
+        lowest = torch.where(at >= 0, latest + (~opens).long(), tb)
+    else:
+        lowest = torch.full((out.shape[0],), tb, dtype=torch.long, device=out.device)
+    out.masked_fill_((vocab >= tb)[None, :] & (vocab[None, :] < lowest[:, None].to(vocab.device)),
+                     neg)
+    if input_ids.shape[1] == begin:
+        out[:, :tb] = neg
+        cap = proc.max_initial_timestamp_index
+        if cap is not None:
+            out[:, tb + cap + 1:] = neg
+    if proc._detect_timestamp_from_logprob:
+        logprobs = torch.nn.functional.log_softmax(out.float(), dim=-1)
+        stamps = logprobs[:, tb:].logsumexp(dim=-1)
+        text = logprobs[:, :tb].max(dim=-1).values
+        out[:, :tb].masked_fill_((stamps > text).unsqueeze(-1), neg)
+    return out
+
+
+# The one graph pool per device, shared with ecapa's language-ID graphs (see _cudagraph).
+_graph_pool = _cudagraph.graph_pool
+
+
+def _processors(items: list):
+    from transformers import LogitsProcessorList
+
+    return LogitsProcessorList(items)
+
+
+def _eos_ids(model, tok) -> set[int]:
+    """The token ids that end a generation (the generation config's, else the tokenizer's)."""
+    ids = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+    if ids is None:
+        ids = tok.eos_token_id
+    ids = ids if isinstance(ids, list | tuple) else [ids]
+    return {int(i) for i in ids if i is not None}
+
+
+def _pad_batch(torch, items: list, how: dict[str, tuple[str, float]]) -> dict:
+    """One batch from single-row processor outputs: each key's rows padded along their last
+    axis to the longest, on the side and with the value `how` gives for that key. A key
+    `how` does not name is refused (its padding is unknown), so the caller decodes one by
+    one instead."""
+    keys = set(items[0].keys())
+    if any(set(it.keys()) != keys for it in items):
+        raise ValueError("processor outputs with different keys")
+    unknown = keys - how.keys()
+    if unknown:
+        raise ValueError(f"cannot pad processor outputs {sorted(unknown)}")
+    batch = {}
+    for key in items[0]:
+        side, value = how[key]
+        rows = [it[key] for it in items]
+        n = max(r.shape[-1] for r in rows)
+        padded = []
+        for r in rows:
+            fill = r.new_full((*r.shape[:-1], n - r.shape[-1]), value)
+            padded.append(torch.cat([fill, r] if side == "left" else [r, fill], dim=-1))
+        batch[key] = torch.cat(padded, dim=0)
+    return batch
+
+
+def _prompt_mask(torch, inputs):
+    """The prompt's 2-D attention mask (all ones when the processor gives none)."""
+    mask = inputs.get("attention_mask")
+    if mask is None:
+        ids = inputs["input_ids"]
+        mask = torch.ones(ids.shape, dtype=torch.long, device=ids.device)
+    return mask
+
+
+class _GraphStep:
+    """One captured decoding step of a language model over a static key/value cache, for
+    `rows` rows and `length` cache positions (see ``_GraphGreedy``). Its buffers keep their
+    addresses: ``load`` fills them for a decode, each ``graph.replay()`` runs one step."""
+
+    def __init__(self, torch, lm, head, *, rows: int, length: int, eos: list[int], pad_id: int,
+                 remap: tuple[int, int] | None):
+        from transformers import StaticCache
+
+        dev = head.weight.device
+        self.rows, self.length = rows, length
+        self.cache = StaticCache(config=lm.config, max_cache_len=length)
+        self.tok = torch.full((rows, 1), pad_id, dtype=torch.long, device=dev)
+        self.pos = torch.zeros((rows, 1), dtype=torch.long, device=dev)
+        self.mask = torch.zeros((rows, 1, 1, length), dtype=torch.bool, device=dev)
+        self.wpos = torch.zeros(1, dtype=torch.long, device=dev)
+        self.live = torch.ones(rows, dtype=torch.bool, device=dev)
+        self.eos = torch.tensor(eos, dtype=torch.long, device=dev)
+        self.nxt = torch.zeros(rows, dtype=torch.long, device=dev)
+        self.lp = torch.zeros(rows, dtype=torch.float32, device=dev)
+
+        def step():
+            ids = self.tok
+            if remap is not None:
+                ids = torch.where(ids == remap[0], remap[1], ids)
+            self.mask.index_fill_(3, self.wpos, True)
+            hidden = lm(input_ids=ids, attention_mask=self.mask, position_ids=self.pos,
+                        past_key_values=self.cache, use_cache=True).last_hidden_state
+            logits = head(hidden[:, -1:, :])[:, -1, :].float()
+            # as generate's greedy step: argmax of the float32 scores, the pad token for a row
+            # already finished, a row finished by an end token
+            nxt = torch.where(self.live, logits.argmax(-1), pad_id)
+            self.lp.copy_(torch.log_softmax(logits, dim=-1).amax(dim=-1))
+            self.live.logical_and_(~(nxt[:, None] == self.eos[None, :]).any(-1))
+            self.nxt.copy_(nxt)
+            self.tok.copy_(nxt[:, None])
+            self.pos.add_(1)
+            self.wpos.add_(1)
+
+        # warm-up on a side stream (allocations, kernel selection), then the capture; the
+        # warm-up's writes are overwritten by every load
+        side = torch.cuda.Stream(device=dev)
+        side.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                step()
+        torch.cuda.current_stream(dev).wait_stream(side)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, pool=_graph_pool(torch, dev)):
+            step()
+
+    def load(self, torch, prefill, mask, first, n: int) -> None:
+        """The prompt's cache (`prefill`, a DynamicCache of `n` positions), its 2-D attention
+        mask and the first generated token, for the first `len(first)` rows; any further rows
+        repeat the last one (their results are not read)."""
+        b = first.shape[0]
+        idx = torch.tensor(list(range(b)) + [b - 1] * (self.rows - b), device=first.device)
+        for mine, theirs in zip(self.cache.layers, prefill.layers, strict=True):
+            mine.keys[:, :, :n].copy_(theirs.keys[idx])
+            mine.values[:, :, :n].copy_(theirs.values[idx])
+            mine.cumulative_length.fill_(n)
+        m = mask[idx].to(torch.bool)
+        self.mask.zero_()
+        self.mask[:, 0, 0, :n] = m
+        self.pos.copy_(m.long().sum(-1, keepdim=True))  # generate: the last position + 1
+        self.wpos.fill_(n)
+        f = first[idx]
+        self.live.copy_(~(f[:, None] == self.eos[None, :]).any(-1))
+        self.tok.copy_(f[:, None])
+
+    def begin_rows(self, n: int) -> None:
+        """Before ``load_row``: nothing attended yet; the steps write after `n` prompt slots."""
+        self.mask.zero_()
+        self.wpos.fill_(n)
+
+    def load_row(self, j: int, prefill, mask, first, n: int) -> None:
+        """Row `j`: one prompt prefilled alone (`prefill`, a DynamicCache of one row; `mask`
+        its 2-D attention mask [1, n_j]), right-aligned in the first `n` slots, and its first
+        generated token (`first`, [1]). Its positions go on from the prompt's last + 1, as in
+        ``load`` of the prompt alone."""
+        n_j = int(mask.shape[-1])
+        for mine, theirs in zip(self.cache.layers, prefill.layers, strict=True):
+            mine.keys[j, :, n - n_j:n].copy_(theirs.keys[0])
+            mine.values[j, :, n - n_j:n].copy_(theirs.values[0])
+            mine.cumulative_length.fill_(n)
+        m = mask[0].to(self.mask.dtype)
+        self.mask[j, 0, 0, n - n_j:n] = m
+        self.pos[j].copy_(m.long().sum(-1, keepdim=True))
+        self.live[j:j + 1].copy_(~(first[:, None] == self.eos[None, :]).any(-1))
+        self.tok[j].copy_(first)
+
+    def fill_spare(self, b: int, n: int) -> None:
+        """Rows `b`.. (unused) as copies of row b - 1 (their results are not read)."""
+        if b >= self.rows:
+            return
+        last = slice(b - 1, b)
+        for layer in self.cache.layers:
+            for full in (layer.keys, layer.values):
+                full[b:, :, :n].copy_(full[last, :, :n].expand_as(full[b:, :, :n]))
+        for buf in (self.mask, self.pos, self.live, self.tok):
+            buf[b:].copy_(buf[last].expand_as(buf[b:]))
+
+
+class _GraphGreedy:
+    """Greedy decoding of a speech LLM (Granite Speech, Qwen3-ASR) with every step after the
+    first replayed from a CUDA graph (2026-11-16 speed work). At batch 1 their language models
+    took 60-70 ms a token on the i7-10750H, nearly all of it Python and kernel launches for
+    28-40 layers; a replayed step costs only its GPU work.
+
+    The prompt goes through the model's own generate for one token: the same prefill, first
+    token and first log-probability as generate. Its key/value cache is copied into a static
+    cache, and each later step is one replay of a captured step of the language model: the
+    token embedded (``remap``: an id the model's own forward maps to another first, Granite's
+    audio placeholder to 0), attention over the static cache under a mask holding the prompt's
+    padding and the steps so far, the next token as generate takes it and its log-probability
+    as ``_StepLogprobs`` takes it. A row ends at its first end token, as generate cuts it.
+
+    The step attends over the whole static cache with the unused part masked out, where
+    generate attends over the tokens so far: the same up to the rounding of the attention
+    kernel. One step is kept per batch size in use (batch 1 and one batched size; a smaller
+    batch runs in a larger step's spare rows), its cache rounded up to ``ALIGN`` positions
+    and grown when a decode needs more. A batched step's cache holds at most ``ROW_BUDGET``
+    bytes past one row's: ``decode_rows`` decodes no more prompts together than that allows,
+    and a step captured anew has no more rows than it allows (a smaller batch keeps its own
+    rows)."""
+
+    # opt-llm-align (2026-11-17): 64 in place of 256 gave the same tokens and log-probabilities bit for bit
+    # (Granite and Qwen3-ASR, 1 to 4 rows, 14 chunks of EN2002a) and as fast, with 15-56 MB less cache
+    ALIGN = 64
+    # opt-llm-mem-r2 (2026-11-17): Granite at 4 rows x 1024 positions held 336 MB of cache
+    # against one row's 82 MB, past the +5 % CUDA rule on items peaking in the Granite phase
+    ROW_BUDGET = 160 * 2**20
+
+    def _position_bytes(self) -> int | None:
+        """Bytes of one row's cache position (keys and values of every layer); None when the
+        language model gives no config to tell (no row limit then)."""
+        try:
+            cfg = self.lm.config
+            heads = int(cfg.num_attention_heads)
+            kv = int(getattr(cfg, "num_key_value_heads", None) or heads)
+            dim = int(getattr(cfg, "head_dim", None) or cfg.hidden_size // heads)
+            size = next(self.lm.parameters()).element_size()
+            return int(cfg.num_hidden_layers) * 2 * kv * dim * size
+        except (AttributeError, StopIteration, TypeError):
+            return None
+
+    def _row_cap(self, length: int) -> int:
+        """The most rows a step of `length` positions may have under ROW_BUDGET."""
+        per = self._position_bytes()
+        if not per:
+            return 1 << 30
+        return 1 + self.ROW_BUDGET // (length * per)
+
+    def _aligned(self, need: int) -> int:
+        return -(-need // self.ALIGN) * self.ALIGN
+
+    def next_group(self, lengths: list[int], max_new_tokens: int) -> int:
+        """How many of the next prompts (their lengths, in order; at least one) ``decode_rows``
+        decodes together: the most that a captured batched step takes as it is, or that a
+        step captured for them may hold under ROW_BUDGET (its cache as long as the longest
+        step it frees)."""
+        longest = max((s.length for s in self.steps.values()), default=0)
+        r, n = 1, lengths[0]
+        while r < len(lengths):
+            n2 = max(n, lengths[r])
+            need = self._aligned(n2 + max_new_tokens)
+            kept = any(rows > r and s.length >= need for rows, s in self.steps.items())
+            if not kept and r + 1 > self._row_cap(max(need, longest)):
+                break
+            r, n = r + 1, n2
+        return r
+
+    def __init__(self, model, *, eos: set[int], pad_id: int, remap: tuple[int, int] | None):
+        self.lm, self.head = model.model.language_model, model.lm_head
+        self.eos, self.pad_id, self.remap = sorted(eos), int(pad_id), remap
+        self.steps: dict[int, _GraphStep] = {}
+
+    @staticmethod
+    def usable(model) -> bool:
+        """CUDA, the sdpa attention (the step's boolean mask is an sdpa mask), no adapters."""
+        try:
+            lm = model.model.language_model
+            return (model.lm_head.weight.is_cuda
+                    and getattr(lm.config, "_attn_implementation", None) == "sdpa"
+                    and not getattr(model, "_hf_peft_config_loaded", False))
+        except Exception:  # noqa: BLE001 - a model without these parts decodes through generate
+            return False
+
+    def _step(self, torch, b: int, need: int) -> _GraphStep:
+        length = self._aligned(need)
+        batched = [r for r in self.steps if r > 1]
+        if b == 1 and not batched:
+            rows = 1
+        else:  # a batched step also takes smaller batches and single prompts, in its spare rows
+            rows = min((r for r in batched if r >= b), default=b)
+        old = self.steps.get(rows)
+        if old is not None and old.length >= length:
+            return old
+        old = None
+        # freed before the new one is captured (no reference left here either): a step of this
+        # size whose cache is too short, and for a batched step every other (the new cache is as
+        # long as the longest freed; batch 1's would only add memory, 96 MB for Granite, while a
+        # batched step serves its prompts too). A graph freed after a later capture, then
+        # empty_cache, left the later graph reading freed memory (Qwen3-ASR batched, opt-wgraph
+        # 2026-11-16).
+        for r in [r for r in self.steps if r == rows or rows > 1]:
+            length = max(length, self.steps.pop(r).length)
+        # a larger step grown longer could pass ROW_BUDGET: then only as many rows as it allows
+        rows = max(b, min(rows, self._row_cap(length)))
+        self.steps[rows] = _GraphStep(torch, self.lm, self.head, rows=rows, length=length,
+                                      eos=self.eos, pad_id=self.pad_id, remap=self.remap)
+        return self.steps[rows]
+
+    def decode(self, generate, inputs: dict, mask, *, max_new_tokens: int
+               ) -> list[tuple[list[int], float | None]]:
+        """The rows of `inputs` (generate's keyword arguments; `mask` their 2-D attention
+        mask) decoded greedily: per row its tokens up to and with its first end token (at most
+        `max_new_tokens`) and their mean log-probability (non-finite steps left out)."""
+        torch = _torch()
+        first_steps = _StepLogprobs()
+        out = generate(**inputs, max_new_tokens=1, do_sample=False, num_beams=1,
+                       logits_processor=_processors([first_steps]), return_dict_in_generate=True)
+        first = out.sequences[:, -1]
+        b, n = mask.shape
+        prefill = out.past_key_values
+        if prefill is None or int(prefill.get_seq_length()) != n:
+            raise RuntimeError("the prefill cache does not hold the prompt")
+        toks, lps = [first], [first_steps.steps[0]]
+        if max_new_tokens > 1:
+            step = self._step(torch, b, n + max_new_tokens)
+            step.load(torch, prefill, mask, first, n)
+            del out, prefill
+            for _ in range(max_new_tokens - 1):
+                if not bool(step.live[:b].any()):
+                    break
+                step.graph.replay()
+                toks.append(step.nxt[:b].clone())
+                lps.append(step.lp[:b].clone())
+        return self._rows(torch, toks, lps)
+
+    def decode_rows(self, generate, prompts: list[tuple[dict, object]], *, max_new_tokens: int,
+                    longest_first: bool = False) -> list[tuple[list[int], float | None]]:
+        """``decode`` of several prompts ((generate's keyword arguments, 2-D attention mask)
+        each, as ``decode`` takes one) at once, as ``decode`` returns them. Each prompt's
+        prefill runs alone, as its own ``decode`` runs it (the same first token, log-probability
+        and key/value cache), and goes right-aligned into its row of a batched step, whose
+        steps then decode every row together. Only one prompt's prefill cache is held at a
+        time, not a padded batch's (opt-llm-mem, Granite at 4 rows: the padded prefill's cache,
+        106 MB, was held beside the step's while it was copied in). More prompts than one step
+        may hold under ROW_BUDGET go in turns (``next_group``), in the order given or, with
+        `longest_first`, longest prompt first (stable; stt.llm_sort_rows): a group steps until
+        its longest row ends, and a speech LLM's prompt holds its clip's audio, so clips of
+        about the same length, which write about as many tokens, share their steps. The
+        results come back in the order given either way."""
+        lengths = [int(mask.shape[-1]) for _inputs, mask in prompts]
+        order = list(range(len(prompts)))
+        if longest_first:
+            order.sort(key=lambda k: -lengths[k])
+        results: list = [None] * len(prompts)
+        i = 0
+        while i < len(order):
+            r = self.next_group([lengths[k] for k in order[i:]], max_new_tokens)
+            group = order[i:i + r]
+            rows = self._decode_group(generate, [prompts[k] for k in group], max_new_tokens=max_new_tokens)
+            for k, row in zip(group, rows, strict=True):
+                results[k] = row
+            i += r
+        return results
+
+    def _decode_group(self, generate, prompts: list[tuple[dict, object]], *, max_new_tokens: int
+                      ) -> list[tuple[list[int], float | None]]:
+        torch = _torch()
+        b = len(prompts)
+        n = max(int(mask.shape[-1]) for _inputs, mask in prompts)
+        step = self._step(torch, b, n + max_new_tokens) if max_new_tokens > 1 else None
+        if step is not None:
+            step.begin_rows(n)
+        firsts, first_lps = [], []
+        for j, (inputs, mask) in enumerate(prompts):
+            first_steps = _StepLogprobs()
+            out = generate(**inputs, max_new_tokens=1, do_sample=False, num_beams=1,
+                           logits_processor=_processors([first_steps]), return_dict_in_generate=True)
+            first = out.sequences[:, -1]
+            prefill = out.past_key_values
+            if prefill is None or int(prefill.get_seq_length()) != int(mask.shape[-1]):
+                raise RuntimeError("the prefill cache does not hold the prompt")
+            if step is not None:
+                step.load_row(j, prefill, mask, first, n)
+            del out, prefill
+            firsts.append(first)
+            first_lps.append(first_steps.steps[0])
+        toks, lps = [torch.cat(firsts)], [torch.cat(first_lps)]
+        if step is not None:
+            step.fill_spare(b, n)
+            for _ in range(max_new_tokens - 1):
+                if not bool(step.live[:b].any()):
+                    break
+                step.graph.replay()
+                toks.append(step.nxt[:b].clone())
+                lps.append(step.lp[:b].clone())
+        return self._rows(torch, toks, lps)
+
+    def _rows(self, torch, toks: list, lps: list) -> list[tuple[list[int], float | None]]:
+        """Per row: its tokens up to and with its first end token, their mean log-probability
+        (non-finite steps left out)."""
+        tok_rows = torch.stack(toks, dim=1).tolist()
+        lp_rows = torch.stack(lps, dim=1).cpu().numpy()
+        ends = set(self.eos)
+        results = []
+        for row, lp in zip(tok_rows, lp_rows, strict=True):
+            k = next((i + 1 for i, t in enumerate(row) if t in ends), len(row))
+            vals = lp[:k][np.isfinite(lp[:k])]
+            results.append(([int(t) for t in row[:k]], float(vals.mean()) if vals.size else None))
+        return results
+
+
+class _GraphDecoding:
+    """For a speech-LLM wrapper (``processor``, ``model``): ``graph_decode`` True decodes
+    through ``_GraphGreedy`` where it can run (CUDA, sdpa, no adapters), False through
+    generate. A graph decode that fails turns it off for the wrapper; that call and the later
+    ones go through generate."""
+
+    graph_decode = True
+    # decode_rows' longest_first (stt.llm_sort_rows, set at every load)
+    sort_rows = False
+    _graph_remap: str | None = None  # the config attribute of an id the forward maps to 0
+    _greedy: _GraphGreedy | None = None
+    _greedy_off = False
+    # chunks a route hands ``transcribe_many`` at a time when stt.llm_batch is not set (2026-11-17,
+    # opt-llm-sweep): decode_rows decodes as many of them together as ROW_BUDGET allows (Granite 3
+    # at 30 s chunks); 12 is a multiple of 2, 3 and 4, so no group runs half empty. Qwen3-ASR sets
+    # its own (QwenAsr.BATCH_AHEAD).
+    BATCH_AHEAD = 12
+
+    def batch_ahead(self) -> int:
+        """How many chunks to decode together when stt.llm_batch is not set: BATCH_AHEAD with the
+        graph decoder, 1 without it (one at a time, as before; generate would pad them into one
+        batch, whose prefill cache took 106 MB more at 4 Granite rows)."""
+        return self.BATCH_AHEAD if self._greedy_decoder() is not None else 1
+
+    def _greedy_decoder(self) -> _GraphGreedy | None:
+        if not self.graph_decode or self._greedy_off:
+            return None
+        if self._greedy is None:
+            if not _GraphGreedy.usable(self.model):
+                self._greedy_off = True
+                return None
+            try:  # a checkpoint without the ids it needs decodes through generate (review SML-16)
+                eos = getattr(self.model.generation_config, "eos_token_id", None)
+                eos = list(eos) if isinstance(eos, list | tuple) else [eos]
+                pad = getattr(self.model.generation_config, "pad_token_id", None)
+                remap = None
+                if self._graph_remap:
+                    remap = (int(getattr(self.model.config, self._graph_remap)), 0)
+                self._greedy = _GraphGreedy(
+                    self.model, eos=_eos_ids(self.model, self.processor.tokenizer),
+                    pad_id=pad if pad is not None else eos[0], remap=remap)
+            except Exception as exc:  # noqa: BLE001 - generate's own path instead
+                self._greedy_failed(exc)
+                return None
+        return self._greedy
+
+    def _greedy_failed(self, exc: Exception) -> None:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "CUDA graph decoding off for %s after %s: %s", type(self.model).__name__,
+            type(exc).__name__, str(exc)[:300])
+        self._greedy, self._greedy_off = None, True
+
+
+class GraniteSpeech(_GraphDecoding):
     """IBM Granite Speech through transformers (AutoModelForSpeechSeq2Seq)."""
+
+    _graph_remap = "audio_token_id"  # GraniteSpeechModel embeds the audio placeholder as id 0
 
     def __init__(self, processor, model, device: str):
         self.processor, self.model, self.device = processor, model, device
@@ -122,7 +1052,7 @@ class GraniteSpeech:
 
         kw = _pretrained_kwargs(cache_dir, offline)
         processor = AutoProcessor.from_pretrained(repo, **kw)
-        model = AutoModelForSpeechSeq2Seq.from_pretrained(repo, dtype=dtype, **kw).to(device)
+        model = _from_pretrained(AutoModelForSpeechSeq2Seq, repo, device, dtype=dtype, **kw)
         model.eval()
         return cls(processor, model, device)
 
@@ -139,19 +1069,33 @@ class GraniteSpeech:
             parts.append(" Keywords: " + ", ".join(keywords[:_GRANITE_MAX_KEYWORDS]))
         return "".join(parts)
 
+    def _inputs(self, clip: np.ndarray, language: str | None, keywords: list[str]):
+        torch, _dtype = _runtime(self.device)
+        tok = self.processor.tokenizer
+        chat = [{"role": "user", "content": self.prompt(language, keywords)}]
+        prompt = tok.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
+        wav = torch.from_numpy(np.ascontiguousarray(clip, dtype=np.float32))[None]
+        return self.processor(prompt, wav, device=self.device, return_tensors="pt").to(self.device)
+
     def transcribe(
         self, clip: np.ndarray, sr: int, *, language: str | None, keywords: list[str],
         max_new_tokens: int,
     ) -> LlmTranscript:
         torch, _dtype = _runtime(self.device)
         tok = self.processor.tokenizer
-        chat = [{"role": "user", "content": self.prompt(language, keywords)}]
-        prompt = tok.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
-        wav = torch.from_numpy(np.ascontiguousarray(clip, dtype=np.float32))[None]
-        inputs = self.processor(prompt, wav, device=self.device, return_tensors="pt").to(
-            self.device
-        )
+        inputs = self._inputs(clip, language, keywords)
         n_in = inputs["input_ids"].shape[-1]
+        greedy = self._greedy_decoder()
+        if greedy is not None:
+            try:
+                with torch.inference_mode():
+                    ((new, lp),) = greedy.decode(
+                        self.model.generate, dict(inputs), _prompt_mask(torch, inputs),
+                        max_new_tokens=max_new_tokens)
+                return LlmTranscript(tok.decode(new, skip_special_tokens=True).strip(), None, lp,
+                                     len(new))
+            except Exception as exc:  # noqa: BLE001 - decoded through generate instead
+                self._greedy_failed(exc)
         with torch.inference_mode():
             out = self.model.generate(
                 **inputs, max_new_tokens=max_new_tokens, do_sample=False, num_beams=1,
@@ -161,9 +1105,94 @@ class GraniteSpeech:
         text = tok.decode(new, skip_special_tokens=True).strip()
         return LlmTranscript(text, None, _avg_logprob(self.model, out, len(new)), len(new))
 
+    def transcribe_many(
+        self, clips: list[np.ndarray], sr: int, *, languages: list[str | None],
+        keywords: list[str], max_new_tokens: int,
+    ) -> list[LlmTranscript]:
+        """``transcribe`` of several clips: each clip's audio goes through the encoder alone
+        (it has no padding mask, so padded audio would change its output), and the language
+        model decodes them together (greedy) over their merged embeddings, left-padded with
+        an attention mask. A clip's text matches its own decode up to the rounding of
+        batched kernels. The log-probabilities are taken step by step (``_StepLogprobs``),
+        not from stored scores, which would take a vocabulary-sized row per step per clip.
+        With the graph decoder (``_GraphGreedy.decode_rows``) each clip's prompt and prefill
+        are its own decode's, and only the steps after the first token run batched."""
+        if len(clips) != len(languages):
+            raise ValueError(f"{len(clips)} clips for {len(languages)} languages")
+        if len(clips) <= 1:
+            return [self.transcribe(c, sr, language=lang, keywords=keywords,
+                                    max_new_tokens=max_new_tokens)
+                    for c, lang in zip(clips, languages, strict=True)]
+        torch, _dtype = _runtime(self.device)
+        tok = self.processor.tokenizer
+        model = self.model
+        greedy = self._greedy_decoder()
+        if greedy is not None:  # each clip's prompt as its own decode makes it, decoded together
+            try:
+                with torch.inference_mode():
+                    prompts = []
+                    for clip, language in zip(clips, languages, strict=True):
+                        inputs = self._inputs(clip, language, keywords)
+                        prompts.append((dict(inputs), _prompt_mask(torch, inputs)))
+                    rows = greedy.decode_rows(model.generate, prompts, max_new_tokens=max_new_tokens,
+                                              longest_first=self.sort_rows)
+                    del prompts
+                results = [LlmTranscript(tok.decode(new, skip_special_tokens=True).strip(),
+                                         None, lp, len(new)) for new, lp in rows]
+                _trim_cuda_cache(torch)
+                return results
+            except Exception as exc:  # noqa: BLE001 - decoded through generate instead
+                self._greedy_failed(exc)
+        with torch.inference_mode():
+            embs = []
+            for clip, language in zip(clips, languages, strict=True):
+                inputs = self._inputs(clip, language, keywords)
+                feats = inputs["input_features"]
+                if feats.dtype != model.dtype:  # as GraniteSpeechModel.forward casts them
+                    feats = feats.to(model.dtype)
+                audio = model.get_audio_features(feats, return_dict=True).pooler_output
+                embs.append(model.model.get_merged_audio_embeddings(
+                    input_ids=inputs["input_ids"], audio_features=audio,
+                    input_features_mask=inputs.get("input_features_mask"))[0])
+            n = max(len(e) for e in embs)
+            device = embs[0].device
+            pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+            pad = model.get_input_embeddings()(torch.tensor([pad_id], device=device))[0]
+            batch = torch.stack([torch.cat([pad.expand(n - len(e), -1), e]) for e in embs])
+            mask = torch.zeros((len(embs), n), dtype=torch.long, device=device)
+            for j, e in enumerate(embs):
+                mask[j, n - len(e):] = 1
+            gen = model.generate
+            if getattr(model, "_hf_peft_config_loaded", False):
+                # Granite's generate turns its LoRA adapter off without input_features, and
+                # here the audio is merged into the embeddings already
+                model.enable_adapters()
+                gen = super(type(model), model).generate
+            steps = _StepLogprobs()
+            out = gen(inputs_embeds=batch, attention_mask=mask, max_new_tokens=max_new_tokens,
+                      do_sample=False, num_beams=1, logits_processor=_processors([steps]),
+                      return_dict_in_generate=True)
+        seq = out.sequences if hasattr(out, "sequences") else out
+        ends = _eos_ids(model, tok)
+        results = []
+        for j in range(len(clips)):
+            row = [int(t) for t in seq[j].tolist()]
+            n_new = next((k + 1 for k, t in enumerate(row) if t in ends), len(row))
+            text = tok.decode(row[:n_new], skip_special_tokens=True).strip()
+            results.append(LlmTranscript(text, None, steps.mean(j, n_new), n_new))
+        _trim_cuda_cache(torch)
+        return results
 
-class QwenAsr:
+
+class QwenAsr(_GraphDecoding):
     """Qwen3-ASR (``-hf`` checkpoint) through transformers."""
+
+    # one chunk at a time unless stt.llm_batch says otherwise (opt-new2-quick, 2026-11-17): its
+    # batched rows (2 at 30 s chunks, 1.4x faster decoding) differ from one-at-a-time decodes in
+    # the rounding of batched kernels more often than Granite's (12 of 14 texts the same in
+    # opt-llm-sweep, Granite 14 of 14), and on FLEURS Korean one such difference was a real error
+    # (쓰여졌다 -> 수여졌다: 254 errors against 253 over the quick suite)
+    BATCH_AHEAD = 1
 
     def __init__(self, processor, model, device: str):
         self.processor, self.model, self.device = processor, model, device
@@ -178,37 +1207,118 @@ class QwenAsr:
             getattr(transformers, "Qwen3ASRForConditionalGeneration", None)
             or transformers.AutoModelForMultimodalLM
         )
+        _tokjson.install()  # tokenizer.json's added tokens read from its head (no added_tokens_decoder)
+        _qwen_cu.install()  # its audio encoder's attention windows made on the CPU (audioanalizer._qwen_cu)
         processor = transformers.AutoProcessor.from_pretrained(repo, **kw)
-        model = model_cls.from_pretrained(repo, dtype=dtype, **kw).to(device)
+        model = _from_pretrained(model_cls, repo, device, dtype=dtype, **kw)
         model.eval()
         return cls(processor, model, device)
+
+    def _inputs(self, clip: np.ndarray, language: str | None, keywords: list[str]):
+        """The processor's inputs for one clip, and the language name it is forced to."""
+        code = _CODE_ALIASES.get(language or "", language)
+        forced = _QWEN_NAMES.get(code or "")
+        context = ("Vocabulary: " + ", ".join(keywords) + ".") if keywords else None
+        inputs = self.processor.apply_transcription_request(
+            audio=np.ascontiguousarray(clip, dtype=np.float32), language=forced, prompt=context
+        )
+        mask = inputs.get("input_features_mask")  # before the move: its windows made on the CPU
+        inputs = inputs.to(self.model.device, self.model.dtype)
+        _qwen_cu.remember(self.model, mask, inputs.get("input_features_mask"))
+        return inputs, forced
+
+    def _result(self, new, n_new: int, forced: str | None,
+                avg_logprob: float | None) -> LlmTranscript:
+        """The transcript of the generated tokens `new` (`n_new` of them)."""
+        parsed = self.processor.decode(new, return_format="parsed")
+        parsed = parsed[0] if isinstance(parsed, list) else parsed
+        reported = parsed.get("language") or forced
+        lang = qwen_language_code(reported) if reported else None
+        return LlmTranscript(str(parsed.get("transcription") or "").strip(), lang, avg_logprob,
+                             n_new)
 
     def transcribe(
         self, clip: np.ndarray, sr: int, *, language: str | None, keywords: list[str],
         max_new_tokens: int,
     ) -> LlmTranscript:
         torch, _dtype = _runtime(self.device)
-        code = _CODE_ALIASES.get(language or "", language)
-        forced = _QWEN_NAMES.get(code or "")
-        context = ("Vocabulary: " + ", ".join(keywords) + ".") if keywords else None
-        inputs = self.processor.apply_transcription_request(
-            audio=np.ascontiguousarray(clip, dtype=np.float32), language=forced, prompt=context
-        ).to(self.model.device, self.model.dtype)
+        inputs, forced = self._inputs(clip, language, keywords)
         n_in = inputs["input_ids"].shape[-1]
+        greedy = self._greedy_decoder()
+        if greedy is not None:
+            try:
+                with torch.inference_mode():
+                    ((new, lp),) = greedy.decode(
+                        self.model.generate, dict(inputs), _prompt_mask(torch, inputs),
+                        max_new_tokens=max_new_tokens)
+                return self._result(new, len(new), forced, lp)
+            except Exception as exc:  # noqa: BLE001 - decoded through generate instead
+                self._greedy_failed(exc)
         with torch.inference_mode():
             out = self.model.generate(
                 **inputs, max_new_tokens=max_new_tokens, do_sample=False,
                 output_scores=True, return_dict_in_generate=True,
             )
         new = out.sequences[:, n_in:]
-        parsed = self.processor.decode(new, return_format="parsed")
-        parsed = parsed[0] if isinstance(parsed, list) else parsed
-        reported = parsed.get("language") or forced
-        lang = qwen_language_code(reported) if reported else None
-        return LlmTranscript(
-            str(parsed.get("transcription") or "").strip(), lang,
-            _avg_logprob(self.model, out, new.shape[-1]), int(new.shape[-1]),
-        )
+        return self._result(new, int(new.shape[-1]), forced,
+                            _avg_logprob(self.model, out, new.shape[-1]))
+
+    def transcribe_many(
+        self, clips: list[np.ndarray], sr: int, *, languages: list[str | None],
+        keywords: list[str], max_new_tokens: int,
+    ) -> list[LlmTranscript]:
+        """``transcribe`` of several clips in one generate: each clip's inputs are made alone
+        (the same features and prompt as its own decode), then padded together as the
+        processor pads a batch (text on the left, audio frames on the right under a zero
+        mask; the encoder packs the unmasked frames of each clip on its own). A clip's text
+        matches its own decode up to the rounding of batched kernels. Log-probabilities are
+        taken step by step (``_StepLogprobs``), as for Granite. With the graph decoder
+        (``_GraphGreedy.decode_rows``) nothing is padded: each clip's prompt and prefill are
+        its own decode's, and only the steps after the first token run batched."""
+        if len(clips) != len(languages):
+            raise ValueError(f"{len(clips)} clips for {len(languages)} languages")
+        if len(clips) <= 1:
+            return [self.transcribe(c, sr, language=lang, keywords=keywords,
+                                    max_new_tokens=max_new_tokens)
+                    for c, lang in zip(clips, languages, strict=True)]
+        torch, _dtype = _runtime(self.device)
+        tok = self.processor.tokenizer
+        made = [self._inputs(c, lang, keywords) for c, lang in zip(clips, languages, strict=True)]
+        greedy = self._greedy_decoder()
+        if greedy is not None:  # each clip's prompt as its own decode makes it, decoded together
+            try:
+                with torch.inference_mode():
+                    rows = greedy.decode_rows(
+                        self.model.generate, [(dict(m), _prompt_mask(torch, m)) for m, _ in made],
+                        max_new_tokens=max_new_tokens, longest_first=self.sort_rows)
+                results = [self._result(new, len(new), forced, lp)
+                           for (new, lp), (_inp, forced) in zip(rows, made, strict=True)]
+                _trim_cuda_cache(torch)
+                return results
+            except Exception as exc:  # noqa: BLE001 - decoded through generate instead
+                self._greedy_failed(exc)
+        pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+        feat_pad = float(getattr(self.processor.feature_extractor, "padding_value", 0.0))
+        batch = _pad_batch(torch, [m for m, _ in made], {
+            "input_ids": ("left", pad_id), "attention_mask": ("left", 0),
+            "input_features": ("right", feat_pad), "input_features_mask": ("right", 0),
+        })
+        n_in = batch["input_ids"].shape[-1]
+        steps = _StepLogprobs()
+        with torch.inference_mode():
+            out = self.model.generate(
+                **batch, max_new_tokens=max_new_tokens, do_sample=False,
+                logits_processor=_processors([steps]), return_dict_in_generate=True,
+            )
+        seq = out.sequences if hasattr(out, "sequences") else out
+        ends = _eos_ids(self.model, tok)
+        results = []
+        for j, (_inp, forced) in enumerate(made):
+            row = [int(t) for t in seq[j, n_in:].tolist()]
+            n_new = next((k + 1 for k, t in enumerate(row) if t in ends), len(row))
+            results.append(self._result(row[:n_new], n_new, forced, steps.mean(j, n_new)))
+        _trim_cuda_cache(torch)
+        return results
 
 
 def qwen_language_code(name: str) -> str | None:
@@ -230,6 +1340,18 @@ WHISPER_MAX_COMPRESSION = 2.4  # gzip ratio of the text above which decoding is 
 REPEAT_KEEP_MAX_COMPRESSION = 4.0
 WHISPER_MIN_LOGPROB = -1.0  # mean token log-probability below which decoding is retried
 WHISPER_NO_SPEECH = 0.6  # no_speech_prob above which a window with a low logprob is silence
+# stt.alt_sample_floor (review STA-01): a sampling attempt of a decoding that is kept only
+# above a mean log-probability `beat` stops once the sum of its tokens' log-probabilities
+# is below (room + 1) * min(beat, WHISPER_MIN_LOGPROB), the mean over the most tokens the
+# scoring pass takes, widened by SAMPLE_FLOOR_MARGIN of it and SAMPLE_FLOOR_SLACK nats for
+# what generate's logits and the scoring pass's differ by (float16 rounding: hundredths of
+# a nat a token); only when the beam attempt's no_speech_prob is at most
+# SAMPLE_FLOOR_MAX_NO_SPEECH (every attempt of a decoding has the same one up to rounding:
+# the <|startoftranscript|> position sees none of the tokens they differ in), so that a
+# stopped attempt is sure to fail and to be no silence (Whisper._finish, decode_against)
+SAMPLE_FLOOR_MARGIN = 0.10
+SAMPLE_FLOOR_SLACK = 10.0
+SAMPLE_FLOOR_MAX_NO_SPEECH = 0.5
 _WHISPER_SR = 16000
 _WHISPER_HOP = 160  # mel frames are 10 ms
 _WHISPER_FRAMES_PER_SEC = 50  # encoder frames (cross-attention columns) are 20 ms
@@ -346,12 +1468,451 @@ class WhisperScore:
     # alignment-head cross-attention (heads, rows from <|startoftranscript|> to
     # <|endoftext|>, encoder frames of the clip); None when not requested
     weights: np.ndarray | None = None
+    # the decode was ended as a loop (stt.loop_stop): avg_logprob is the cut tokens' only
+    cut: bool = False
 
 
 def _torch():
     import torch
 
     return torch
+
+
+_FEATURE_POOL: concurrent.futures.ThreadPoolExecutor | None = None
+_FEATURE_POOL_LOCK = threading.Lock()
+
+
+def _feature_pool() -> concurrent.futures.ThreadPoolExecutor:
+    """The one worker thread that makes Whisper features ahead (``Whisper._features_ahead``)."""
+    global _FEATURE_POOL
+    with _FEATURE_POOL_LOCK:
+        if _FEATURE_POOL is None:
+            _FEATURE_POOL = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="features")
+        return _FEATURE_POOL
+
+
+# The seed of every sampling decode (a fallback at temperature above 0): unseeded, a rerun of
+# the same audio could write a different text wherever the first decode failed.
+WHISPER_SAMPLE_SEED = 0
+
+
+@contextlib.contextmanager
+def _seeded(torch, device, *, enabled: bool):
+    """Within: the random generator of `device` (and the CPU's) seeded with
+    WHISPER_SAMPLE_SEED; after: their states as before. Does nothing unless `enabled`."""
+    if not enabled:
+        yield
+        return
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        index = dev.index if dev.index is not None else torch.cuda.current_device()
+        with torch.random.fork_rng(devices=[index]):
+            torch.default_generator.manual_seed(WHISPER_SAMPLE_SEED)
+            with torch.cuda.device(index):
+                torch.cuda.manual_seed(WHISPER_SAMPLE_SEED)
+            yield
+    else:
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(WHISPER_SAMPLE_SEED)
+            yield
+
+
+def whisper_batch_cut(exc: BaseException) -> bool:
+    """Whether `exc` is transformers' Whisper generate failing to drop a finished row from a
+    batch decoded from encoder outputs: with timestamps, a row whose decode stops inside a
+    segment is decoded again from its last timestamp, and once another row is done
+    ``_maybe_reduce_batch`` cuts the input features, which are None (TypeError). Its rows
+    decode alone (DiCoW, 2026-11-19: EN2002b and TS3003a failed at batch 8)."""
+    if not isinstance(exc, TypeError):
+        return False
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name == "_maybe_reduce_batch":
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _wide(full):
+    """`full` (a static cache layer's keys or values) seen as 8-byte words where its rows allow:
+    a reorder moves the same bytes, four float16 values at a time (opt-beam-n34: the reorder's
+    index_select on float16 ran at about 100 GB/s, 56 us a layer's keys or values, a fifth of
+    a Whisper beam step on the GPU). Anything else as it is."""
+    torch = _torch()
+    if (full.is_floating_point() and full.is_contiguous() and full.dim() >= 1
+            and (full.shape[-1] * full.element_size()) % 8 == 0 and full.data_ptr() % 8 == 0):
+        return full.view(torch.int64)
+    return full
+
+
+def _reorder_self_attention(cache, beam_idx):
+    """generate's beam reordering of an encoder-decoder key/value cache, the self-attention
+    part only. All beams of one input hold the same cross-attention cache (keys and values of
+    the same encoder output, which generate repeats per beam), and beam search picks a step's
+    beams only among its own input's, so reordering that part changes no value. For Whisper
+    large-v3 at five beams it copied 32 layers of 5 x 1500 x 1280 halfs for keys and for
+    values, about 1.2 GB, at every step, and held a second copy meanwhile. A static cache is
+    reordered in place (a captured step holds its addresses), over its written positions
+    when ``_WhisperGraph`` counted them (the rest is masked out and written before use)."""
+    try:
+        from transformers.cache_utils import StaticLayer
+    except ImportError:  # no transformers, so no static cache either
+        StaticLayer = ()  # isinstance against an empty tuple: never
+
+    inner = getattr(cache, "self_attention_cache", None)
+    target = cache if inner is None else inner
+    layers = getattr(target, "layers", None) or []
+    if layers and all(isinstance(layer, StaticLayer) for layer in layers):
+        n = getattr(cache, "_aa_written", None)
+        replay = getattr(cache, "_aa_reorder", None)  # a _WhisperStep's: one graph replay
+        if replay is not None and n is not None and replay(beam_idx, n):
+            return cache
+        for layer in layers:
+            if layer.is_initialized:
+                idx = beam_idx.to(layer.keys.device)
+                for full in (layer.keys, layer.values):
+                    full = _wide(full)
+                    part = full if n is None else full[:, :, :n]
+                    part.copy_(part.index_select(0, idx))
+    else:
+        target.reorder_cache(beam_idx)
+    return cache
+
+
+def _cross_attention(step, attn, hidden_states, key_value_states):
+    """A Whisper decoder layer's cross-attention (``attn``, transformers' WhisperAttention) on a
+    graph step's cache, with the keys and values held once per input: generate's rows are the
+    inputs' beams side by side (``step.group`` consecutive rows of one input), which see the same
+    encoder output, so the static cache's copy per beam (Whisper large-v3 at beam 5: 1.2 GB of
+    the 1.5 GB cache, kept between calls) is left unused. The prompt's forward fills the keys and
+    values from every group's first row; the rows of one input attend together, their queries
+    side by side, which is the same attention as row by row (cross-attention has no mask).
+
+    With ``step.split`` (review SMW-01) each input's keys and values come from its own
+    projection (the encoder rows of that input alone), the same GEMM as a scoring pass on that
+    input computes: ``Whisper._kept_projections`` reads them from here instead."""
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    from transformers.models.whisper.modeling_whisper import eager_attention_forward
+
+    rows, t = hidden_states.shape[:2]
+    g = step.group
+    n, heads, hd = rows // g, attn.num_heads, attn.head_dim
+    keys, values = step.cross[attn.layer_idx]
+    if not step.cross_ready:
+        if key_value_states.shape[0] != rows:
+            raise RuntimeError(f"{key_value_states.shape[0]} encoder rows for {rows} decoder rows")
+        src = key_value_states[::g]
+        if getattr(step, "split", False) and n > 1:
+            for j in range(n):
+                row = src[j : j + 1]
+                keys[j : j + 1].copy_(attn.k_proj(row).view(1, -1, heads, hd).transpose(1, 2))
+                values[j : j + 1].copy_(attn.v_proj(row).view(1, -1, heads, hd).transpose(1, 2))
+        else:
+            keys.copy_(attn.k_proj(src).view(n, -1, heads, hd).transpose(1, 2))
+            values.copy_(attn.v_proj(src).view(n, -1, heads, hd).transpose(1, 2))
+    # as WhisperAttention: the query scaled before the attention, which then scales by 1
+    q = (attn.q_proj(hidden_states) * attn.scaling).view(n, g * t, heads, hd)
+    q = q.transpose(1, 2).contiguous()
+    interface = ALL_ATTENTION_FUNCTIONS.get_interface(attn.config._attn_implementation,
+                                                      eager_attention_forward)
+    out, _ = interface(attn, q, keys, values, None, dropout=0.0, scaling=1.0,
+                       output_attentions=False)
+    return attn.out_proj(out.reshape(rows, t, heads * hd)), None
+
+
+class _CrossKV:
+    """The cross-attention keys and values of a Whisper decoder for `inputs` encoder outputs of
+    one length, one (keys, values) pair per decoder layer, held by every graph step of that
+    many inputs and that length (review SMW-02, 2026-11-19). The router's Whisper keeps a beam
+    step (five rows) and, after its first sampling fallback, a sampling step (one row) of the
+    same input: Whisper large-v3's 32 layers' keys and values are 246 MB a set, once now
+    instead of twice. Sharing changes no value: each generate call's prompt forward writes all
+    of them before any step reads them (``_cross_attention``) and the calls of one wrapper do not
+    overlap. `epoch` counts the calls begun on any step that holds this set, so a scoring pass
+    reads a decode's keys and values only while no other call has written over them
+    (``Whisper._kept_projections``). Freed with the last step that holds it."""
+
+    __slots__ = ("__weakref__", "epoch", "tensors")
+
+    def __init__(self, torch, inputs: int, enc_len: int, model) -> None:
+        cfg = model.config
+        heads = cfg.decoder_attention_heads
+        shape = (inputs, heads, enc_len, cfg.d_model // heads)
+        dev, dtype = model.device, model.dtype
+        self.tensors = [(torch.zeros(shape, dtype=dtype, device=dev),
+                         torch.zeros(shape, dtype=dtype, device=dev))
+                        for _ in range(cfg.decoder_layers)]
+        self.epoch = 0
+
+    def fits(self, inputs: int, enc_len: int, model) -> bool:
+        k = self.tensors[0][0]
+        return (len(self.tensors) == model.config.decoder_layers and k.shape[0] == inputs
+                and k.shape[2] == enc_len and k.dtype == model.dtype and k.device == model.device)
+
+
+class _WhisperStep:
+    """One captured decoding step of a Whisper decoder over generate's static encoder-decoder
+    cache for `rows` rows (`group` beams per input); see ``_WhisperGraph``. The cache's
+    self-attention part is generate's; the cross-attention keys and values are held once per
+    input (``_cross_attention``), in a set shared with the other steps of as many inputs of the
+    same length (`shared`, ``_CrossKV``; a set of its own when not given)."""
+
+    def __init__(self, torch, cache, rows: int, enc_len: int, model, group: int = 1,
+                 shared: _CrossKV | None = None):
+        if group < 1 or rows % group:
+            raise ValueError(f"{rows} rows are not inputs of {group} beams")
+        self.cache, self.rows, self.enc_len, self.group = cache, rows, enc_len, group
+        self.graph = None
+        self.prefilled = self.loaded = self.cross_ready = False
+        self.split = False  # each input's cross-attention projections alone (_cross_attention)
+        dev, dtype = model.device, model.dtype
+        cfg = model.config
+        self.min = torch.finfo(dtype).min
+        self.length = int(cache.self_attention_cache.layers[0].max_cache_len)
+        self.ids = torch.zeros((rows, 1), dtype=torch.long, device=dev)
+        if shared is None or not shared.fits(rows // group, enc_len, model):
+            shared = _CrossKV(torch, rows // group, enc_len, model)
+        self.shared = shared
+        self.cross = shared.tensors
+        # the encoder output a replayed step is given: not read (the keys and values are in
+        # self.cross), so one position
+        self.enc = torch.zeros((rows, 1, cfg.d_model), dtype=dtype, device=dev)
+        # the additive mask the eager attention takes, as transformers builds it for a static
+        # cache: 0 up to the position being written, the dtype's minimum after it
+        self.mask = torch.full((rows, 1, 1, self.length), self.min, dtype=dtype, device=dev)
+        self.logits = None
+        self.written = 0  # self-attention positions written this call (counted on the host)
+        # beam search's reorder of the self-attention part, replayed from a graph per bucket of
+        # REORDER_BUCKET written positions (``reorder``)
+        self.beam = torch.zeros(rows, dtype=torch.long, device=dev)
+        self.reorders: dict[int, object] = {}
+        # a weak reference: the cache must not keep its step alive (a step popped from
+        # _WhisperGraph.steps frees its cache at once, before a larger one is made)
+        me = weakref.ref(self)
+        cache._aa_reorder = lambda beam_idx, n: (s := me()) is not None and s.reorder(torch, beam_idx, n)
+
+    # Beam reordering copied 32 layers x keys and values, an index_select and a copy each: 128
+    # kernel launches a step, 1.5-3.5 ms of launch overhead on Windows (opt-reorder-bench). A
+    # replay launches them at once. It reorders the first `n` positions rounded up to the
+    # bucket: the ones past `n` hold no written step (masked out, softmax weight exactly 0, and
+    # written before they are attended to), so moving them between beams changes no value.
+    REORDER_BUCKET = 32
+
+    def begin(self) -> None:
+        """A new generate call on the cache: its lengths back to 0. The self-attention
+        part is zeroed as transformers' reset zeroes it; the cross-attention keys and values
+        are not, as the prompt's forward writes all of them before any step reads them."""
+        cache = self.cache
+        cache.self_attention_cache.reset()
+        for layer in cache.cross_attention_cache.layers:  # unused; as transformers' reset
+            layer.cumulative_length.zero_()
+        for i in cache.is_updated:
+            cache.is_updated[i] = False
+        self.prefilled = self.loaded = self.cross_ready = False
+        self.shared.epoch += 1
+        self.set_written(0)
+
+    @property
+    def epoch(self) -> int:
+        """Generate calls begun on the steps that share this step's cross-attention keys and
+        values (``Whisper._kept_projections``: they are a decode's own only until the next)."""
+        return self.shared.epoch
+
+    def set_written(self, n: int) -> None:
+        self.written = n
+        self.cache._aa_written = n  # for _reorder_self_attention
+
+    def _reorder_parts(self, upto: int) -> None:
+        for layer in self.cache.self_attention_cache.layers:
+            for full in (layer.keys, layer.values):
+                part = _wide(full)[:, :, :upto]
+                part.copy_(part.index_select(0, self.beam))
+
+    def reorder(self, torch, beam_idx, n: int) -> bool:
+        """Beam search's reorder of the first `n` self-attention positions (see
+        REORDER_BUCKET); False, doing nothing, when the cache is not in place yet."""
+        layers = self.cache.self_attention_cache.layers
+        if beam_idx.shape != self.beam.shape or not all(layer.is_initialized for layer in layers):
+            return False
+        upto = min(self.length, -(-n // self.REORDER_BUCKET) * self.REORDER_BUCKET)
+        self.beam.copy_(beam_idx)
+        graph = self.reorders.get(upto)
+        if graph is not None:
+            graph.replay()
+            return True
+        self._reorder_parts(upto)  # this call's reorder, run as it is; then captured for the next
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=_graph_pool(torch, self.beam.device)):
+            self._reorder_parts(upto)
+        self.reorders[upto] = graph
+        return True
+
+    def _reset_mask(self) -> int:
+        n = self.written
+        self.mask.fill_(self.min)
+        self.mask[..., :n] = 0
+        return n
+
+    def _capture(self, torch, forward) -> None:
+        layers = self.cache.self_attention_cache.layers
+        pos = layers[0].cumulative_length
+
+        def step():
+            self.mask.index_fill_(3, pos.view(1), 0)
+            out = forward(decoder_input_ids=self.ids, encoder_outputs=(self.enc,),
+                          past_key_values=self.cache, decoder_attention_mask=self.mask,
+                          use_cache=True, return_dict=True)
+            if self.logits is None:
+                self.logits = out.logits.clone()
+            else:
+                self.logits.copy_(out.logits)
+
+        n = self._reset_mask()
+        dev = self.ids.device
+        side = torch.cuda.Stream(device=dev)
+        side.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                step()
+        torch.cuda.current_stream(dev).wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=_graph_pool(torch, dev)):
+            step()
+        # the warm-up wrote two positions past the prompt: the lengths go back, those
+        # positions are written again before they are attended to
+        for layer in layers:
+            layer.cumulative_length.fill_(n)
+        self.graph = graph
+
+    def replay(self, torch, forward, ids):
+        from transformers.modeling_outputs import Seq2SeqLMOutput
+
+        if self.graph is None:
+            self._capture(torch, forward)
+        if not self.loaded:
+            self._reset_mask()
+            self.loaded = True
+        self.ids.copy_(ids)
+        self.graph.replay()
+        self.set_written(self.written + 1)
+        return Seq2SeqLMOutput(logits=self.logits, past_key_values=self.cache)
+
+
+class _WhisperGraph:
+    """Whisper's decoding steps (beam search and the sampling fallback alike) replayed from
+    a CUDA graph inside transformers' own generate (2026-11-16 speed work): generate keeps its
+    search, logits processors and stopping; only the decoder's forward for one new token per
+    row is a replay. Within ``active()`` generate takes a static cache from here (one per row
+    count and encoder length, reset for every call, so a step captured once serves the later
+    calls) and the model's forward replays the step for a one-token input on that cache after
+    its prompt went through the real forward.
+
+    The decoder attends over the whole static cache with the unused part masked out, as
+    transformers' own static cache does; against the dynamic cache that is the same up to the
+    rounding of the attention reductions (texts equal on the cg bench's static runs)."""
+
+    MAX_STEPS = 3  # kept captured steps (row counts); the oldest goes first
+
+    def __init__(self, model, split: bool = False):
+        self.model = model
+        self.steps: dict[tuple[int, int, int], _WhisperStep] = {}  # (rows, encoder length, beams)
+        # (inputs, encoder length) -> the steps' shared cross-attention set (_CrossKV), held by
+        # the steps only: it goes with the last of them
+        self._cross: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+        self.split = split  # the steps' _WhisperStep.split
+        self.last_step = None  # a weak reference to the step of the last generate call
+
+    @staticmethod
+    def usable(model) -> bool:
+        try:
+            return bool(next(model.parameters()).is_cuda)
+        except Exception:  # noqa: BLE001 - not a torch model: generate decodes
+            return False
+
+    @contextlib.contextmanager
+    def active(self, group: int = 1):
+        """Within: generate's static cache and decoding steps are this object's. `group`: the
+        rows per input generate makes (its num_beams; 1 when sampling)."""
+        torch = _torch()
+        model = self.model
+        forward = model.forward
+        prepare = model._prepare_static_cache
+        current: list[_WhisperStep] = []
+
+        def static_cache(*, cache_implementation, batch_size, max_cache_len, prefill_chunk_size,
+                         model_kwargs):
+            key = (int(batch_size), int(model_kwargs["encoder_outputs"][0].shape[1]), group)
+            step = self.steps.pop(key, None)
+            if step is None or step.length < max_cache_len:
+                # the cross-attention set of as many inputs of this length, if a step holds
+                # one, kept while the step it replaces goes (review SMW-02)
+                where = (key[0] // max(group, 1), key[1])
+                shared = self._cross.get(where)
+                step = None  # freed before the new one (its cache is the larger part)
+                cache = prepare(cache_implementation=cache_implementation, batch_size=batch_size,
+                                max_cache_len=max_cache_len, prefill_chunk_size=prefill_chunk_size,
+                                model_kwargs=model_kwargs)
+                step = _WhisperStep(torch, cache, key[0], key[1], model, group, shared)
+                self._cross[where] = step.shared
+                shared = None
+                while len(self.steps) >= self.MAX_STEPS:
+                    self.steps.pop(next(iter(self.steps)))
+            self.steps[key] = step
+            step.split = self.split
+            step.begin()
+            self.last_step = weakref.ref(step)
+            current[:] = [step]
+            return step.cache
+
+        # the forward's own signature (functools.wraps): generate checks its keyword arguments
+        # (encoder_outputs, ...) against the model's forward
+        @functools.wraps(forward)
+        def replayed(*args, **kw):
+            step = current[0] if current else None
+            ids = kw.get("decoder_input_ids")
+            if (step is not None and step.prefilled and not args and ids is not None
+                    and ids.shape == (step.rows, 1) and kw.get("past_key_values") is step.cache
+                    and not kw.get("output_attentions") and not kw.get("output_hidden_states")):
+                return step.replay(torch, forward, ids)
+            out = forward(*args, **kw)
+            if step is not None and kw.get("past_key_values") is step.cache:
+                step.prefilled, step.loaded = True, False  # the next replay's mask from here
+                step.cross_ready = True  # the prompt's forward wrote the cross-attention part
+                if ids is not None:
+                    step.set_written(step.written + int(ids.shape[1]))
+                else:  # not seen in Whisper's generate; the device count, at a sync
+                    layer = step.cache.self_attention_cache.layers[0]
+                    step.set_written(int(layer.cumulative_length))
+            return out
+
+        def cross_for(attn):
+            plain = attn.forward
+
+            @functools.wraps(plain)
+            def cross(hidden_states, key_value_states=None, past_key_values=None,
+                      attention_mask=None, output_attentions=False, **kw):
+                step = current[0] if current else None
+                if (step is None or key_value_states is None
+                        or past_key_values is not step.cache):
+                    return plain(hidden_states, key_value_states=key_value_states,
+                                 past_key_values=past_key_values, attention_mask=attention_mask,
+                                 output_attentions=output_attentions, **kw)
+                if attention_mask is not None or output_attentions:
+                    raise RuntimeError("a cross-attention mask or weights on a graph step's cache")
+                return _cross_attention(step, attn, hidden_states, key_value_states)
+
+            return cross
+
+        attns = [layer.encoder_attn for layer in model.get_decoder().layers]
+        model.forward, model._prepare_static_cache = replayed, static_cache
+        for attn in attns:
+            attn.forward = cross_for(attn)
+        try:
+            yield
+        finally:
+            del model.forward, model._prepare_static_cache  # the class's methods again
+            for attn in attns:
+                del attn.forward
 
 
 class Whisper:
@@ -402,6 +1963,106 @@ class Whisper:
         self._heads = [(int(lay), int(head)) for lay, head in heads]
         self._medfilt = int(getattr(model.config, "median_filter_width", 7) or 7)
         self._max_tokens = int(model.config.max_target_positions)
+        # beam search reorders only the self-attention cache (generate calls the model's
+        # _reorder_cache when it has one)
+        model._reorder_cache = _reorder_self_attention
+        _cache_suppress_masks()
+        _vector_timestamps()
+
+    # decoding steps replayed from a CUDA graph where it can run (``_WhisperGraph``); the
+    # router sets it from stt.graph_decode. A graph decode that fails turns it off for the
+    # wrapper, and that call and the later ones go through generate's own steps.
+    graph_decode = True
+    _wgraph: _WhisperGraph | None = None
+    _wgraph_off = False
+    # review SMW-01: a scoring pass on an input a graph decode just decoded reads the decoder's
+    # cross-attention projections from that decode's step (``_kept_projections``) instead of
+    # computing them again (Whisper large-v3: 64 GEMMs of 1500 x 1280 x 1280 a pass)
+    keep_cross = True
+    _kept_cross = None  # (encoder output, step, the step's epoch), weak references
+    # the graph-decoded steps under eager attention whatever set_sdpa chose (the encoder keeps
+    # sdpa): sdpa's gain is launch overhead, which a replay does not have. opt-gfix2: Whisper
+    # the same either way (62.8 / 62.7 s); DiCoW the same speed, and with eager steps its texts
+    # stay eager's (70/71, WER 14.55 %; sdpa steps 68/71, 14.51 %)
+    graph_eager = True
+    # beam search's stop condition read one step late (``_LaggedStop``: the same tokens, the
+    # GPU no longer idle while each step's Python runs); stt.lagged_stop, set at every load.
+    # A decode that fails under it turns it off for the wrapper and runs again without it.
+    lagged_stop = True
+    # stt.loop_stop (``_LoopStop``; DiCoW's: stt.target_speaker.loop_stop), set at every load
+    loop_stop = False
+    # stt.loop_stop_ended (``_LoopStop``'s past_ended), set at every load; DiCoW decodes with timestamp tokens,
+    # which it leaves out
+    loop_ended = False
+    _lag: _LaggedStop | None = None
+    _lag_off = False
+
+    def _lagged(self) -> _LaggedStop | None:
+        if not self.lagged_stop or self._lag_off:
+            return None
+        if self._lag is None:
+            device = getattr(self.model, "device", None)
+            if (getattr(device, "type", None) != "cuda" or not all(
+                    callable(getattr(self.model, n, None)) for n in (
+                        "_check_early_stop_heuristic", "_beam_search_has_unfinished_sequences"))):
+                self._lag_off = True
+                return None
+            try:
+                self._lag = _LaggedStop(_torch())
+            except Exception:  # noqa: BLE001 - no pinned memory or events: read at once
+                self._lag_off = True
+                return None
+        return self._lag
+
+    def _whisper_graph(self) -> _WhisperGraph | None:
+        if not self.graph_decode or self._wgraph_off:
+            return None
+        if self._wgraph is None:
+            if not _WhisperGraph.usable(self.model):
+                self._wgraph_off = True
+                return None
+            self._wgraph = _WhisperGraph(self.model, split=self.keep_cross)
+        return self._wgraph
+
+    def set_sdpa(self, on: bool) -> None:
+        """Attention kernels (2026-11-16 speed work). True: sdpa for the encoder, language
+        detection, decoding and the scoring pass, eager only for the pass that reads the
+        alignment heads' cross-attention (sdpa returns no weights; ``_score``). False: eager
+        throughout, as the model is loaded. The router sets it from stt.whisper_sdpa,
+        speaker_stt from stt.target_speaker.sdpa."""
+        impl = "sdpa" if on else "eager"
+        cfg = self.model.config
+        if getattr(cfg, "_attn_implementation", None) != impl:
+            cfg._attn_implementation = impl  # every attention module reads this config
+            self._wgraph = None  # captured steps hold the other kernels
+
+    @contextlib.contextmanager
+    def _eager(self):
+        cfg = self.model.config
+        old = getattr(cfg, "_attn_implementation", None)
+        if old in (None, "eager"):
+            yield
+            return
+        cfg._attn_implementation = "eager"
+        try:
+            yield
+        finally:
+            cfg._attn_implementation = old
+
+    @contextlib.contextmanager
+    def _sdpa_if(self, on: bool):
+        """sdpa attention for the block when `on` and the model is set otherwise; the setting it had after. Not
+        ``set_sdpa``: the graph decode's captured steps stay (no step is captured or replayed inside)."""
+        cfg = self.model.config
+        old = getattr(cfg, "_attn_implementation", None)
+        if not on or old == "sdpa":
+            yield
+            return
+        cfg._attn_implementation = "sdpa"
+        try:
+            yield
+        finally:
+            cfg._attn_implementation = old
 
     @classmethod
     def load(cls, repo: str, *, device: str, cache_dir: Path, offline: bool) -> Whisper:
@@ -410,12 +2071,15 @@ class Whisper:
 
         dtype = torch.float16 if device == "cuda" else torch.float32
         kw = _pretrained_kwargs(cache_dir, offline)
-        processor = WhisperProcessor.from_pretrained(repo, **kw)
+        key = (repo, str(cache_dir), bool(offline))
+        processor = _PROCESSORS.get(key)
+        if processor is None:
+            processor = _PROCESSORS[key] = WhisperProcessor.from_pretrained(repo, **kw)
         # eager: sdpa / flash attention return no attention weights, and the word timings
-        # are read from the cross-attention of the alignment heads
-        model = WhisperForConditionalGeneration.from_pretrained(
-            repo, dtype=dtype, attn_implementation="eager", **kw
-        ).to(device)
+        # are read from the cross-attention of the alignment heads (``set_sdpa`` switches
+        # every other pass to sdpa)
+        model = _from_pretrained(WhisperForConditionalGeneration, repo, device, dtype=dtype,
+                                 attn_implementation="eager", **kw)
         model.eval()
         return cls(processor, model, device)
 
@@ -425,21 +2089,57 @@ class Whisper:
 
     # ------------------------------------------------------------------ public
 
+    # Detection asks for one clip after another (stt.Stt._detect_unknown): ``ahead``, the
+    # clip asked next, has its log-mel features made on the CPU while the GPU runs this
+    # clip's encoder, and the next _features call on the same samples takes them.
+    detects_ahead = True
+    # transcribe takes `beat` (stt.alt_sample_floor)
+    bounds_alternatives = True
+
     def detect_language(
-        self, clip: np.ndarray, sr: int
+        self, clip: np.ndarray, sr: int, *, ahead: np.ndarray | None = None,
     ) -> tuple[str, float, list[tuple[str, float]]]:
-        """(language, its probability, every language token's probability, best first)."""
+        """(language, its probability, every language token's probability, best first).
+        `ahead`: the clip that will be asked next, if known (at the same rate)."""
         torch = _torch()
         with torch.inference_mode():
-            ranked = self._language_probs(self._encode(clip, sr))
+            enc = self._encode(clip, sr)  # queued on the GPU
+            if ahead is not None:
+                self._features_ahead([ahead], sr)
+            ranked = self._language_probs(enc)
         return ranked[0][0], ranked[0][1], ranked
+
+    # stt.detect_batch and stt.detect_sdpa, set at every load: the clips stt._detect_unknown hands detect_languages
+    # at once, and its attention kernels (1 and False: it asks detect_language one clip at a time instead)
+    detect_batch = 1
+    detect_sdpa = False
+
+    def detect_languages(
+        self, clips: list[np.ndarray], sr: int, *, ahead: list[np.ndarray] | None = None,
+    ) -> list[tuple[str, float, list[tuple[str, float]]]]:
+        """``detect_language`` of each of `clips`, all in one encoder call and one decoder step, in sdpa attention
+        when ``detect_sdpa``: other kernels than one clip's in eager, so the probabilities round otherwise
+        (opt-det-batch: within 0.0041). The encoding is not kept (``_encode``'s last one goes too): a decode of
+        these samples encodes them as it would have. `ahead`: the clips asked next, their features made on the
+        CPU while the GPU encodes these."""
+        torch = _torch()
+        self._last_encoding = None
+        with torch.inference_mode(), self._sdpa_if(self.detect_sdpa):
+            enc = self._encode_many(list(clips), sr)  # queued on the GPU
+            if ahead:
+                self._features_ahead(list(ahead), sr)
+            ranked = self._language_probs_many(enc)
+        return [(r[0][0], r[0][1], r) for r in ranked]
 
     def transcribe(
         self, clip: np.ndarray, sr: int, *, language: str | None, beam_size: int,
-        keywords: list[str], word_timestamps: bool,
+        keywords: list[str], word_timestamps: bool, beat: float | None = None,
     ) -> WhisperTranscript:
         """Decode `clip` (<= 30 s at 16 kHz) in `language` (a Whisper language code), or in
-        the detected language when None. ValueError for a language the model lacks."""
+        the detected language when None. ValueError for a language the model lacks.
+        `beat`: the decoding is kept only when its mean log-probability is above this (the
+        second-language decoding of stt._whisper_chunk); one that cannot be is returned
+        without text, log-probability or words (``_finish``)."""
         if language is not None and language not in self._languages:
             raise ValueError(f"{language!r} is not a language token of this Whisper model")
         torch = _torch()
@@ -448,36 +2148,136 @@ class Whisper:
             probability = None
             if language is None:
                 (language, probability), *_rest = self._language_probs(enc)
-            init = [self._sot, self._languages[language], self._transcribe, self._no_timestamps]
+            return self._finish(enc, len(clip), language, probability, beam_size,
+                                self._prompt(keywords), word_timestamps, beat=beat)
+
+    def transcribe_many(
+        self, clips: list[np.ndarray], sr: int, *, language: str, beam_size: int,
+        keywords: list[str], word_timestamps: bool,
+    ) -> list[WhisperTranscript]:
+        """``transcribe`` of several clips in a given language: the encoder and the first
+        decode (temperature 0) run on all of them at once; the fallback attempts, scoring
+        and word timing clip by clip, as ``transcribe`` does them. A clip's result does not
+        depend on the others (Whisper pads every clip to 30 s and its decoder inputs all
+        start alike, so nothing is masked); batched kernels may round the floats differently
+        from one clip alone."""
+        if language not in self._languages:
+            raise ValueError(f"{language!r} is not a language token of this Whisper model")
+        if not clips:
+            return []
+        torch = _torch()
+        with torch.inference_mode():
+            enc = self._encode_many(clips, sr)
             prompt = self._prompt(keywords)
-            n_frames = min(_WHISPER_MAX_MEL_FRAMES, len(clip) // _WHISPER_HOP)
+            firsts = self._generate_many(enc, language, prompt, beam_size, 0.0,
+                                         timestamps=self.timestamped)
+            hidden = enc.last_hidden_state
+            outs = [  # each clip's own encoder output, in the container the encoder returned
+                self._finish(type(enc)(last_hidden_state=hidden[i : i + 1]), len(clip),
+                             language, None, beam_size, prompt, word_timestamps, first=firsts[i])
+                for i, clip in enumerate(clips)
+            ]
+        del enc, hidden
+        _trim_cuda_cache(torch)
+        return outs
 
-            def attempt(temperature: float) -> WhisperScore:
-                if self.timestamped:
-                    seq = self._generate(enc, language, prompt, beam_size, temperature,
-                                         timestamps=True)
-                    score = self._score(enc, prompt, init[:-1], seq, n_frames, attention=False)
-                    return replace(score, tokens=self._segment_text_tokens(seq),
-                                   token_probs=np.zeros(0))
-                tokens = self._generate(enc, language, prompt, beam_size, temperature)
-                return self._score(enc, prompt, init, tokens, n_frames, attention=False)
+    def _finish(
+        self, enc, n_samples: int, language: str, probability: float | None, beam_size: int,
+        prompt: list[int], word_timestamps: bool, *, first: list[int] | None = None,
+        beat: float | None = None,
+    ) -> WhisperTranscript:
+        """Steps 2 and 3 on one clip's encoder output (under inference_mode). `first`: the
+        tokens of the temperature-0 decode when it already ran (``transcribe_many``).
+        `beat`: the result is kept only when its mean log-probability is above this
+        (stt._whisper_chunk's second-language decoding): with no prompt, a sampling attempt
+        stops once its log-probabilities show that its mean is below SAMPLE_FLOOR's floor
+        (it fails, below `beat`), and a decoding whose result could not be kept comes back
+        without text, log-probability or words (``decode_against``)."""
+        init = [self._sot, self._languages[language], self._transcribe, self._no_timestamps]
+        n_frames = min(_WHISPER_MAX_MEL_FRAMES, n_samples // _WHISPER_HOP)
+        # Under eager attention an attempt's scoring pass is the word-timing pass itself (the
+        # same input, and eager computes the weights whether they are kept or not), so the
+        # attempts keep the alignment heads' weights and the kept attempt's serve the words:
+        # one teacher-forced pass less per clip. Not under sdpa (the timing pass is eager, the
+        # score's is not) nor with timestamp tokens (the timing pass leaves them out).
+        timing = (word_timestamps and bool(self._heads) and not self.timestamped
+                  and getattr(self.model.config, "_attn_implementation", None) in (None, "eager"))
+        floor = None
+        if (beat is not None and first is None and not self.timestamped and not prompt
+                and np.isfinite(beat)):
+            # the scoring pass's mean is over at most room + 1 values, each at most 0
+            room = self._max_tokens - len(init) - 1
+            bound = (room + 1) * min(float(beat), WHISPER_MIN_LOGPROB)
+            floor = (bound * (1 + SAMPLE_FLOOR_MARGIN) - SAMPLE_FLOOR_SLACK, room)
+        beam_no_speech: list[float] = []
 
-            best, silent = decode_with_fallback(attempt, self._decode)
-            if silent:
-                return WhisperTranscript("", language, probability, best.avg_logprob,
-                                         best.no_speech_prob)
-            words: list[WhisperWord] = []
-            if word_timestamps and self._heads and best.tokens:
+        def generate(temperature: float, timestamps: bool, bounded: bool = False,
+                     whole: bool = False):
+            if (first is not None and temperature == 0.0
+                    and not (whole and isinstance(first, _LoopCut))):
+                return first
+            kw: dict[str, object] = {"floor": floor} if bounded else {}
+            if whole:
+                kw["loop"] = False  # to its end (stt.loop_stop)
+            return self._generate(enc, language, prompt, beam_size, temperature,
+                                  timestamps=timestamps, **kw)
+
+        def attempt(temperature: float, bounded: bool = False,
+                    whole: bool = False) -> WhisperScore | None:
+            if self.timestamped:
+                seq = generate(temperature, True, whole=whole)
+                cut = isinstance(seq, _LoopCut)
+                score = self._score(enc, prompt, init[:-1], list(seq), n_frames, attention=False)
+                score = replace(score, tokens=self._segment_text_tokens(seq),
+                                token_probs=np.zeros(0))
+                return replace(score, cut=True) if cut else score
+            tokens = generate(temperature, False, bounded, whole)
+            if tokens is None:
+                return None  # stopped below the floor (_SampleFloor)
+            cut = isinstance(tokens, _LoopCut)
+            score = self._score(enc, prompt, init, list(tokens), n_frames,
+                                attention=timing and not cut)
+            if temperature == 0.0 and not beam_no_speech:
+                beam_no_speech.append(score.no_speech_prob)
+            return replace(score, cut=True) if cut else score
+
+        def whole(temperature: float) -> WhisperScore:
+            return attempt(temperature, whole=True)
+
+        if floor is None:
+            best, silent = decode_with_fallback(attempt, self._decode, whole)
+        else:
+            def bounded(temperature: float) -> WhisperScore | None:
+                # the beam attempt runs to its end and tells whether a stopped one could be silence
+                ok = (temperature > 0 and bool(beam_no_speech)
+                      and beam_no_speech[0] <= SAMPLE_FLOOR_MAX_NO_SPEECH)
+                return attempt(temperature, ok)
+
+            best, silent = decode_against(bounded, whole, self._decode, float(beat))
+            if best is None:  # its result's mean log-probability would be at most `beat`
+                return WhisperTranscript("", language, probability, None, None)
+        if silent:
+            return WhisperTranscript("", language, probability, best.avg_logprob,
+                                     best.no_speech_prob)
+        words: list[WhisperWord] = []
+        if word_timestamps and self._heads and best.tokens:
+            if best.weights is None:
                 best = self._score(enc, prompt, init, best.tokens, n_frames, attention=True)
-                words = align_words(
-                    best.tokens, best.weights, n_init=len(init), token_probs=best.token_probs,
-                    decode=self._decode, language=language, eot=self._eot,
-                    medfilt_width=self._medfilt,
-                )
+            words = align_words(
+                best.tokens, best.weights, n_init=len(init), token_probs=best.token_probs,
+                decode=self._decode, language=language, eot=self._eot,
+                medfilt_width=self._medfilt, device=self._median_device(),
+            )
         return WhisperTranscript(self._decode(best.tokens), language, probability,
                                  best.avg_logprob, best.no_speech_prob, words)
 
     # ----------------------------------------------------------------- helpers
+
+    def _median_device(self):
+        """The model's device when it is a CUDA one (word timing's median filter runs there),
+        else None."""
+        dev = getattr(self.model, "device", None)
+        return dev if getattr(dev, "type", None) == "cuda" else None
 
     def _decode(self, ids: list[int]) -> str:
         # no clean-up: "".join of the word texts must give the text back exactly
@@ -485,12 +2285,105 @@ class Whisper:
             ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
         )
 
-    def _encode(self, clip: np.ndarray, sr: int):
-        feats = self.processor.feature_extractor(
-            np.ascontiguousarray(clip, dtype=np.float32), sampling_rate=sr, return_tensors="pt"
+    def _features(self, clips: list[np.ndarray], sr: int):
+        """Log-mel features [len(clips), 128, 3000], each clip's own (as one clip alone):
+        those made ahead of the call for the same samples (``_features_ahead``), else made
+        here."""
+        torch = _torch()
+        feats = []
+        for clip in clips:
+            made = self._take_ahead(clip, sr)
+            feats.append(made if made is not None else self._cpu_features(clip, sr))
+        feats = feats[0] if len(feats) == 1 else torch.cat(feats)
+        return feats.to(self.model.device, self.model.dtype)
+
+    def _cpu_features(self, clip: np.ndarray, sr: int):
+        return self.processor.feature_extractor(
+            np.ascontiguousarray(clip, dtype=np.float32), sampling_rate=sr, return_tensors="pt",
         ).input_features
-        feats = feats.to(self.model.device, self.model.dtype)
-        return self.model.get_encoder()(feats)
+
+    def _features_ahead(self, clips: list[np.ndarray], sr: int, *, thread: bool = False,
+                        keep: bool = False) -> None:
+        """Make the CPU features of `clips` now (on this thread, or with `thread` on a
+        worker while this thread goes on) for the next _features calls on the same samples;
+        any made before and not taken yet are dropped, or with `keep` kept as well
+        (``forget_encoding`` drops them). A clip whose features fail here has them made
+        again when asked."""
+        made = list(getattr(self, "_ahead", None) or []) if keep else []
+        self._ahead = []
+        for clip in clips:
+            x = np.array(clip, dtype=np.float32, copy=True)  # the samples as asked now
+            if thread:
+                made.append((x, sr, _feature_pool().submit(self._cpu_features, x, sr)))
+                continue
+            try:
+                made.append((x, sr, self._cpu_features(x, sr)))
+            except Exception:  # noqa: BLE001, S112 - made again when asked
+                continue
+        self._ahead = made
+
+    def _take_ahead(self, clip: np.ndarray, sr: int):
+        """The features made ahead for these samples at this rate (taken once), or None."""
+        made = getattr(self, "_ahead", None)
+        if not made:
+            return None
+        for i, (x, rate, feats) in enumerate(made):
+            if rate == sr and x.shape == np.shape(clip) and np.array_equal(x, clip):
+                del made[i]
+                if isinstance(feats, concurrent.futures.Future):
+                    try:
+                        return feats.result()
+                    except Exception:  # noqa: BLE001 - made again by the caller
+                        return None
+                return feats
+        return None
+
+    # The last clip's encoder output is kept: the same audio asked again (language detection,
+    # then its decode; a second decode in another language; a fallback without the forced
+    # language) is encoded once. Off where the encoder takes more than the audio (DiCoW).
+    remember_encoding = True
+
+    def _encode(self, clip: np.ndarray, sr: int):
+        """One clip's encoder output (under inference_mode); the same samples at the same
+        rate as the last call give the output kept from it, which is what encoding them
+        again gives (the same kernels on the same input)."""
+        if not self.remember_encoding:
+            return self._encode_many([clip], sr)
+        last = getattr(self, "_last_encoding", None)
+        if (last is not None and last[1] == sr and last[0].shape == np.shape(clip)
+                and np.array_equal(last[0], clip)):
+            return last[2]
+        self._last_encoding = None  # the old one goes before the new one is made
+        enc = self._encode_many([clip], sr)
+        self._last_encoding = (np.array(clip, dtype=np.float32, copy=True), sr, enc)
+        return enc
+
+    def forget_encoding(self) -> None:
+        """Let the kept encoder output go (it holds GPU memory), and features made ahead."""
+        self._last_encoding = None
+        self._ahead = []
+
+    def kept_encoding(self):
+        """The last encoding kept (``_encode``) as (samples, rate, output type, last hidden state in
+        host memory), for ``seed_encoding`` on this model or on the same weights loaded again;
+        None when none is kept."""
+        last = getattr(self, "_last_encoding", None)
+        if last is None:
+            return None
+        clip, sr, enc = last
+        return clip, sr, type(enc), enc.last_hidden_state.to("cpu")
+
+    def seed_encoding(self, kept) -> None:
+        """`kept` (``kept_encoding``'s, of these weights) as the last encoding: those samples at
+        that rate asked next are not encoded again (``_encode`` compares the samples)."""
+        if kept is None or not self.remember_encoding:
+            return
+        clip, sr, kind, hidden = kept
+        self._last_encoding = None  # the old one goes before the new one is made
+        self._last_encoding = (clip, sr, kind(last_hidden_state=hidden.to(self.model.device)))
+
+    def _encode_many(self, clips: list[np.ndarray], sr: int):
+        return self.model.get_encoder()(self._features(clips, sr))
 
     def _language_probs(self, enc) -> list[tuple[str, float]]:
         """openai-whisper's detect_language: the decoder's logits after
@@ -502,6 +2395,17 @@ class Whisper:
         idx = torch.tensor([self._languages[c] for c in codes], device=logits.device)
         probs = torch.softmax(logits[0, -1].float()[idx], dim=-1).cpu().numpy()
         return sorted(zip(codes, (float(p) for p in probs)), key=lambda cp: -cp[1])
+
+    def _language_probs_many(self, enc) -> list[list[tuple[str, float]]]:
+        """``_language_probs`` of every row of an encoder output of several clips, in one decoder step."""
+        torch = _torch()
+        n = int(enc.last_hidden_state.shape[0])
+        ids = torch.full((n, 1), self._sot, device=self.model.device, dtype=torch.long)
+        logits = self.model(encoder_outputs=enc, decoder_input_ids=ids, use_cache=False).logits
+        codes = list(self._languages)
+        idx = torch.tensor([self._languages[c] for c in codes], device=logits.device)
+        probs = torch.softmax(logits[:, -1].float()[:, idx], dim=-1).cpu().numpy()
+        return [sorted(zip(codes, (float(p) for p in row)), key=lambda cp: -cp[1]) for row in probs]
 
     def _prompt(self, keywords: list[str]) -> list[int]:
         """<|startofprev|> + the keywords' tokens (the last _WHISPER_MAX_PROMPT of them)."""
@@ -515,8 +2419,27 @@ class Whisper:
 
     def _generate(
         self, enc, language: str, prompt: list[int], beam_size: int, temperature: float,
-        *, timestamps: bool = False,
-    ) -> list[int]:
+        *, timestamps: bool = False, floor: tuple[float, int] | None = None, loop: bool = True,
+    ) -> list[int] | None:
+        kw = {} if loop else {"loop": False}
+        return self._generate_many(enc, language, prompt, beam_size, temperature,
+                                   timestamps=timestamps, floor=floor, **kw)[0]
+
+    def _generate_many(
+        self, enc, language: str, prompt: list[int], beam_size: int, temperature: float,
+        *, timestamps: bool = False, floor: tuple[float, int] | None = None, loop: bool = True,
+    ) -> list[list[int] | None]:
+        """The tokens generated for each row of `enc`. Sampling (temperature above 0) draws
+        from a generator seeded alike every time, so a fallback decode is reproducible; the
+        global random state is left as it was. `floor` (sampling only): (the floor, the most
+        tokens summed); a row whose sum of token log-probabilities falls below it stops there
+        and is None (_SampleFloor: the tokens it drew up to then are the same). `loop`: under
+        loop_stop, a decode ends a row once it loops, which then gives a _LoopCut (``_LoopStop``; the tokens up to there
+        are the same, and every other row's). Under loop_ended a beam decode is cut even after one of its hypotheses
+        ended (not with timestamp tokens): where that ended hypothesis is then the best, the decode runs again whole.
+        A cut loop that is the best one is taken to stay the best to the token limit, as a rule: its mean
+        log-probability rises as it repeats (each repeat near certain) while an ended hypothesis's stays put (not
+        exact where it falls instead, or where a running hypothesis would still have ended; opt-loop-probe's escapes)."""
         torch = _torch()
         from transformers.modeling_outputs import BaseModelOutput
 
@@ -527,15 +2450,167 @@ class Whisper:
             kwargs.update(num_beams=1, top_k=0)
         else:
             kwargs["num_beams"] = beam_size
-        out = self.model.generate(
-            # a fresh container: generate expands encoder outputs for beam search in place
-            encoder_outputs=BaseModelOutput(last_hidden_state=enc.last_hidden_state),
-            language=f"<|{language}|>", task="transcribe", return_timestamps=timestamps,
-            temperature=temperature, **kwargs,
-        )
+            floor = None
+        stops: list = []
+        cuts: list = []
+        loop = loop and self.loop_stop
+
+        @contextlib.contextmanager
+        def graphed(graph):
+            # graph_eager: eager attention inside the decode (not the encoder, which ran before)
+            with self._eager() if self.graph_eager else contextlib.nullcontext(), \
+                    graph.active(group=1 if temperature > 0 else beam_size):
+                yield
+
+        def run(graph):
+            lag = self._lagged() if temperature <= 0 and beam_size > 1 else None
+            if lag is None:
+                return attempt(graph, None)
+            try:
+                return attempt(graph, lag)
+            except IndexError as exc:  # a step past generate's buffers: the decode again, at once
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "Whisper's late stop check off after IndexError: %s", str(exc)[:300])
+                self._lag_off = True
+                return attempt(graph, None)
+
+        def attempt(graph, lag):
+            extra: dict[str, object] = {}
+            ctx = contextlib.nullcontext()
+            if graph is not None:
+                # one cache length for every call, so one captured step serves them all
+                extra = {"cache_implementation": "static", "max_cache_len": self._max_tokens,
+                         "disable_compile": True}
+                ctx = graphed(graph)
+            criteria: list = []
+            if floor is not None:  # a new one for every run (a failed graph decode's is dropped)
+                stop = _sample_floor_class()(floor[0], temperature, self._eot, floor[1])
+                stops[:] = [stop]
+                criteria.append(stop)
+                extra.update(logits_processor=_processors([stop.processor]))
+            if loop:  # likewise
+                cut = _loop_stop_class()(
+                    lambda ids: self._loop_text(ids, timestamps), self._eot,
+                    1 if temperature > 0 else beam_size, enc.last_hidden_state.shape[0],
+                    past_ended=self.loop_ended and not timestamps)
+                cuts[:] = [cut]
+                criteria.append(cut)
+            if criteria:
+                from transformers import StoppingCriteriaList
+
+                extra.update(stopping_criteria=StoppingCriteriaList(criteria))
+            late = lag.active(self.model) if lag is not None else contextlib.nullcontext()
+            with _seeded(torch, self.model.device, enabled=temperature > 0), ctx, late:
+                return self.model.generate(
+                    # a fresh container: generate expands encoder outputs for beam search in place
+                    encoder_outputs=BaseModelOutput(last_hidden_state=enc.last_hidden_state),
+                    language=f"<|{language}|>", task="transcribe", return_timestamps=timestamps,
+                    temperature=temperature, **kwargs, **extra,
+                )
+
+        graph = self._whisper_graph()
+        out = None
+        self._kept_cross = None
+        if graph is not None:
+            try:
+                out = run(graph)
+                self._note_cross(graph, enc.last_hidden_state)
+            except Exception as exc:  # decoded through generate's own steps instead
+                if whisper_batch_cut(exc):
+                    raise  # generate's, not the graph's: the caller decodes the rows alone
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "CUDA graph decoding off for Whisper after %s: %s", type(exc).__name__,
+                    str(exc)[:300])
+                self._wgraph, self._wgraph_off = None, True
+        if out is None:
+            out = run(None)
         seq = out["sequences"] if isinstance(out, dict) else getattr(out, "sequences", out)
-        ids = [int(t) for t in seq[0].tolist()]
-        return self._timestamped_tokens(ids) if timestamps else self._text_tokens(ids)
+        rows = [[int(t) for t in row] for row in seq.tolist()]
+        pick = self._timestamped_tokens if timestamps else self._text_tokens
+        picked: list[list[int] | None] = [pick(ids) for ids in rows]
+        if stops and stops[0].total is not None:
+            low = (stops[0].total < stops[0].floor).tolist()
+            picked = [None if low[i] else ids for i, ids in enumerate(picked)]
+        if cuts and any(n is not None and cuts[0].unsure[i] and picked[i] is not None and len(picked[i]) < n
+                        for i, n in enumerate(cuts[0].fired)):
+            # a hypothesis that ended before the cut scored above the cut loop (its text is shorter than the
+            # cut): run on, the loop could have overtaken it, so the decode runs again whole (the same rows)
+            return self._generate_many(enc, language, prompt, beam_size, temperature, timestamps=timestamps,
+                                       floor=floor, loop=False)
+        if cuts:  # a clip's tokens to where it was ended as a loop: its n generated ones (a
+            # batch pads a row that ended before the longest)
+            for i, n in enumerate(cuts[0].fired):
+                if n is not None and picked[i] is not None:
+                    picked[i] = _LoopCut(picked[i][:n])
+        return picked
+
+    def _note_cross(self, graph: _WhisperGraph, hidden) -> None:
+        """After a graph decode of the rows of `hidden` (the encoder output generate was given):
+        its step, which holds each row's cross-attention keys and values, for the scoring passes
+        on those rows (``_kept_projections``)."""
+        step = graph.last_step() if graph.last_step is not None else None
+        if (step is None or not self.keep_cross or not step.split or not step.cross_ready
+                or hidden.dim() != 3 or step.cross[0][0].shape[0] != hidden.shape[0]
+                or step.enc_len != hidden.shape[1] or not hidden.is_contiguous()):
+            return
+        self._kept_cross = (weakref.ref(hidden), weakref.ref(step), step.epoch)
+
+    @contextlib.contextmanager
+    def _kept_projections(self, x):
+        """Within: the decoder layers' cross-attention projections (k_proj, v_proj) of `x`, one
+        row of the encoder output the last graph decode was given, are that decode's own (its
+        step's keys and values of that row) instead of computed again; any other input is
+        projected as before. Each row's keys and values were projected from that row alone
+        (``_cross_attention`` with ``split``), the same GEMM on the same values as here, so the
+        pass is the same bit for bit (review SMW-01). Nothing changes when the step has begun
+        another call since, was dropped, or `x` is not such a row."""
+        found = None
+        kept = self._kept_cross
+        if kept is not None and x.dim() == 3 and x.shape[0] == 1:
+            hidden, step = kept[0](), kept[1]()
+            if (hidden is not None and step is not None and step.epoch == kept[2]
+                    and step.cross_ready and x.shape[1:] == hidden.shape[1:]
+                    and x.dtype == hidden.dtype and x.device == hidden.device
+                    and x.stride() == hidden.stride()):
+                row = hidden.stride(0) * hidden.element_size()
+                off = x.data_ptr() - hidden.data_ptr()
+                if off >= 0 and off % row == 0 and off // row < hidden.shape[0]:
+                    found = (step, off // row)
+        if found is None:
+            yield
+            return
+        step, j = found
+        t, d = int(x.shape[1]), int(x.shape[2])
+        patched = []
+
+        def kept_proj(plain, buf):
+            def proj(inp):
+                if (inp.data_ptr() == x.data_ptr() and inp.shape == x.shape
+                        and inp.stride() == x.stride() and inp.dtype == x.dtype):
+                    # [1, heads, t, head_dim] -> the projection's own [1, t, d]
+                    return buf[j : j + 1].transpose(1, 2).reshape(1, t, d)
+                return plain(inp)
+
+            return proj
+
+        try:
+            for layer in self.model.get_decoder().layers:
+                attn = layer.encoder_attn
+                keys, values = step.cross[attn.layer_idx]
+                for lin, buf in ((attn.k_proj, keys), (attn.v_proj, values)):
+                    patched.append((lin, lin.__dict__.get("forward")))
+                    lin.forward = kept_proj(lin.forward, buf)
+            yield
+        finally:
+            for lin, before in reversed(patched):
+                if before is None:
+                    del lin.forward
+                else:
+                    lin.forward = before
 
     def _text_tokens(self, ids: list[int]) -> list[int]:
         """The text tokens of a generated sequence: after the last <|notimestamps|> (when
@@ -562,9 +2637,9 @@ class Whisper:
                 out.append(t)
         return out
 
-    def _segment_text_tokens(self, seq: list[int]) -> list[int]:
-        """The text tokens of a timestamped sequence: its segments' texts, each starting
-        with a space (the word boundary the timestamp tokens marked), tokenized again."""
+    def _segment_text(self, seq: list[int]) -> str:
+        """The text of a timestamped sequence: its segments' texts, each starting with a
+        space (the word boundary the timestamp tokens marked)."""
         parts: list[str] = []
         cur: list[int] = []
         for t in [*seq, self._eot]:
@@ -573,17 +2648,31 @@ class Whisper:
             elif cur:
                 parts.append(self._decode(cur))
                 cur = []
-        text = "".join(p if p[:1].isspace() else " " + p for p in parts if p.strip())
+        return "".join(p if p[:1].isspace() else " " + p for p in parts if p.strip())
+
+    def _segment_text_tokens(self, seq: list[int]) -> list[int]:
+        """The text tokens of a timestamped sequence: ``_segment_text`` tokenized again."""
+        text = self._segment_text(seq)
         if not text:
             return []
         return [int(i) for i in self.processor.tokenizer.encode(text, add_special_tokens=False)]
+
+    def _loop_text(self, ids: list[int], timestamps: bool) -> str:
+        """The text stt.loop_stop reads of a generated row (prompt and start tokens
+        included): that of its text tokens, or with timestamp tokens its segments' text (the
+        text the fallback's repetition test reads of the tokens up to there: decoded, a
+        retokenized text gives itself back)."""
+        if timestamps:
+            return self._segment_text(self._timestamped_tokens(ids))
+        return self._decode(self._text_tokens(ids))
 
     def _score(
         self, enc, prompt: list[int], init: list[int], tokens: list[int], n_frames: int, *,
         attention: bool,
     ) -> WhisperScore:
         """Teacher-forced pass over prompt + start tokens + `tokens` + <|endoftext|>
-        (`tokens` may hold timestamp tokens: their token_probs are meaningless)."""
+        (`tokens` may hold timestamp tokens: their token_probs are meaningless). `attention`:
+        under eager attention, with the alignment heads' cross-attention (``weights``)."""
         torch = _torch()
         room = self._max_tokens - len(init) - 1
         tokens = tokens[:room]  # a runaway decode that never ended
@@ -592,10 +2681,14 @@ class Whisper:
         ids = prompt + init + tokens + [self._eot]
         sot = len(prompt)
         first = sot + len(init)  # position of the first text token
-        out = self.model(
-            encoder_outputs=enc, decoder_input_ids=torch.tensor([ids], device=self.model.device),
-            use_cache=False, output_attentions=attention,
-        )
+        with self._eager() if attention else contextlib.nullcontext(), \
+                self._head_weights(self._heads if attention else []) as kept, \
+                self._kept_projections(enc.last_hidden_state):
+            out = self.model(
+                encoder_outputs=enc,
+                decoder_input_ids=torch.tensor([ids], device=self.model.device),
+                use_cache=False,
+            )
         logits = out.logits[0].float()
         targets = torch.tensor(tokens + [self._eot], device=logits.device)
         steps = logits[first - 1 : first + len(tokens)]  # position p predicts token p + 1
@@ -606,20 +2699,73 @@ class Whisper:
         token_probs = text[torch.arange(len(tokens), device=text.device),
                            targets[: len(tokens)].clamp(max=self._eot - 1)]
         weights = None
-        cross = getattr(out, "cross_attentions", None) if attention else None
-        if cross is not None and self._heads:
-            w = torch.stack([cross[lay][0, head] for lay, head in self._heads])
+        if attention and self._heads and all(h in kept for h in self._heads):
+            w = torch.stack([kept[lay, head] for lay, head in self._heads])
             weights = w[:, sot:, : max(1, n_frames // 2)].float().cpu().numpy()
         return WhisperScore(
             tokens, float(logp.mean()), float(no_speech),
             token_probs.cpu().numpy().astype(np.float64), weights,
         )
 
+    @contextlib.contextmanager
+    def _head_weights(self, heads: list[tuple[int, int]]):
+        """Within: a dict filled by each forward with {(layer, head): that head's
+        cross-attention weights [tokens, frames]} for `heads`, copied out of the layer's
+        weights by a forward hook on its cross-attention (eager computes the weights whether
+        or not output_attentions keeps them; keeping them held every layer's self- and
+        cross-attention weights to the end of the pass, about 1 GB at 448 tokens on
+        large-v3). Nothing is kept from an attention that gives no weights (sdpa)."""
+        kept: dict[tuple[int, int], object] = {}
+        if not heads:
+            yield kept
+            return
+        by_layer: dict[int, list[int]] = {}
+        for lay, head in heads:
+            by_layer.setdefault(lay, []).append(head)
+        layers = self.model.get_decoder().layers
+        handles = []
+        for lay, hs in by_layer.items():
+            def keep(_module, _args, out, lay=lay, hs=hs):
+                w = out[1] if isinstance(out, tuple) and len(out) > 1 else None
+                if w is not None:
+                    picked = w[0, hs]  # a copy (list index): the layer's weights can go
+                    for i, head in enumerate(hs):
+                        kept[lay, head] = picked[i]
+            handles.append(layers[lay].encoder_attn.register_forward_hook(keep))
+        try:
+            yield kept
+        finally:
+            for h in handles:
+                h.remove()
+
+
+# Scripts written with a small alphabet of three-byte UTF-8 letters: Indic (Devanagari to
+# Sinhala), Thai, Lao, Tibetan, Myanmar, Georgian, Ethiopic, Khmer.
+_SMALL_ALPHABET_3_BYTES = re.compile("[ऀ-ჿሀ-᎟ក-៿]")
+
 
 def compression_ratio(text: str) -> float:
-    """openai-whisper's repetition measure: UTF-8 length over its zlib-compressed length."""
+    """openai-whisper's repetition measure: UTF-8 length over its zlib-compressed length.
+
+    In a script of _SMALL_ALPHABET_3_BYTES the UTF-8 bytes of natural text repeat as
+    English said twice does (every letter's lead bytes are the same few), so the ratio is
+    the lower of that and the same measure over the text with each of its characters as one
+    byte (2026-11-19: 3 to 6 sentences, 10-35 s of speech, of FLEURS and Common Voice Tamil
+    and Georgian are 2.5-3.0 in UTF-8, every one of them over WHISPER_MAX_COMPRESSION and
+    some over REPEAT_KEEP_MAX_COMPRESSION, so every Tamil chunk was decoded at every
+    temperature and some were dropped as loops; with a byte per character they are 1.5-1.6,
+    as English and German are, while a loop stays past 20). Other text is measured as
+    before, to the bit."""
     data = text.encode("utf-8")
-    return len(data) / len(zlib.compress(data)) if data else 0.0
+    if not data:
+        return 0.0
+    ratio = len(data) / len(zlib.compress(data))
+    if _SMALL_ALPHABET_3_BYTES.search(text):
+        chars = sorted(set(text))
+        if len(chars) <= 256:
+            one = text.translate({ord(c): i for i, c in enumerate(chars)}).encode("latin-1")
+            ratio = min(ratio, len(one) / len(zlib.compress(one)))
+    return ratio
 
 
 def transcript_problem(text: str, n_tokens: int | None = None,
@@ -637,7 +2783,8 @@ def transcript_problem(text: str, n_tokens: int | None = None,
 
 
 def decode_with_fallback(
-    attempt: Callable[[float], WhisperScore], decode: Callable[[list[int]], str]
+    attempt: Callable[[float], WhisperScore], decode: Callable[[list[int]], str],
+    whole: Callable[[float], WhisperScore] | None = None,
 ) -> tuple[WhisperScore, bool]:
     """Decode at each of WHISPER_TEMPERATURES until a result is neither repetitive nor
     improbable; (result, is silence). Silence (no_speech_prob > WHISPER_NO_SPEECH with a
@@ -646,20 +2793,131 @@ def decode_with_fallback(
     REPEAT_KEEP_MAX_COMPRESSION, so a sentence said twice (2.5) still wins over the
     high-temperature samples, which do not repeat because they are noise in many scripts.
 
+    An attempt ended as a loop (``cut``, stt.loop_stop) fails as a loop; `whole` decodes it
+    again to its end where its own mean log-probability could decide: when it may be
+    silence (no_speech_prob over WHISPER_NO_SPEECH), and when every attempt fails with none
+    loop-free (the attempts are then gone through again in order, each cut one whole).
+
     Adapted from openai-whisper (MIT, whisper/transcribe.py decode_with_fallback) and
     faster-whisper (MIT, faster_whisper/transcribe.py generate_with_fallback: the choice of
     the best failed attempt)."""
     tried: list[tuple[bool, WhisperScore]] = []
     for temperature in WHISPER_TEMPERATURES:
         result = attempt(temperature)
+        if result.cut:
+            if whole is None:
+                raise ValueError("a decode cut short as a loop, and nothing to decode it whole")
+            if result.no_speech_prob <= WHISPER_NO_SPEECH:
+                tried.append((False, result))
+                _drop_unchosen_weights(tried)
+                continue
+            result = whole(temperature)
         if result.no_speech_prob > WHISPER_NO_SPEECH and result.avg_logprob < WHISPER_MIN_LOGPROB:
             return result, True
         ratio = compression_ratio(decode(result.tokens))
         if ratio <= WHISPER_MAX_COMPRESSION and result.avg_logprob >= WHISPER_MIN_LOGPROB:
             return result, False
         tried.append((ratio <= REPEAT_KEEP_MAX_COMPRESSION, result))
+        del result  # in `tried` now (or its copy without weights), not held through the next
+        _drop_unchosen_weights(tried)
+    if not any(no_loop for no_loop, _r in tried) and any(r.cut for _no_loop, r in tried):
+        assert whole is not None
+        done = iter(tried)
+
+        def replay(temperature: float) -> WhisperScore:
+            _no_loop, r = next(done)
+            return whole(temperature) if r.cut else r
+
+        return decode_with_fallback(replay, decode)
     pool = [r for no_loop, r in tried if no_loop] or [r for _no_loop, r in tried]
     return max(pool, key=lambda r: r.avg_logprob), False
+
+
+def _drop_unchosen_weights(tried: list[tuple[bool, WhisperScore]]) -> None:
+    """Of the failed attempts so far only the one decode_with_fallback's choice would take can
+    still be taken (a later attempt can only replace it), so the others let go of their
+    alignment weights (up to 27 MB each at 448 tokens; review SMW-14). Same pool, key and
+    tie (the first) as the choice; an attempt cut short as a loop has no weights and its
+    mean is not the whole decode's, so it is not the choice here."""
+    pool = ([k for k, (no_loop, _r) in enumerate(tried) if no_loop]
+            or [k for k, (_no_loop, r) in enumerate(tried) if not r.cut])
+    if not pool:
+        return
+    best = max(pool, key=lambda k: tried[k][1].avg_logprob)
+    for k, (no_loop, r) in enumerate(tried):
+        if k != best and r.weights is not None:
+            tried[k] = (no_loop, replace(r, weights=None))
+
+
+def decode_against(
+    attempt: Callable[[float], WhisperScore | None], full: Callable[[float], WhisperScore],
+    decode: Callable[[list[int]], str], beat: float,
+) -> tuple[WhisperScore | None, bool]:
+    """decode_with_fallback for a decoding whose result is kept only when its mean
+    log-probability is above `beat` (stt.alt_sample_floor): (result, is silence) as
+    decode_with_fallback gives them, or (None, False) where its result's mean would be at
+    most `beat`. `attempt` may give None for a sampling attempt it stopped early, only when
+    that attempt's mean log-probability is sure to be below both WHISPER_MIN_LOGPROB and
+    `beat` and the attempt is sure not to be silence (Whisper._finish): such an attempt fails,
+    as it would have run to its end, so the same temperatures are tried in the same order
+    (each sampling attempt is seeded alike: a stopped one changes no later one) and the
+    first that passes, or silence, is decode_with_fallback's. When every attempt fails,
+    decode_with_fallback keeps the most probable that is no loop, or of all when every one
+    loops: a stopped attempt, below `beat`, cannot be kept by the comparison, but whether it
+    loops decides that pool. That is known unless no finished attempt is a loop-free one and
+    the most probable finished one is above `beat`; there `full` runs the stopped attempts
+    to their end and decode_with_fallback chooses among them all."""
+    tried: list[tuple[bool | None, WhisperScore | None]] = []
+    for temperature in WHISPER_TEMPERATURES:
+        result = attempt(temperature)
+        if result is None:  # failed, below beat; whether it loops is not known
+            tried.append((None, None))
+            continue
+        if result.cut:  # a loop (stt.loop_stop); its own mean not known (decode_with_fallback)
+            if result.no_speech_prob <= WHISPER_NO_SPEECH:
+                tried.append((False, result))
+                _drop_weights_against(tried)
+                continue
+            result = full(temperature)
+        if result.no_speech_prob > WHISPER_NO_SPEECH and result.avg_logprob < WHISPER_MIN_LOGPROB:
+            return result, True
+        ratio = compression_ratio(decode(result.tokens))
+        if ratio <= WHISPER_MAX_COMPRESSION and result.avg_logprob >= WHISPER_MIN_LOGPROB:
+            return result, False
+        tried.append((ratio <= REPEAT_KEEP_MAX_COMPRESSION, result))
+        del result
+        _drop_weights_against(tried)
+    cut = any(r is not None and r.cut for _no_loop, r in tried)
+    known = [r for _no_loop, r in tried if r is not None and not r.cut]
+    if len(known) == len(tried):  # none stopped: decode_with_fallback's choice
+        pool = [r for no_loop, r in tried if no_loop] or known
+        return max(pool, key=lambda r: r.avg_logprob), False
+    loose = [r for no_loop, r in tried if r is not None and no_loop]
+    if loose:  # the pool is the loop-free attempts, the stopped ones' below every kept one
+        best = max(loose, key=lambda r: r.avg_logprob)
+        return (best, False) if best.avg_logprob > beat else (None, False)
+    if not cut and (not known or max(r.avg_logprob for r in known) <= beat):
+        return None, False  # the choice, whichever pool it is from, is at most beat
+    done = iter(tried)
+
+    def replay(temperature: float) -> WhisperScore:
+        _no_loop, r = next(done)
+        return r if r is not None and not r.cut else full(temperature)
+
+    return decode_with_fallback(replay, decode)
+
+
+def _drop_weights_against(tried: list[tuple[bool | None, WhisperScore | None]]) -> None:
+    """_drop_unchosen_weights for decode_against's attempts: only the most probable finished
+    attempt that is no loop and the most probable finished one of all can still be kept
+    (whatever the stopped ones are); the others let go of their alignment weights."""
+    finished = [k for k, (_no_loop, r) in enumerate(tried) if r is not None and not r.cut]
+    loose = [k for k in finished if tried[k][0]]
+    keep = {max(ks, key=lambda k: tried[k][1].avg_logprob) for ks in (loose, finished) if ks}
+    for k in finished:
+        no_loop, r = tried[k]
+        if k not in keep and r.weights is not None:
+            tried[k] = (no_loop, replace(r, weights=None))
 
 
 # --------------------------------------------------- Whisper word timings (pure numpy)
@@ -669,44 +2927,96 @@ def decode_with_fallback(
 # (split_to_word_tokens, split_tokens_on_unicode, split_tokens_on_spaces).
 
 
-def median_filter(x: np.ndarray, width: int) -> np.ndarray:
+def median_filter(x: np.ndarray, width: int, device=None) -> np.ndarray:
     """Median over windows of `width` along the last axis, edges reflected without
-    repeating the edge sample (torch's "reflect", scipy's "mirror")."""
+    repeating the edge sample (torch's "reflect", scipy's "mirror"). `device`: a CUDA
+    device to compute it on (a median picks one of its window's values, so where it is
+    computed changes no value; scipy took 55 ms for a 30 s window's 10 heads x 66 rows,
+    opt-align 2026-11-17); anything else, or a failure there, computes it with scipy."""
     if width <= 1 or x.shape[-1] <= width // 2:
         return x
+    if device is not None:
+        out = _median_filter_torch(x, width, device)
+        if out is not None:
+            return out
     from scipy.ndimage import median_filter as _scipy_median
 
     return _scipy_median(x, size=(1,) * (x.ndim - 1) + (width,), mode="mirror")
+
+
+_MEDIAN_PIECE_BYTES = 16 << 20  # the windows of one piece on the device (unfold's copy)
+
+
+def _median_filter_torch(x: np.ndarray, width: int, device) -> np.ndarray | None:
+    """``median_filter`` on `device` (CUDA only), piece by piece; None when torch or the
+    device cannot do it."""
+    try:
+        import torch
+        import torch.nn.functional as F
+
+        dev = torch.device(device)
+        if dev.type != "cuda" or not torch.cuda.is_available():
+            return None
+        h = width // 2
+        flat = np.ascontiguousarray(x).reshape(-1, x.shape[-1])
+        out = np.empty_like(flat)
+        step = max(1, _MEDIAN_PIECE_BYTES // (flat.shape[1] * width * flat.itemsize))
+        with torch.inference_mode():
+            for a in range(0, flat.shape[0], step):
+                t = torch.from_numpy(flat[a : a + step]).to(dev)
+                padded = F.pad(t[None], (h, h), mode="reflect")[0]
+                out[a : a + step] = padded.unfold(-1, width, 1).median(dim=-1).values.cpu().numpy()
+        return out.reshape(x.shape)
+    except Exception:  # noqa: BLE001 - no torch, a stand-in, CUDA out of memory: scipy's
+        return None
 
 
 def dtw(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Cheapest monotonic path through cost matrix `x` (rows: tokens, columns: frames) from
     (0, 0) to the last cell; (row indices, column indices) along it. openai-whisper's
     dtw_cpu + backtrace, same recurrence and tie-breaking, computed one anti-diagonal at a
-    time instead of cell by cell."""
+    time instead of cell by cell. The costs and the steps taken are stored by anti-diagonal
+    (``cost[d, i]`` is cell (i, d - i)), so each diagonal reads its three neighbours as
+    slices and writes into kept buffers (2.8x the speed of gathering them by index on the
+    laptop; opt-align, 2026-11-17)."""
     n, m = x.shape
-    cost = np.full((n + 1, m + 1), np.inf)
-    trace = np.full((n + 1, m + 1), -1, dtype=np.int8)
+    cost = np.full((n + m + 1, n + 1), np.inf)
+    diagonal = np.zeros((n + m + 1, n + 1), dtype=bool)  # came from (i - 1, j - 1)
+    above = np.zeros((n + m + 1, n + 1), dtype=bool)  # came from (i - 1, j); else from the left
     cost[0, 0] = 0.0
+    rows_, cols_ = np.meshgrid(np.arange(1, n + 1), np.arange(1, m + 1), indexing="ij")
+    skewed = np.zeros((n + m + 1, n + 1))  # skewed[i + j, i] = x[i - 1, j - 1]
+    skewed[rows_ + cols_, rows_] = x
+    lt_a = np.empty(n + 1, dtype=bool)
+    lt_b = np.empty(n + 1, dtype=bool)
+    less, both, where = np.less, np.logical_and, np.where
     for d in range(2, n + m + 1):
-        i = np.arange(max(1, d - m), min(n, d - 1) + 1)
-        j = d - i
-        c0, c1, c2 = cost[i - 1, j - 1], cost[i - 1, j], cost[i, j - 1]
-        t = np.where((c0 < c1) & (c0 < c2), 0, np.where((c1 < c0) & (c1 < c2), 1, 2))
-        cost[i, j] = x[i - 1, j - 1] + np.where(t == 0, c0, np.where(t == 1, c1, c2))
-        trace[i, j] = t
-    trace[0, :] = 2
-    trace[:, 0] = 1
+        lo, hi = max(1, d - m), min(n, d - 1)  # the rows i of the cells (i, d - i) inside
+        k = hi - lo + 1
+        c0 = cost[d - 2, lo - 1 : hi]  # (i - 1, j - 1)
+        c1 = cost[d - 1, lo - 1 : hi]  # (i - 1, j)
+        c2 = cost[d - 1, lo : hi + 1]  # (i, j - 1)
+        t0, t1 = diagonal[d, lo : hi + 1], above[d, lo : hi + 1]
+        less(c0, c1, out=lt_a[:k])
+        less(c0, c2, out=lt_b[:k])
+        both(lt_a[:k], lt_b[:k], out=t0)
+        less(c1, c0, out=lt_a[:k])
+        less(c1, c2, out=lt_b[:k])
+        both(lt_a[:k], lt_b[:k], out=t1)
+        np.add(skewed[d, lo : hi + 1], where(t0, c0, where(t1, c1, c2)), out=cost[d, lo : hi + 1])
     i, j = n, m
     rows: list[int] = []
     cols: list[int] = []
     while i > 0 or j > 0:
         rows.append(i - 1)
         cols.append(j - 1)
-        step = trace[i, j]
-        if step == 0:
+        if i == 0:  # row 0: from the left
+            j -= 1
+        elif j == 0:  # column 0: from above
+            i -= 1
+        elif diagonal[i + j, i]:
             i, j = i - 1, j - 1
-        elif step == 1:
+        elif above[i + j, i]:
             i -= 1
         else:
             j -= 1
@@ -770,6 +3080,7 @@ class _Timing:
 def align_words(
     tokens: list[int], weights: np.ndarray | None, *, n_init: int, token_probs: np.ndarray,
     decode: Callable[[list[int]], str], language: str, eot: int, medfilt_width: int = 7,
+    device=None,
 ) -> list[WhisperWord]:
     """Words of `tokens` with times (seconds from the clip start) and probabilities.
 
@@ -781,14 +3092,15 @@ def align_words(
     that predict each text token (<|notimestamps|> .. last text token) gives the frame at
     which each token starts; a word lasts from its first token's start to the next word's.
     Long words at sentence ends and a first word stretched over leading silence are cut to
-    twice the median word duration; punctuation joins its neighbouring word."""
+    twice the median word duration; punctuation joins its neighbouring word. `device`: where
+    the median filter may run (``median_filter``)."""
     if not tokens or weights is None or weights.ndim != 3 or weights.shape[-1] == 0:
         return []
     w = np.asarray(weights, dtype=np.float64)
     w = w / np.maximum(w.sum(axis=-1, keepdims=True), 1e-12)
     std = w.std(axis=-2, keepdims=True)
     w = (w - w.mean(axis=-2, keepdims=True)) / np.where(std > 0, std, 1.0)
-    matrix = median_filter(w, medfilt_width).mean(axis=0)[n_init - 1 : -1]
+    matrix = median_filter(w, medfilt_width, device).mean(axis=0)[n_init - 1 : -1]
     if matrix.shape[0] != len(tokens) + 1:
         return []
     text_idx, time_idx = dtw(-matrix)
@@ -874,8 +3186,10 @@ class QwenAligner:
             getattr(transformers, "Qwen3ASRForTokenClassification", None)
             or transformers.AutoModelForTokenClassification
         )
+        _tokjson.install()  # tokenizer.json's added tokens read from its head (no added_tokens_decoder)
+        _qwen_cu.install()  # its audio encoder's attention windows made on the CPU (audioanalizer._qwen_cu)
         processor = transformers.AutoProcessor.from_pretrained(repo, **kw)
-        model = model_cls.from_pretrained(repo, dtype=dtype, **kw).to(device)
+        model = _from_pretrained(model_cls, repo, device, dtype=dtype, **kw)
         model.eval()
         return cls(processor, model, device)
 
@@ -896,9 +3210,13 @@ class QwenAligner:
         )
         if not word_lists or not word_lists[0]:
             return []
+        mask = inputs.get("input_features_mask")  # before the move: its windows made on the CPU
         inputs = inputs.to(self.model.device, self.model.dtype)
+        _qwen_cu.remember(self.model, mask, inputs.get("input_features_mask"))
         with torch.inference_mode():
-            outputs = self.model(**inputs)
+            # one pass, nothing generated after it: no key/value cache made (opt-align-prof, 120 clips of
+            # ICSI Bns001: the same logits bit for bit, 1.035x a call)
+            outputs = self.model(**inputs, use_cache=False)
         result = self.processor.decode_forced_alignment(
             logits=outputs.logits, input_ids=inputs["input_ids"], word_lists=word_lists,
             timestamp_token_id=self.model.config.timestamp_token_id,

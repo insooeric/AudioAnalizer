@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("dataset", help="esb:<config>:<split> | fleurs:<lang_dir> | meeting:<AMI id>")
     ap.add_argument("-o", "--output", type=Path, required=True)
-    ap.add_argument("--model", default="scribe_v2", help="Scribe model_id (scribe_v1, scribe_v2)")
+    ap.add_argument("--model", default="scribe_v3", help="Scribe model_id (scribe_v3, the newest batch model; scribe_v2)")
     ap.add_argument("--data", type=Path, default=Path(r"D:\aa-bench"))
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--seed", type=int, default=0)

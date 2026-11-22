@@ -45,6 +45,7 @@ Definitions:
 from __future__ import annotations
 
 import math
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -53,7 +54,7 @@ from scipy import ndimage
 from audioanalizer import dsp
 from audioanalizer.pipeline.base import Context, subtract_spans
 from audioanalizer.schema import output as S
-from audioanalizer.voice_quality import analyze_voice
+from audioanalizer.voice_quality import VoiceQuality, analyze_voice
 
 INTENSITY_FRAME_SEC = 0.03
 # Affect intensity: syllable-peak envelope, a centred running max over about one
@@ -73,6 +74,10 @@ MIN_TILT_SEC = 0.5
 MAD_FLOOR_F0_ST = 0.5
 MAD_FLOOR_INTENSITY_DB = 1.0
 MAD_FLOOR_RATE = 0.25
+_NO_TILT = object()  # _piece_measures: too little audio for a spectral tilt (field left unset)
+# Audio shorter than this is measured in the run's own process (Prosody.child_worth): a
+# minute's measures cost about what the child's start does.
+CHILD_MIN_SEC = 60.0
 
 
 def _opt(v: float | None, nd: int = 3) -> float | None:
@@ -80,6 +85,16 @@ def _opt(v: float | None, nd: int = 3) -> float | None:
         return None
     v = float(v)
     return None if not math.isfinite(v) else round(v, nd)
+
+
+def _bin_slices(bins: np.ndarray) -> list[tuple[int, slice]]:
+    """(bin, slice) per distinct value of a non-decreasing integer array, in order: the same
+    elements, in the same order, as ``bins == b`` selects, without a scan per bin."""
+    if len(bins) == 0:
+        return []
+    values, starts = np.unique(bins, return_index=True)
+    ends = np.append(starts[1:], len(bins))
+    return [(int(b), slice(int(a), int(z))) for b, a, z in zip(values, starts, ends)]
 
 
 def _mean(v: np.ndarray) -> float | None:
@@ -103,6 +118,13 @@ class _Tracks:
 class Prosody:
     name = "prosody"
     requires = ("audio", "diar_segments")
+    # Computed in a child process from the STT stage's start (runner._IN_CHILD, _child_stage):
+    # every context field it reads (config and input_path go too), every one it writes, and
+    # its pipeline_info field.
+    child_reads = ("audio", "sample_rate", "audio_quality", "diar_segments")
+    child_writes = ("frame_sec", "f0_track_hz", "intensity_track_db", "syllable_nuclei_sec",
+                    "voice_by_speaker", "affect_by_speaker", "f0_tracks")
+    child_info = "prosody"
     provides = (
         "voice_by_speaker",
         "affect_by_speaker",
@@ -112,37 +134,52 @@ class Prosody:
         "syllable_nuclei_sec",
     )
 
+    @staticmethod
+    def child_worth(ctx: Context) -> bool:
+        """Whether a child process pays for itself: diarized speech, audio long enough that
+        the measures take longer than the child's start (about a second of one core), and a
+        model stage for it to run beside (STT, the audio-event model or the laughter
+        detector). Without one (the model-free run) the stages before prosody's join take
+        next to no time, so the run would only wait for the child's start (1.75 s on the
+        MSI); the stage then runs on its thread, as below a minute."""
+        cfg = ctx.config
+        beside = (cfg.stt.backend != "none" or cfg.audio_events.backend != "none"
+                  or cfg.audio_events.laughter_backend != "none")
+        return beside and bool(ctx.diar_segments) and ctx.duration_sec >= CHILD_MIN_SEC
+
     def __call__(self, ctx: Context) -> None:
         assert ctx.audio is not None
         cfg = ctx.config.prosody
         res_sec = ctx.config.thresholds.timeline_resolution_sec
-        x = np.asarray(ctx.audio, dtype=np.float64)
         sr = ctx.sample_rate
-
-        hum = (
-            ctx.audio_quality.hum_detected_hz
-            if ctx.audio_quality is not None
-            else dsp.hum_frequency_hz(x, sr)
-        )
+        # without audio_quality, the tracks look for hum themselves
+        hum = ctx.audio_quality.hum_detected_hz if ctx.audio_quality is not None else None
         diarized = [(d.start_sec, d.end_sec) for d in ctx.diar_segments]
-        tr = self._whole_file_tracks(x, sr, cfg, hum, diarized)
-        overlap = dsp.mask_from_spans(ctx.overlap_spans(), tr.times)
-        masks = {
-            spk: dsp.mask_from_spans(ctx.speaker_spans(spk), tr.times) & ~overlap
-            for spk in ctx.speaker_ids
-        }
-        tr.nuclei = self._nuclei(tr, masks)
+        # Each speaker's own-audio measures (voice quality: Python-heavy) run on threads
+        # beside the whole-file tracks (numpy, GIL released); read in speaker order below.
+        with ThreadPoolExecutor(dsp.cpu_threads(), thread_name_prefix="prosody") as pool:
+            measures = {spk: pool.submit(self._piece_measures, ctx, spk, cfg)
+                        for spk in ctx.speaker_ids}
+            tr = self._whole_file_tracks(
+                ctx.audio, sr, cfg, hum, diarized, find_hum=ctx.audio_quality is None
+            )
+            overlap = dsp.mask_from_spans(ctx.overlap_spans(), tr.times)
+            masks = {
+                spk: dsp.mask_from_spans(ctx.speaker_spans(spk), tr.times) & ~overlap
+                for spk in ctx.speaker_ids
+            }
+            tr.nuclei = self._nuclei(tr, masks)
 
-        ctx.frame_sec = tr.hop
-        ctx.f0_track_hz = [None if math.isnan(v) else round(float(v), 2) for v in tr.f0_hz]
-        ctx.intensity_track_db = [round(float(v), 2) for v in tr.intensity_db]
-        ctx.syllable_nuclei_sec = [round(float(t), 3) for t in tr.times[tr.nuclei]]
+            ctx.frame_sec = tr.hop
+            ctx.f0_track_hz = [None if math.isnan(v) else round(float(v), 2) for v in tr.f0_hz]
+            ctx.intensity_track_db = [round(float(v), 2) for v in tr.intensity_db]
+            ctx.syllable_nuclei_sec = [round(float(t), 3) for t in tr.times[tr.nuclei]]
 
-        n_bins = math.ceil(ctx.duration_sec / res_sec) if ctx.duration_sec > 0 else 0
-        for spk, mask in masks.items():
-            ctx.voice_by_speaker[spk] = self._voice(ctx, spk, tr, mask, cfg)
-            ctx.affect_by_speaker[spk] = self._affect(tr, mask, cfg)
-            ctx.f0_tracks[spk] = self._f0_timeline(tr, mask, res_sec, n_bins)
+            n_bins = math.ceil(ctx.duration_sec / res_sec) if ctx.duration_sec > 0 else 0
+            for spk, mask in masks.items():
+                ctx.voice_by_speaker[spk] = self._voice(ctx, spk, tr, mask, cfg, measures[spk])
+                ctx.affect_by_speaker[spk] = self._affect(tr, mask, cfg)
+                ctx.f0_tracks[spk] = self._f0_timeline(tr, mask, res_sec, n_bins)
 
         ctx.pipeline_info.prosody = S.ModelInfo(name="audioanalizer.dsp")
 
@@ -150,22 +187,42 @@ class Prosody:
 
     @staticmethod
     def _whole_file_tracks(
-        x: np.ndarray, sr: int, cfg, hum_hz: float | None, diarized: list[tuple[float, float]]
+        audio: np.ndarray, sr: int, cfg, hum_hz: float | None,
+        diarized: list[tuple[float, float]], find_hum: bool = False,
     ) -> _Tracks:
+        """The whole-file tracks. One full-length float64 signal at a time where it can be
+        (review VQP-03): the raw signal's level tracks first, then the DC-blocked signal
+        without the raw one, then the pitch tracker's input without the DC-blocked one.
+        The same calls on the same arrays as in any order. ``find_hum``: look for mains
+        hum here (no audio_quality stage ran), on the same float64 signal."""
+        x = np.asarray(audio, dtype=np.float64)
+        n = len(x)
+        if find_hum:
+            hum_hz = dsp.hum_frequency_hz(x, sr)
         hop = max(1, round(cfg.frame_sec * sr)) / sr
-        x_lvl = dsp.dc_block(x, sr)
-        x_f0 = x_lvl
-        if hum_hz:
-            background = [
-                x_lvl[round(s * sr) : round(e * sr)]
-                for s, e in subtract_spans([(0.0, len(x) / sr)], diarized)
-            ]
-            x_f0 = dsp.notch(x_lvl, sr, dsp.hum_harmonics_hz(background, sr, hum_hz))
         # NCCF needs > 1 period of f0_min inside the window; 2.5 periods is comfortable.
         f0_win = max(0.025, 2.5 / cfg.f0_min_hz)
         # Voicing gate: the background level of the pitch tracker's own input, measured
         # outside diarized speech.
-        level, times = dsp.ac_level_db_track(x, sr, f0_win, hop, filtered=x_f0)
+        # = dsp.ac_level_db_track(x, sr, f0_win, hop, filtered=x_f0), with the filtered
+        # track kept: f0_track's own energy gate is that same track.
+        raw, times = dsp.rms_db_track(x, sr, f0_win, hop)
+        # intensity = dsp.ac_level_db_track(x, sr, INTENSITY_FRAME_SEC, hop, filtered=x_lvl)
+        raw_int, _ = dsp.rms_db_track(x, sr, INTENSITY_FRAME_SEC, hop)
+        x_lvl = dsp.dc_block(x, sr)
+        del x
+        intensity = np.minimum(raw_int, dsp.rms_db_track(x_lvl, sr, INTENSITY_FRAME_SEC, hop)[0])
+        x_f0 = x_lvl
+        if hum_hz:
+            background = [
+                x_lvl[round(s * sr) : round(e * sr)]
+                for s, e in subtract_spans([(0.0, n / sr)], diarized)
+            ]
+            x_f0 = dsp.notch(x_lvl, sr, dsp.hum_harmonics_hz(background, sr, hum_hz))
+            del background
+        del x_lvl
+        filtered, _ = dsp.rms_db_track(x_f0, sr, f0_win, hop)
+        level = np.minimum(raw, filtered)
         floor = dsp.noise_floor(level, dsp.mask_from_spans(diarized, times), hop).floor_db
         f0 = dsp.f0_track(
             x_f0,
@@ -175,8 +232,8 @@ class Prosody:
             f0_min_hz=cfg.f0_min_hz,
             f0_max_hz=cfg.f0_max_hz,
             noise_floor_db=floor,
+            rms_db=filtered,
         )
-        intensity, _ = dsp.ac_level_db_track(x, sr, INTENSITY_FRAME_SEC, hop, filtered=x_lvl)
         return _Tracks(hop, times, f0.f0_hz, f0.voiced, intensity, np.zeros(0, dtype=int))
 
     @staticmethod
@@ -198,7 +255,22 @@ class Prosody:
     # ------------------------------------------------------------------ voice
 
     @staticmethod
-    def _voice(ctx: Context, spk: str, tr: _Tracks, mask: np.ndarray, cfg) -> S.Voice:
+    def _piece_measures(ctx: Context, spk: str, cfg) -> tuple[object, VoiceQuality]:
+        """What _voice measures on the speaker's own audio (pieces without overlap), apart
+        from the whole-file tracks: spectral tilt (_NO_TILT when too little audio) and
+        voice quality. Started for every speaker before the tracks are computed."""
+        sr = ctx.sample_rate
+        pieces = ctx.speaker_pieces(spk, exclude_overlap=True)
+        f, psd, n_seg = dsp.welch_psd_pieces(pieces, sr)
+        tilt: object = _NO_TILT
+        if n_seg and sum(len(p) for p in pieces) >= MIN_TILT_SEC * sr:
+            tilt = _opt(dsp.spectral_tilt_db_per_octave(f, psd, 100.0, 4000.0), 2)
+        vq = analyze_voice(pieces, sr, f0_min_hz=cfg.f0_min_hz, f0_max_hz=cfg.f0_max_hz)
+        return tilt, vq
+
+    @staticmethod
+    def _voice(ctx: Context, spk: str, tr: _Tracks, mask: np.ndarray, cfg,
+               measures: Future | None = None) -> S.Voice:
         v = S.Voice()
         n_spk = int(mask.sum())
         if n_spk == 0:
@@ -230,13 +302,9 @@ class Prosody:
             v.intensity_std_db = _opt(inten.std(), 2)
             v.intensity_range_db = _opt(ip95 - ip5, 2)
 
-        sr = ctx.sample_rate
-        pieces = ctx.speaker_pieces(spk, exclude_overlap=True)
-        f, psd, n_seg = dsp.welch_psd_pieces(pieces, sr)
-        if n_seg and sum(len(p) for p in pieces) >= MIN_TILT_SEC * sr:
-            v.spectral_tilt_db = _opt(dsp.spectral_tilt_db_per_octave(f, psd, 100.0, 4000.0), 2)
-
-        vq = analyze_voice(pieces, sr, f0_min_hz=cfg.f0_min_hz, f0_max_hz=cfg.f0_max_hz)
+        tilt, vq = measures.result() if measures is not None else Prosody._piece_measures(ctx, spk, cfg)
+        if tilt is not _NO_TILT:
+            v.spectral_tilt_db = tilt
         v.jitter_local = _opt(vq.jitter_local, 5)
         v.shimmer_local = _opt(vq.shimmer_local, 5)
         v.hnr_db = _opt(vq.hnr_db, 2)
@@ -299,8 +367,8 @@ class Prosody:
         step = cfg.affect_timeline_sec
         bins = np.floor(t / step).astype(int)
         frames: list[S.ArousalFrame] = []
-        for b in np.unique(bins):
-            m = bins == b
+        # t ascends, so each bin's frames are one contiguous run: a slice, not a mask per bin
+        for b, m in _bin_slices(bins):
             frames.append(
                 S.ArousalFrame(
                     t_sec=round(float(b * step), 3),
@@ -364,11 +432,12 @@ class Prosody:
         segments: list[S.HighArousalSegment] = []
         hot_total = 0
         for s, e in dsp.merge_spans(runs, HIGH_AROUSAL_MERGE_GAP_SEC):
-            inside = (t >= s) & (t < e)
-            n_hot = int((hot & inside).sum())
+            # t ascends: the frames with s <= t < e are one index range
+            lo, hi = int(np.searchsorted(t, s, "left")), int(np.searchsorted(t, e, "left"))
+            n_hot = int(hot[lo:hi].sum())
             if n_hot * tr.hop < HIGH_AROUSAL_MIN_SEC:
                 continue
-            j = np.flatnonzero(inside)[np.argmax(arousal[inside])]
+            j = lo + int(np.argmax(arousal[lo:hi]))
             segments.append(
                 S.HighArousalSegment(
                     start_sec=round(float(s), 3),
@@ -394,7 +463,7 @@ class Prosody:
             return out
         bins = np.floor(tr.times[vmask] / res_sec).astype(int)
         f0 = tr.f0_hz[vmask]
-        for b in np.unique(bins):
+        for b, m in _bin_slices(bins):  # times ascend: one contiguous run per bin
             if 0 <= b < n_bins:
-                out[int(b)] = round(float(np.median(f0[bins == b])), 2)
+                out[int(b)] = round(float(np.median(f0[m])), 2)
         return out

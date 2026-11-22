@@ -45,11 +45,22 @@ class Ingest:
                 "MULTIPLE_AUDIO_STREAMS",
                 f"{len(probe.audio_streams)} audio tracks; analyzing stream {stream.index} ({which})",
             )
+        if ctx.on_audio_stream is not None:  # the run goes on from here: its loads start
+            ctx.on_audio_stream()
 
+        digest = media.Sha256Ahead(src)  # the file's hash, read beside the decoding
+        meter = dsp.LevelMeter(threaded=True)  # measures on threads beside the decoding
+        try:
+            self._read(ctx, src, probe, stream, meter, digest)
+        finally:
+            meter.abort()  # the threads of a read that failed
+
+    def _read(self, ctx: Context, src: Path, probe: media.MediaProbe, stream: media.AudioStream,
+              meter: dsp.LevelMeter, digest: media.Sha256Ahead) -> None:
         extraction: S.AudioExtraction | None = None
-        meter = dsp.LevelMeter()
         with tempfile.TemporaryDirectory(prefix="audioanalizer-", ignore_cleanup_errors=True) as tmp:
             path, audio_index, channels = src, stream.audio_index, stream.channels
+            keep: int | None = None  # the analysis signal's length, for a video's mp3
             if probe.has_video:
                 mp3 = Path(tmp) / f"{src.stem}.mp3"
                 written = media.extract_mp3(src, mp3, stream, meter=meter)
@@ -62,16 +73,30 @@ class Ingest:
                     kept_path=_keep_or_warn(ctx, mp3, src),
                 )
                 path, audio_index, channels = mp3, 0, written.channels
+                # the encoder pads the mp3's last frame: the audio track's own length, as it
+                # went into the encoder (review MED-16: the container's duration, which a
+                # longer video track leaves untrimmed, only when that is not known)
+                if written.frames is not None and written.sample_rate_hz:
+                    keep = round(written.frames * TARGET_SR / written.sample_rate_hz)
+                elif stream.duration_sec:
+                    keep = round(stream.duration_sec * TARGET_SR)
             elif ctx.config.keep_mp3 is not None:
                 ctx.warn("KEEP_MP3_IGNORED", f"{src.name} has no video stream, so no mp3 was made")
+            # about the frames the decode gives (review MED-03: one array filled, not pieces
+            # and their concatenation); the mp3's are the frames written and its last frame
+            if keep is not None:
+                expect = keep + 2 * 1152 * TARGET_SR // max(1, written.sample_rate_hz or 1)
+            elif stream.duration_sec:
+                expect = round(stream.duration_sec * TARGET_SR)
+            else:
+                expect = None
             pcm = media.decode(
                 path, TARGET_SR, audio_index=audio_index, channels=2 if (channels or 1) >= 2 else 1,
                 skip_frames=media.MP3_ENCODER_DELAY_FRAMES if extraction is not None else 0,
-                meter=meter if extraction is None else None,
+                meter=meter if extraction is None else None, expect_frames=expect,
             )
-        if extraction is not None and stream.duration_sec:
-            # the encoder pads the last mp3 frame: the source's length, not the mp3's
-            pcm = pcm[: max(1, round(stream.duration_sec * TARGET_SR))]
+        if keep is not None:
+            pcm = pcm[: max(1, keep)]
         mix = media.downmix(pcm)
         del pcm
         if mix.mono.size == 0:
@@ -89,7 +114,7 @@ class Ingest:
         bit_rate = stream.bit_rate or (None if probe.has_video else probe.bit_rate)
         ctx.input_info = S.InputInfo(
             file_name=src.name,
-            sha256=media.sha256_of(src),
+            sha256=digest.result(),
             format=media.format_label(probe.format_name, src.suffix),
             duration_sec=round(len(mix.mono) / TARGET_SR, 3),
             sample_rate_hz=stream.sample_rate_hz or TARGET_SR,

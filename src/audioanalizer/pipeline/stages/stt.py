@@ -38,8 +38,9 @@ Coverage, routing and language are separate decisions:
   gives two languages, since one decoding would write both in one. A route *takes* a piece when its languages hold at least
   ``1 - stt.max_unsupported_mass`` of that posterior; the piece goes to the first route that
   takes it. Routes, in order: ``per_language_models`` entries, then the backend's models
-  (``tiered``: ``stt.tiers``, by default Whisper for Spanish, German and Italian, Qwen3-ASR for
-  Portuguese, IBM Granite Speech, Qwen3-ASR, Whisper), then the default Whisper model,
+  (``tiered``: ``stt.tiers``, by default Whisper for Spanish, German, Italian, Japanese, Greek,
+  Swedish, Turkish and Macedonian, Qwen3-ASR for Portuguese, IBM Granite
+  Speech, Qwen3-ASR, Whisper), then the default Whisper model,
   which takes anything. A piece without windows of its own (too short
   to classify) takes, in this order: the posterior of the same diarized speaker's nearest
   classified piece within ``_FILL_SAME_SPEAKER_SEC``; its language span ({span language:
@@ -107,9 +108,10 @@ runtime):
   In a language the forced aligner covers, the chunk's text is retimed by the aligner
   (``stt.align_whisper``: DTW starts run ~0.1 s early even inside speech), each word
   keeping Whisper's probability (``carry_confidence``); the DTW words are kept when the
-  aligner is missing or fails. The chunk's text is split into segments at sentence ends
-  and long gaps, like the speech-LLM text below. Whisper can skip whole sentences inside
-  its window: a chunk with fewer words per second of speech than
+  aligner is missing or fails. The aligner's words are pulled into the VAD speech the same
+  way: it gives a word after a long pause the silence before it. The chunk's text is split
+  into segments at sentence ends and long gaps, like the speech-LLM text below. Whisper
+  can skip whole sentences inside its window: a chunk with fewer words per second of speech than
   ``stt.sparse_redecode_ratio`` of the median of its route's chunks in its language is
   decoded again in parts, which are kept when they hold clearly more (STT_SPARSE_REDECODED);
   so is a chunk with a stretch of speech holding fewer words than
@@ -122,6 +124,8 @@ runtime):
   text2num STT_NUMBERS_NOT_CONVERTED), and a chunk such a route writes with letters outside
   its language's script goes to its next route (``stt.per_language_script_check``,
   BACKEND_FALLBACK).
+  Romanian segments are written with s and t comma-below, whichever form the model wrote
+  (``stt.standard_letters``, ``text.orthography``).
 - ``granite`` / ``qwen3-asr``: speech-LLM ASR returning text, the language (Qwen3-ASR) and
   token scores; words are timed afterwards by the forced aligner (``stt.aligner``),
   without per-word confidence. An alignment that raises (CUDA out of memory on a small
@@ -152,6 +156,7 @@ import gc
 import math
 import re
 import sys
+import threading
 import unicodedata
 from dataclasses import dataclass, field
 
@@ -159,7 +164,9 @@ import numpy as np
 
 from audioanalizer.config import SttConfig, SttTier
 from audioanalizer.pipeline.base import (
+    FRONT_LOADS,
     Context,
+    DiarIndex,
     DiarSegment,
     LanguageWindow,
     SpeechRegion,
@@ -176,7 +183,7 @@ from audioanalizer.pipeline.stages.language_id import (
     undetermined_language,
 )
 from audioanalizer.schema import output as S
-from audioanalizer.text import numbers
+from audioanalizer.text import numbers, orthography
 from audioanalizer.text.lexicons import Lexicons
 from audioanalizer.text.tokenize import SCRIPTIO_CONTINUA, sentence_ends
 
@@ -199,6 +206,9 @@ _FILL_SAME_SPEAKER_SEC = 60.0
 _POOL_FLOOR = 1e-4
 # Whisper language-detection probabilities below this are dropped from a chunk's posterior.
 _DETECTION_FLOOR = 1e-3
+# Encodings of detected chunks kept in host memory for the catch-all Whisper's decode of them
+# (_Pass.encodings): 3.8 MB each (Whisper's 1500 x 1280 half-precision frames).
+_KEPT_ENCODINGS = 32
 # Two pieces (or chunks) are decoded together only when their language evidence overlaps
 # this much (the sum over languages of the smaller probability): a model writes a chunk in
 # one language, so English next to Spanish would come out in Spanish, while German the
@@ -434,10 +444,12 @@ class _Pass:
     detector: str | None = None  # model whose language detection filled `detections`
     detected: set[int] = field(default_factory=set)  # id() of the chunks in `detections`
     untranscribed: list[tuple[Chunk, str]] = field(default_factory=list)
-    # id() of a chunk -> the outputs that looked like a loop: (route, segments, compression
-    # ratio, ran into the token limit). Not the exception: its traceback holds the frames
-    # that hold the model, which _release could then not free.
-    suspects: dict[int, list[tuple[Route, list[SttSegment], float, bool]]] = field(
+    # id() of a chunk -> (the chunk, the outputs that looked like a loop: (route, segments,
+    # compression ratio, ran into the token limit)). The chunk is held so its id is not given
+    # to a later one (split_borrowed's parts can be freed midway: review STB-09). Not the
+    # exception: its traceback holds the frames that hold the model, which _release could
+    # then not free.
+    suspects: dict[int, tuple[Chunk, list[tuple[Route, list[SttSegment], float, bool]]]] = field(
         default_factory=dict)
     used: dict[Route, dict[str, float]] = field(default_factory=dict)  # lang -> seconds
     # language -> units per second of speech of the chunks decoded so far (those holding
@@ -453,6 +465,10 @@ class _Pass:
     # transcript is final (stt.redecode_minority may replace them with timed segments)
     no_timing: list[SttSegment] = field(default_factory=list)
     no_timing_why: str = ""
+    # (start, end) of a chunk Whisper's language detection encoded and routed to the catch-all
+    # Whisper -> that encoding in host memory (Whisper.kept_encoding): its decode, on the
+    # model loaded again after the speech LLMs' turn, starts from it (_KEPT_ENCODINGS at most)
+    encodings: dict[tuple[float, float], object] = field(default_factory=dict)
 
 
 class Stt:
@@ -462,6 +478,58 @@ class Stt:
 
     def __init__(self) -> None:
         self._models: dict[tuple[str, ...], object] = {}
+        # the detection pass's Whisper, kept loaded until _run_routes knows the first model it
+        # needs: a Whisper tier that runs first (es de it ja el sv tr mk) reuses it instead of
+        # loading the same weights again; any other model releases it first (2026-11-16)
+        self._idle: Route | None = None
+        self._imports: threading.Thread | None = None  # prefetch's, while it imports
+
+    def prefetch(self, ctx: Context) -> None:
+        """Import transformers and Whisper's classes on a thread (the runner calls it once ingest
+        has the audio), for this stage's first load (the detection pass's Whisper): once the
+        pyannote load Diarization.prefetch started has ended (base.FRONT_LOADS), so beside
+        pyannote's run on the GPU instead of beside its import. pyannote's import no longer
+        imports transformers for torchmetrics' text metrics (audioanalizer._tmimport), so this
+        stage's first load would otherwise import it on the main thread. Only the imports: an
+        import that fails here fails again where the stage makes it, and is reported there.
+        Nothing when the backend is none, off CUDA, when those classes are imported already or
+        an earlier call's thread is still importing."""
+        if ctx.config.stt.backend == "none" or not str(ctx.device).startswith("cuda"):
+            return
+        if M.WHISPER_MODULE in sys.modules or (
+                self._imports is not None and self._imports.is_alive()):
+            return
+
+        def work() -> None:
+            with FRONT_LOADS:
+                try:
+                    M.import_whisper()
+                except Exception:  # noqa: BLE001, S110 - the stage's own import raises it
+                    pass
+
+        thread = threading.Thread(target=work, name="stt-imports", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # no thread to be had: the stage imports them itself
+            return
+        self._imports = thread
+
+    def settle_prefetch(self, timeout: float) -> None:
+        """Wait, at most `timeout` seconds, for the imports ``prefetch`` started to end (the
+        runner, for a run that ends before this stage)."""
+        if self._imports is not None:
+            self._imports.join(timeout)
+
+    def _settle_imports(self) -> None:
+        """Wait for the imports ``prefetch`` started to end before this stage imports the same
+        classes: a `from transformers import ...` on this thread while that one is still inside
+        transformers' lazy module can fail (2026-11-19, opt-dyn-n30: with torch._dynamo's import
+        moved onto that thread by audioanalizer._dynlazy, its imports ran 9.7 s, into this stage,
+        and every chunk's Whisper load raised ImportError for WhisperForConditionalGeneration).
+        Only background loads hold base.FRONT_LOADS, which that thread waits for, so this ends."""
+        thread, self._imports = self._imports, None
+        if thread is not None:
+            thread.join()
 
     def __call__(self, ctx: Context) -> None:
         cfg = ctx.config.stt
@@ -471,7 +539,9 @@ class Stt:
             ctx.warn("STT_SKIPPED", "stt backend none: transcript tier unavailable")
             return
 
+        self._settle_imports()
         assert ctx.audio is not None, "stt requires ctx.audio"
+        self._release_idle()  # left by an earlier file's run that ended early
         audio = _to_stt_rate(ctx.audio, ctx.sample_rate)
         spans = ctx.language.segments if ctx.language is not None else []
         file_langs = frozenset(canonical_lang(sp.language) for sp in spans)
@@ -503,6 +573,8 @@ class Stt:
             self._detect_unknown(ctx, cfg, unknown, audio, routes, state, check=check,
                                  file_langs=file_langs, dwell=dwell)
             chunks = coalesce_chunks(chunks, routes, cfg.max_chunk_sec, state.detected)
+            spans = {(c.start_sec, c.end_sec) for c in chunks}  # merged ones are other audio
+            state.encodings = {k: v for k, v in state.encodings.items() if k in spans}
         segments = self._run_routes(ctx, cfg, chunks, routes, audio, state)
         segments.extend(self._keep_repeated(ctx, cfg, state))
         segments.extend(self._align_untimed(ctx, cfg, audio, state))
@@ -511,6 +583,8 @@ class Stt:
             self._check_labels(ctx, segments, state)
         if cfg.redecode_minority:
             segments = self._redecode_minority(ctx, cfg, audio, segments, state)
+        if cfg.standard_letters:
+            standard_letters(segments)
         self._warn_untimed(ctx, segments, state)
         ctx.stt_segments = segments
         if cfg.text_language_check and ctx.language is not None and not ctx.extras.get(
@@ -521,6 +595,7 @@ class Stt:
         self._report_coverage(ctx, chunks, state)
         if ctx.extras.get("language_from_stt") or ctx.language is None:
             self._fill_language(ctx, state)
+        M.forget_processors()
 
     # ---------------------------------------------------------------- routing
 
@@ -542,18 +617,33 @@ class Stt:
             pending = [r for r in routes if r in queue] or list(queue)
             route = next((r for r in pending if loaded and _same_model(r, loaded)), pending[0])
             batch = queue.pop(route)
+            if self._idle is not None:
+                if _same_model(route, self._idle):
+                    self._idle = None  # loaded already: used as it is
+                else:
+                    self._release_idle()  # before another model loads, as before
             model = self._model(ctx, cfg, route, state)
             if model is None:
                 for job in batch:
                     self._pass_on(job, route, queue, state)
                 continue
             done: list[tuple[_Job, list[SttSegment]]] = []
+            ahead: dict[int, M.LlmTranscript] = {}  # id(chunk) -> its decode, made in a batch
+            # chunks decoded together; halved for the rest of the route when a batch fails
+            size = _batch_size(cfg, route, model)
             i = 0
             while i < len(batch):
                 job = batch[i]
+                if size > 1 and id(job.chunk) not in ahead:
+                    if cfg.llm_batch is None:  # one at a time once the graph decoder turned off
+                        size = min(size, _batch_size(cfg, route, model))
+                    if size > 1 and not _decode_ahead(
+                            cfg, route, model, [j.chunk for j in batch[i:i + size]], audio, ahead):
+                        size //= 2
                 i += 1
                 try:
-                    segs = self._decode(ctx, cfg, route, model, job.chunk, audio, state)
+                    segs = self._decode(ctx, cfg, route, model, job.chunk, audio, state,
+                                        ahead.pop(id(job.chunk), None))
                 except MixedChunk as mix:  # its parts run next, on the model still loaded
                     parts = split_borrowed(job.chunk)
                     batch[i:i] = [_Job(p, job.candidates, set(job.failed)) for p in parts]
@@ -568,7 +658,7 @@ class Stt:
                     _empty_cuda_cache()
                     job.failed.add((route.kind, route.model))
                     if isinstance(exc, SuspectTranscript):
-                        state.suspects.setdefault(id(job.chunk), []).append(
+                        state.suspects.setdefault(id(job.chunk), (job.chunk, []))[1].append(
                             (route, exc.segments, exc.ratio, exc.truncated))
                         why = str(exc)
                     else:
@@ -598,6 +688,7 @@ class Stt:
             if cfg.unload_between_tiers and not any(_same_model(r, route) for r in queue):
                 self._release(route)
                 loaded = None
+        self._release_idle()
         return segments
 
     def _keep_repeated(self, ctx: Context, cfg: SttConfig, state: _Pass) -> list[SttSegment]:
@@ -609,7 +700,8 @@ class Stt:
         out: list[SttSegment] = []
         left: list[tuple[Chunk, str]] = []
         for chunk, reason in state.untranscribed:
-            usable = [s for s in state.suspects.get(id(chunk), [])
+            held, seen = state.suspects.get(id(chunk), (None, []))
+            usable = [s for s in (seen if held is chunk else [])
                       if not s[3] and s[2] <= M.REPEAT_KEEP_MAX_COMPRESSION]
             if not usable:
                 left.append((chunk, reason))
@@ -627,16 +719,21 @@ class Stt:
         return out
 
     @staticmethod
+    def _next_route(job: _Job, failed: Route, state: _Pass) -> Route | None:
+        """The chunk's candidate after `failed`: a later route that loads, of a model that
+        has not failed on it already (that one would fail the same way)."""
+        rest = job.candidates[job.candidates.index(failed) + 1 :]
+        return next((r for r in rest
+                     if r not in state.load_errors and (r.kind, r.model) not in job.failed), None)
+
+    @staticmethod
     def _pass_on(
         job: _Job, failed: Route, queue: dict[Route, list[_Job]], state: _Pass,
         reason: str | None = None,
     ) -> Route | None:
-        """Hand a chunk its route could not load or decode to its next candidate (a later
-        route that loads, of a model that has not failed on it already: that one would fail
-        the same way), or record it untranscribed; the route it went to, if any."""
-        rest = job.candidates[job.candidates.index(failed) + 1 :]
-        nxt = next((r for r in rest
-                    if r not in state.load_errors and (r.kind, r.model) not in job.failed), None)
+        """Hand a chunk its route could not load or decode to its next candidate
+        (``_next_route``), or record it untranscribed; the route it went to, if any."""
+        nxt = Stt._next_route(job, failed, state)
         if nxt is not None:
             queue.setdefault(nxt, []).append(job)
             return nxt
@@ -646,14 +743,14 @@ class Stt:
 
     def _decode(
         self, ctx: Context, cfg: SttConfig, route: Route, model, chunk: Chunk,
-        audio: np.ndarray, state: _Pass,
+        audio: np.ndarray, state: _Pass, decoded: M.LlmTranscript | None = None,
     ) -> list[SttSegment]:
         """The route's segments for the chunk, before ``_accept``. Raises what the model
-        raises."""
+        raises. `decoded`: a speech LLM's output for the chunk, decoded ahead in a batch."""
         clip = _clip(audio, chunk.start_sec, chunk.end_sec)
         if route.kind == "whisper":
             return self._whisper_chunk(ctx, model, route, clip, chunk, state)
-        return self._llm_chunk(cfg, model, route, clip, chunk)
+        return self._llm_chunk(cfg, model, route, clip, chunk, decoded)
 
     def _redecode_sparse(
         self, ctx: Context, cfg: SttConfig, route: Route, model,
@@ -777,11 +874,31 @@ class Stt:
         key = (route.kind, route.model, ctx.device)
         if key not in self._models:
             loader = {"whisper": M.Whisper, "granite": M.GraniteSpeech, "qwen": M.QwenAsr}
-            self._models[key] = loader[route.kind].load(
+            model = loader[route.kind].load(
                 route.model, device=ctx.device, cache_dir=ctx.config.models_dir / "hub",
                 offline=ctx.config.offline,
             )
+            if hasattr(model, "graph_decode"):
+                model.graph_decode = ctx.config.stt.graph_decode
+            if hasattr(model, "sort_rows"):  # Granite, Qwen3-ASR
+                model.sort_rows = ctx.config.stt.llm_sort_rows
+            if hasattr(model, "lagged_stop"):  # Whisper
+                model.lagged_stop = ctx.config.stt.lagged_stop
+            if hasattr(model, "loop_stop"):  # Whisper
+                model.loop_stop = ctx.config.stt.loop_stop
+                model.loop_ended = ctx.config.stt.loop_stop_ended
+            if hasattr(model, "detect_languages"):  # Whisper
+                model.detect_batch = ctx.config.stt.detect_batch
+                model.detect_sdpa = ctx.config.stt.detect_sdpa
+            if hasattr(model, "set_sdpa"):  # Whisper
+                model.set_sdpa(ctx.config.stt.whisper_sdpa)
+            self._models[key] = model
         return self._models[key]
+
+    def _release_idle(self) -> None:
+        if self._idle is not None:
+            route, self._idle = self._idle, None
+            self._release(route)
 
     def _release(self, route: Route) -> None:
         """Drop a route's loaded model (and free CUDA memory) before the next one loads."""
@@ -790,6 +907,7 @@ class Stt:
             return
         for k in keys:
             del self._models[k]
+        M.forget_suppress_masks()
         gc.collect()
         _empty_cuda_cache()
 
@@ -823,10 +941,52 @@ class Stt:
         model = self._model(ctx, cfg, whisper_route, state)
         if model is None:
             return
-        for chunk in chunks:
-            clip = _clip(audio, chunk.start_sec, chunk.end_sec)
+        asked = [*chunks, *check]  # in the order detected
+        ahead = bool(getattr(model, "detects_ahead", False))
+        # stt.detect_batch / stt.detect_sdpa: the clips go to detect_languages in groups (the next group's features
+        # made while the GPU encodes one); it keeps no encoding, so _keep_encoding keeps none of them
+        many = callable(getattr(model, "detect_languages", None))
+        size = max(1, int(getattr(model, "detect_batch", 1))) if many else 1
+        many = many and (size > 1 or bool(getattr(model, "detect_sdpa", False)))
+        found: dict[int, object] = {}  # index in `asked` -> detect_languages' result, or what it raised
+
+        def clips_of(lo: int, hi: int) -> list[np.ndarray]:
+            return [_clip(audio, c.start_sec, c.end_sec) for c in asked[lo:hi]]
+
+        def detect_group(k: int) -> None:
+            hi = min(k + size, len(asked))
+            nxt = clips_of(hi, min(hi + size, len(asked))) or None
             try:
-                lang, prob, probs = model.detect_language(clip, _STT_SR)
+                found.update(zip(range(k, hi), model.detect_languages(clips_of(k, hi), _STT_SR, ahead=nxt)))
+                return
+            except Exception:  # noqa: BLE001 - CUDA OOM, odd input: each clip alone
+                _empty_cuda_cache()
+            for j in range(k, hi):
+                try:
+                    found[j] = model.detect_languages(clips_of(j, j + 1), _STT_SR)[0]
+                except Exception as exc:  # noqa: BLE001 - no detection for it
+                    _empty_cuda_cache()
+                    found[j] = exc
+
+        def detect(k: int, chunk: Chunk):
+            if many:
+                if k not in found:
+                    detect_group(k)
+                got = found.pop(k)
+                if isinstance(got, Exception):
+                    raise got
+                return got
+            # the next chunk's features made while the GPU encodes this one (detects_ahead)
+            clip = _clip(audio, chunk.start_sec, chunk.end_sec)
+            if not ahead or k + 1 >= len(asked):
+                return model.detect_language(clip, _STT_SR)
+            nxt = asked[k + 1]
+            return model.detect_language(clip, _STT_SR,
+                                         ahead=_clip(audio, nxt.start_sec, nxt.end_sec))
+
+        for k, chunk in enumerate(chunks):
+            try:
+                lang, prob, probs = detect(k, chunk)
             except Exception:  # noqa: BLE001 - CUDA OOM, odd input: no detection for it
                 _empty_cuda_cache()
                 continue
@@ -837,16 +997,16 @@ class Stt:
                     posterior[c] = posterior.get(c, 0.0) + float(p)
             chunk.add_evidence(posterior, chunk.end_sec - chunk.start_sec)
             chunk.route = next(r for r in routes if r.takes(posterior, cfg.max_unsupported_mass))
+            _keep_encoding(model, chunk, chunk.route, whisper_route, state)
             top = canonical_lang(str(lang))
             state.detections.extend((s, e, top, float(prob)) for s, e in chunk.pieces)
             state.detected.add(id(chunk))
             state.detector = state.detector or cfg.model
             if float(prob) >= ctx.config.language_id.min_confidence and chunk.language is None:
                 chunk.language = top  # Whisper need not detect it a second time
-        for chunk in check:
-            clip = _clip(audio, chunk.start_sec, chunk.end_sec)
+        for k, chunk in enumerate(check, start=len(chunks)):
             try:
-                lang, prob, probs = model.detect_language(clip, _STT_SR)
+                lang, prob, probs = detect(k, chunk)
             except Exception:  # noqa: BLE001 - CUDA OOM, odd input: the route stands
                 _empty_cuda_cache()
                 continue
@@ -894,12 +1054,15 @@ class Stt:
                              if r.takes(chunk.posterior, cfg.max_unsupported_mass))
             else:
                 continue  # a tier took it: only its span language could move it
+            _keep_encoding(model, chunk, route, whisper_route, state)
             if route != chunk.route:
                 state.rerouted.append((chunk.start_sec, chunk.end_sec, route.label))
                 chunk.route = route
+        if hasattr(model, "forget_encoding"):
+            model.forget_encoding()  # idle, or on to other chunks: the last encoding goes
         model = None  # the last reference to it: _release must be able to free it
-        if cfg.unload_between_tiers:  # reloaded later only if a chunk is routed to Whisper
-            self._release(whisper_route)
+        if cfg.unload_between_tiers:  # released by _run_routes unless a Whisper tier runs first
+            self._idle = whisper_route
 
     # ------------------------------------------------------------------ whisper
 
@@ -907,6 +1070,10 @@ class Stt:
         self, ctx: Context, model, route: Route, clip: np.ndarray, chunk: Chunk, state: _Pass
     ) -> list[SttSegment]:
         cfg = ctx.config.stt
+        kept = state.encodings.pop((chunk.start_sec, chunk.end_sec), None)
+        if (kept is not None and hasattr(model, "seed_encoding")
+                and _same_model(route, Route("whisper", cfg.model))):
+            model.seed_encoding(kept)  # detection's encoding of these samples (_keep_encoding)
         digits = _digit_route(cfg, route)
         language = whisper_language(chunk.language) if route.force_language else None
         overridden = False
@@ -948,7 +1115,9 @@ class Stt:
                or alternative_language(chunk.heard, decoded, cfg.rescore_language_mass))
         if alt is not None and out.avg_logprob is not None:
             try:
-                other = _whisper_decode(model, clip, alt, cfg, digits)
+                # kept below only when more probable than `out`: what cannot be is not
+                # finished (stt.alt_sample_floor)
+                other = _whisper_decode(model, clip, alt, cfg, digits, beat=out.avg_logprob)
             except ValueError:  # no token for it after all: the first decoding stands
                 other = None
             # the span language decoding to the same words as the language Whisper detected
@@ -997,13 +1166,22 @@ class Stt:
     def _llm_parts(
         self, cfg: SttConfig, model, route: Route, parts: list[Chunk], audio: np.ndarray
     ) -> list[SttSegment] | None:
-        """The parts decoded one by one by a speech LLM; None when one fails, looks like a
-        decoding loop or holds another language (the one decoding of the chunk stands)."""
+        """The parts decoded by a speech LLM, together where the route decodes its chunks
+        together (``_batch_size``, ``_decode_ahead``: Granite with the graph decoder; a batch
+        that fails leaves its parts to be decoded one by one), each checked as its own chunk;
+        None when one fails, looks like a decoding loop or holds another language (the one
+        decoding of the chunk stands)."""
+        decoded: dict[int, M.LlmTranscript] = {}
+        size = _batch_size(cfg, route, model)
+        if size > 1:
+            for k in range(0, len(parts), size):
+                _decode_ahead(cfg, route, model, parts[k:k + size], audio, decoded)
         out: list[SttSegment] = []
         for part in parts:
             try:
                 out.extend(self._llm_chunk(
-                    cfg, model, route, _clip(audio, part.start_sec, part.end_sec), part))
+                    cfg, model, route, _clip(audio, part.start_sec, part.end_sec), part,
+                    decoded.pop(id(part), None)))
             except Exception:  # noqa: BLE001 - SuspectTranscript, MixedChunk, CUDA OOM
                 _empty_cuda_cache()
                 return None
@@ -1011,11 +1189,13 @@ class Stt:
 
     @staticmethod
     def _llm_chunk(
-        cfg: SttConfig, model, route: Route, clip: np.ndarray, chunk: Chunk
+        cfg: SttConfig, model, route: Route, clip: np.ndarray, chunk: Chunk,
+        decoded: M.LlmTranscript | None = None,
     ) -> list[SttSegment]:
-        """One untimed SttSegment per chunk from Granite / Qwen3-ASR (timed later)."""
-        forced = chunk.language if route.force_language else None
-        out = model.transcribe(
+        """One untimed SttSegment per chunk from Granite / Qwen3-ASR (timed later).
+        `decoded`: the model's output for the chunk when it was decoded ahead in a batch."""
+        forced = _llm_language(route, chunk)
+        out = decoded if decoded is not None else model.transcribe(
             clip, _STT_SR, language=forced, keywords=cfg.keywords,
             max_new_tokens=cfg.llm_max_new_tokens,
         )
@@ -1058,7 +1238,11 @@ class Stt:
         if cfg.text_language_check:
             self._check_labels(ctx, state.untimed, state)
         aligner, reason = None, "stt.aligner is none"
-        if cfg.aligner != "none":
+        if cfg.aligner != "none" and not any(
+            seg.language in M.ALIGNER_LANGUAGES for seg in state.untimed
+        ):  # nothing it could time: not loaded (review STB-01), the warning as when it is
+            reason = f"aligner {cfg.aligner_model!r} does not cover or could not align them"
+        elif cfg.aligner != "none":
             try:
                 key = ("aligner", cfg.aligner_model, ctx.device)
                 if key not in self._models:
@@ -1083,6 +1267,11 @@ class Stt:
                 words = M.words_from_alignment(text, spans, seg.start_sec) if spans else []
                 if words:
                     carry_confidence(seg.words, words)
+                    # the aligner gives a word after a long pause the silence before it
+                    # (FLEURS ko, 2026-11-22: "스펙트럼의" 417.11-424.31 s across a 6 s pause,
+                    # its midpoint in the sentence before): into the VAD speech, as Whisper's
+                    snap_to_speech(words, _speech_within(ctx.speech_regions, seg.start_sec,
+                                                         seg.end_sec))
                     seg.text = text
                     timed = split_timed_segment(seg, words)
             if timed:
@@ -1399,13 +1588,15 @@ def plan_chunks(
     ends = [w.end_sec for w in windows]
     prior = file_posterior(windows) if file_prior > 0 else None
     pieces: list[_Piece] = []
+    near = DiarIndex(diar)  # _speaker_at's candidates (review STB-03: every piece scanned all)
     for start, end in merged:
         for ps, pe in split_long_region(start, end, audio, sr, max_chunk_sec):
             lang = span_language(ps, pe, spans)
             post = piece_posterior(ps, pe, windows, ends, pooling=pooling)
             if post is not None and prior:
                 post = with_prior(post, prior, file_prior)
-            pieces.append(_Piece(ps, pe, lang, post, post is not None, _speaker_at(ps, pe, diar)))
+            spk = _speaker_at(ps, pe, near.overlapping(ps, pe))
+            pieces.append(_Piece(ps, pe, lang, post, post is not None, spk))
     _inherit_posteriors(pieces)
     for p in pieces:
         p.route = next((r for r in routes if r.takes(p.posterior, max_unsupported_mass)), None)
@@ -1575,7 +1766,7 @@ def piece_posterior(
     if total <= 0:
         return None
     if pooling == "geometric":
-        return _geometric_pool(start, end, windows, ends, set(acc))
+        return _geometric_pool(start, end, windows, ends, list(acc))
     return {k: v / total for k, v in acc.items()}
 
 
@@ -1634,8 +1825,9 @@ def _span_choice(chunk: Chunk, heard: dict[str, float], share: float,
 
 def combine_opinions(a: dict[str, float], b: dict[str, float]) -> dict[str, float]:
     """Normalised product of two language posteriors over the languages either names (a
-    language one of them leaves out counts as ``_POOL_FLOOR`` there)."""
-    langs = set(a) | set(b)
+    language one of them leaves out counts as ``_POOL_FLOOR`` there). The languages go in
+    a fixed order (a's, then b's new ones) so the sums do not depend on the hash seed."""
+    langs = list(dict.fromkeys([*a, *b]))
     raw = {k: max(a.get(k, 0.0), _POOL_FLOOR) * max(b.get(k, 0.0), _POOL_FLOOR) for k in langs}
     z = sum(raw.values())
     return {k: v / z for k, v in raw.items() if v / z >= _DETECTION_FLOOR}
@@ -1663,7 +1855,7 @@ def with_prior(post: dict[str, float], prior: dict[str, float], power: float) ->
     return {k: v * mass / z for k, v in raw.items()}
 
 
-def _geometric_pool(start, end, windows, ends, langs: set[str]) -> dict[str, float]:
+def _geometric_pool(start, end, windows, ends, langs: list[str]) -> dict[str, float]:
     logp = dict.fromkeys(langs, 0.0)
     total = 0.0
     for w in windows[bisect.bisect_right(ends, start) :]:
@@ -1719,6 +1911,19 @@ def _inherit_posteriors(pieces: list[_Piece]) -> None:
 
 def _same_model(a: Route, b: Route) -> bool:
     return (a.kind, a.model) == (b.kind, b.model)
+
+
+def _keep_encoding(model, chunk: Chunk, route: Route, detector: Route, state: _Pass) -> None:
+    """Keep the encoding language detection just made of `chunk` (``Whisper.kept_encoding``,
+    in host memory) when `route`, the chunk's route, is the detection's own Whisper weights:
+    detection's Whisper is released while the speech LLMs decode and loaded again for that
+    route, which would encode the same samples again (opt-encrep, 2026-11-17: 5 of the quick
+    meeting's 41 encodes, 1.1 s). At most _KEPT_ENCODINGS."""
+    if (_same_model(route, detector) and len(state.encodings) < _KEPT_ENCODINGS
+            and hasattr(model, "kept_encoding")):
+        kept = model.kept_encoding()
+        if kept is not None:
+            state.encodings[(chunk.start_sec, chunk.end_sec)] = kept
 
 
 def candidate_routes(chunk: Chunk, routes: list[Route], max_unsupported: float) -> list[Route]:
@@ -2077,6 +2282,49 @@ def _top_language(posterior: dict[str, float] | None) -> str | None:
     return max(posterior, key=lambda k: posterior[k]) if posterior else None
 
 
+def _llm_language(route: Route, chunk: Chunk) -> str | None:
+    """The language a speech-LLM route is told a chunk is in; None: the model decides."""
+    return chunk.language if route.force_language else None
+
+
+def _batch_size(cfg: SttConfig, route: Route, model) -> int:
+    """Chunks of `route` to decode together (``_decode_ahead``): stt.llm_batch when set, else
+    what the model asks for (``batch_ahead``: with the graph decoder more than one); 1 for
+    Whisper and for a model without ``transcribe_many``."""
+    if route.kind == "whisper" or not hasattr(model, "transcribe_many"):
+        return 1
+    if cfg.llm_batch is not None:
+        return cfg.llm_batch
+    ahead = getattr(model, "batch_ahead", None)
+    return max(1, int(ahead())) if callable(ahead) else 1
+
+
+def _decode_ahead(
+    cfg: SttConfig, route: Route, model, chunks: list[Chunk], audio: np.ndarray,
+    ahead: dict[int, M.LlmTranscript],
+) -> bool:
+    """Decode `chunks` together (the model's ``transcribe_many``) into `ahead`, by id(chunk);
+    False when the batch failed (out of GPU memory, a model error), storing nothing: each
+    chunk is then decoded alone in its turn, and fails or not as it did before. A single
+    chunk is left to its turn (True)."""
+    if len(chunks) < 2:
+        return True
+    try:
+        outs = model.transcribe_many(
+            [_clip(audio, c.start_sec, c.end_sec) for c in chunks], _STT_SR,
+            languages=[_llm_language(route, c) for c in chunks], keywords=cfg.keywords,
+            max_new_tokens=cfg.llm_max_new_tokens,
+        )
+    except Exception:  # noqa: BLE001 - the chunks go one at a time instead
+        outs = None
+    if outs is None:  # out of the except block: its traceback holds the batch's tensors
+        _empty_cuda_cache()
+        return False
+    for c, out in zip(chunks, outs, strict=True):
+        ahead[id(c)] = out
+    return True
+
+
 def _clip(audio: np.ndarray, start: float, end: float) -> np.ndarray:
     return np.ascontiguousarray(
         audio[round(start * _STT_SR) : round(end * _STT_SR)], dtype=np.float32
@@ -2108,17 +2356,37 @@ def _to_stt_rate(audio: np.ndarray, sr: int) -> np.ndarray:
 
 
 def _whisper_decode(model, clip: np.ndarray, language: str | None, cfg: SttConfig,
-                    digits: bool = False):
+                    digits: bool = False, beat: float | None = None):
     """One chunk through ``stt_models.Whisper.transcribe``, without the subtitle credits
     Whisper writes where nobody says them (``stt.whisper_drop_fillers``); with `digits`, its
-    spelled numbers as digits (``stt.spelled_numbers``)."""
+    spelled numbers as digits (``stt.spelled_numbers``). `beat`: the decoding is kept only
+    when its mean log-probability is above this; under ``stt.alt_sample_floor`` one that
+    cannot be comes back without text or log-probability."""
+    extra = {}
+    if beat is not None and cfg.alt_sample_floor and getattr(model, "bounds_alternatives", False):
+        extra["beat"] = beat
     out = model.transcribe(
         clip, _STT_SR, language=language, beam_size=cfg.beam_size, keywords=cfg.keywords,
-        word_timestamps=cfg.word_timestamps,
+        word_timestamps=cfg.word_timestamps, **extra,
     )
     if cfg.whisper_drop_fillers:
         out = M.strip_whisper_fillers(out)
     return M.whisper_digits(out) if digits else out
+
+
+def standard_letters(segments: list[SttSegment]) -> None:
+    """Each segment in a language of ``orthography.languages()`` with its standard letters, in its
+    text and its words' text and raw text (``stt.standard_letters``; one letter for another, so
+    lengths and timings stay)."""
+    langs = orthography.languages()
+    for seg in segments:
+        if seg.language not in langs:
+            continue
+        seg.text = orthography.standard_letters(seg.text, seg.language)
+        for w in seg.words:
+            w.text = orthography.standard_letters(w.text, seg.language)
+            if w.raw is not None:
+                w.raw = orthography.standard_letters(w.raw, seg.language)
 
 
 def _fine_tune_route(cfg: SttConfig, route: Route) -> bool:
@@ -2225,6 +2493,14 @@ def snap_to_speech(words: list[SttWord], pieces: list[tuple[float, float]]) -> N
             a, b = best
             w.start_sec = min(max(w.start_sec, a), b)
             w.end_sec = max(w.start_sec, min(w.end_sec, b))
+
+
+def _speech_within(regions, start: float, end: float) -> list[tuple[float, float]]:
+    """The VAD speech inside [start, end] (each region overlapping it, clipped to it), else
+    the span itself."""
+    pieces = [(max(r.start_sec, start), min(r.end_sec, end)) for r in regions
+              if r.end_sec > start and r.start_sec < end]
+    return pieces or [(start, end)]
 
 
 def carry_confidence(old: list[SttWord], new: list[SttWord]) -> None:
