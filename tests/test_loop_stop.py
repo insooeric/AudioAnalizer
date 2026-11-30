@@ -277,6 +277,7 @@ def test_dicow_takes_its_loop_stop_from_the_target_speaker_config(monkeypatch):
     assert Config().stt.target_speaker.loop_stop is True
     for on in (True, False):
         cfg = Config()
+        cfg.stt.target_speaker.backend = "dicow"
         cfg.stt.target_speaker.loop_stop = on
         assert T.SpeakerStt()._load(types.SimpleNamespace(config=cfg, device="cpu")) is made
         assert made.loop_stop is on

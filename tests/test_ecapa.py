@@ -426,96 +426,91 @@ def test_frames_is_the_feature_frame_count(torch, tmp_path):
         assert clf.frames(n) == feats.shape[1], n
 
 
-def test_no_frame_graphs_off_cuda_or_at_zero(torch, tmp_path):
-    snap, _states = _write_snapshot(tmp_path, "xvector", torch)
-    clf = ecapa.load_from_snapshot(snap, device="cpu")
-    assert clf.frame_graphs([16000] * 8, 4) is None  # CPU: classify_batch
-    assert clf.frame_graphs([16000] * 8, 0) is None
+def _devices(torch) -> list[str]:
+    return ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
 
 
-def _cuda(torch):
-    if not torch.cuda.is_available():
-        pytest.skip("needs CUDA")
-
-
-def _windows_of(torch, counts: dict[int, int], seed: int) -> list:
-    """Waveforms [1, N] with `counts[f]` of frame count f each (N varies within f's range), in a
-    mixed order, of random audio."""
+def _windows(torch, seed: int = 3) -> list:
+    """Waveforms [time] of many lengths, in a mixed order: noise; noise that fades out (the dB clip
+    at work); and one whose loudest samples lie past its last frame's centre, where the frame
+    after it, which is the padding's, would see them."""
     gen = torch.Generator().manual_seed(seed)
-    wavs = []
-    for f, c in counts.items():
-        for k in range(c):
-            n = 160 * (f - 1) + (37 * k) % 160  # 1 + n // 160 == f
-            wavs.append(torch.randn(1, n, generator=gen) * 0.1)
-    order = torch.randperm(len(wavs), generator=gen).tolist()
-    return [wavs[i] for i in order]
+    out = []
+    for n in (8000, 8077, 16000, 16159, 24001, 24001, 30000, 47999, 48000, 48000):
+        out.append(0.1 * torch.randn(n, generator=gen))
+    out.append(0.1 * torch.randn(20000, generator=gen) * torch.logspace(0, -6, 20000))
+    late = 0.01 * torch.randn(160 * 99 + 159, generator=gen)
+    late[-10:] = 0.9
+    out.append(late)
+    return [out[i] for i in torch.randperm(len(out), generator=gen).tolist()]
 
 
 @pytest.mark.parametrize("head", ["xvector", "cosine"])
-@pytest.mark.parametrize("tf32", [False, True])
-def test_frame_graphs_classify_as_classify_batch_bit_for_bit(torch, tmp_path, head, tf32):
-    _cuda(torch)
+def test_windows_at_once_are_each_window_alone(torch, tmp_path, head):
     snap, _states = _write_snapshot(tmp_path, head, torch)
-    clf = ecapa.load_from_snapshot(snap, device="cuda")
-    counts = {101: 1, 150: 3, 151: 5, 230: 2, 301: 6}
-    wavs = _windows_of(torch, counts, seed=3)
-    flags = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
-    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = tf32
-    try:
-        graphs = clf.frame_graphs([w.shape[1] for w in wavs], 3)
-        assert graphs is not None
-        for w in wavs:
-            want = clf.classify_batch(w)
-            got = graphs.classify(w)
-            for a, b in zip(got[:3], want[:3], strict=True):
-                assert a.shape == b.shape and a.dtype == b.dtype and torch.equal(a, b)
-            assert got[3] == want[3]
-        assert graphs.failed is None
-        assert graphs.captured == 3  # 150, 151, 301: at least 3 windows; 101 and 230 eager
-        graphs.close()
-        assert graphs.captured == 0
-    finally:
-        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = flags
+    wavs = _windows(torch)
+    for dev in _devices(torch):
+        clf = ecapa.load_from_snapshot(snap, device=dev)
+        alone = [clf.classify_batch(w) for w in wavs]
+        want = torch.cat([o[0] for o in alone]).cpu()
+        for batch in (1, 4, 100):
+            out_prob, score, index, text_lab = clf.classify_windows(wavs, batch)
+            assert clf._many  # the form over many windows, not one window at a time
+            assert out_prob.device.type == "cpu" and out_prob.shape == want.shape
+            assert (out_prob - want).abs().max() < 1e-4, (dev, batch)
+            assert torch.equal(score, out_prob.max(dim=-1).values)
+            assert torch.equal(index, out_prob.max(dim=-1).indices)
+            assert text_lab == [f"lab{int(i)}" for i in index]
+        from_numpy = clf.classify_windows([w.numpy() for w in wavs], 4)[0]
+        assert torch.equal(from_numpy, clf.classify_windows(wavs, 4)[0])
 
 
-def test_frame_graphs_beside_another_threads_cuda_work(torch, tmp_path, monkeypatch):
-    """The captures are thread-local: another thread allocating and computing on CUDA meanwhile
-    (as the diarization prefetch's load beside language ID) neither fails nor changes them. The
-    pool is made afresh beside it too (its keeper graph's capture)."""
-    _cuda(torch)
-    import threading
-
-    from audioanalizer import _cudagraph
-
-    monkeypatch.setattr(_cudagraph, "_POOLS", {})
+def test_a_batch_the_gpu_has_no_memory_for_is_halved(torch, tmp_path):
     snap, _states = _write_snapshot(tmp_path, "xvector", torch)
-    clf = ecapa.load_from_snapshot(snap, device="cuda")
-    wavs = _windows_of(torch, {120: 6, 200: 6, 280: 6}, seed=5)
-    want = [clf.classify_batch(w)[0] for w in wavs]
-    stop = threading.Event()
-    errors: list[BaseException] = []
+    wavs = _windows(torch)
+    clf = ecapa.load_from_snapshot(snap, device="cpu")
+    want = clf.classify_windows(wavs, 3)[0]
+    sizes, many = [], clf._many
 
-    def busy():
-        try:
-            while not stop.is_set():
-                a = torch.randn(512, 512, device="cuda")
-                (a @ a).sum().item()
-                torch.empty(int(4e6), device="cuda")  # fresh blocks: the allocator at work
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
+    def small(wav, counts):
+        sizes.append(len(counts))
+        if len(counts) > 3:
+            raise torch.cuda.OutOfMemoryError("no memory")
+        return many(wav, counts)
 
-    t = threading.Thread(target=busy)
-    t.start()
-    try:
-        graphs = clf.frame_graphs([w.shape[1] for w in wavs], 2)
-        got = [graphs.classify(w)[0] for w in wavs]
-    finally:
-        stop.set()
-        t.join()
-    assert not errors
-    assert graphs.failed is None and graphs.captured == 3
-    assert all(torch.equal(a, b) for a, b in zip(got, want, strict=True))
-    graphs.close()
+    clf._many = small
+    assert torch.equal(clf.classify_windows(wavs, 12)[0], want)
+    assert sizes == [12, 6, 3, 3, 3, 3]
+    clf._many = lambda wav, counts: small(wav, range(9))
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        clf.classify_windows(wavs[:2], 2)
+
+
+def test_other_modules_are_classified_one_window_at_a_time(torch, tmp_path):
+    snap, _states = _write_snapshot(tmp_path, "xvector", torch)
+    clf = ecapa.load_from_snapshot(snap, device="cpu")
+    clf.mods["embedding_model"].asp.global_context = False  # not written for it
+    with pytest.raises(ValueError, match="pooling"):
+        ecapa._ManyWindows(clf.mods)
+    clf = ecapa.load_from_snapshot(snap, device="cpu")
+    clf.mods["compute_features"].compute_STFT.pad_mode = "reflect"
+    wavs = _windows(torch)[:3]
+    got = clf.classify_windows(wavs, 4)[0]
+    assert clf._many is False
+    assert torch.equal(got, torch.cat([clf.classify_batch(w)[0] for w in wavs]))
+
+
+def test_the_language_classifier_s_windows_at_once_are_each_alone(torch):
+    snap = _cached(VOX)
+    wavs = _windows(torch)
+    for dev in _devices(torch):
+        clf = ecapa.load_from_snapshot(snap, device=dev)
+        want = torch.cat([clf.classify_batch(w)[0] for w in wavs]).cpu()
+        got, _score, _index, labels = clf.classify_windows(wavs, 5)
+        assert clf._many
+        assert (got - want).abs().max() < 2e-2, dev  # log-posteriors down to -30
+        assert (got.exp() - want.exp()).abs().max() < 1e-3, dev
+        assert labels == clf.hparams.label_encoder.decode_torch(want.argmax(-1))
 
 
 def test_checkpoint_that_does_not_fit_is_rejected(torch, tmp_path):

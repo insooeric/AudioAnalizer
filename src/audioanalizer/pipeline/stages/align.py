@@ -2,7 +2,7 @@
 
 Pure function over the context, no models:
 
-0. A segment that already has a speaker (stage ``speaker_stt``: DiCoW wrote it for that
+0. A segment that already has a speaker (stage ``speaker_stt``: its model wrote it for that
    speaker) keeps it, and its words take it.
 1. Each word takes the speaker whose diar segments overlap it most. A tie (the word lies
    in overlapped speech, e.g. under another speaker's backchannel; speakers whose overlap
@@ -364,7 +364,7 @@ def _wordless_speaker(seg: SttSegment, diar: list[DiarSegment],
 def align_segments(stt: list[SttSegment], diar: list[DiarSegment]) -> list[SttSegment]:
     """Return a new, time-ordered list with speaker ids on every word and segment."""
     result: list[SttSegment] = []
-    index = DiarIndex(diar)  # made on its first query: not on a DiCoW-attributed file
+    index = DiarIndex(diar)  # made on its first query: not on a file speaker_stt wrote
     for seg in stt:
         if seg.speaker_id is not None:  # attributed already (speaker_stt): kept as it is
             for w in seg.words:

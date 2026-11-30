@@ -803,3 +803,292 @@ def test_pyannote_embeddings_in_fp16_rerun_a_non_finite_batch_in_fp32(monkeypatc
     pipe._aa_half = False
     calls.clear()
     assert np.array_equal(D._embeddings_per_chunk(pipe, None, Segs(), True), want) and calls == []
+
+
+def _shared_pipe(torch, model, seconds: float, chunks: int, seed: int = 3):
+    """A pipeline, file and segmentation as _embeddings_shared reads them: chunks of 10 s each second."""
+    rng = np.random.default_rng(seed)
+    data = (rng.random((chunks, 589, 3)) < 0.5).astype(np.float32)
+    data[2, :, 1] = 0.0
+    data[4, :9] = np.nan
+
+    class Window:
+        start, step, duration = 0.0, 1.0, 10.0
+
+    class Segs:
+        def __init__(self):
+            self.data, self.sliding_window = data, Window()
+
+        def __iter__(self):
+            raise AssertionError("a chunk was cut")
+
+    class Emb:
+        min_num_samples, sample_rate = 2000, 16000
+        device = next(model.parameters()).device
+        model_ = model
+
+    class Pipe:
+        training, embedding_batch_size, _embedding = False, 4, Emb()
+        _aa_half, _aa_share = False, True
+
+    wav = torch.from_numpy((0.1 * rng.standard_normal((1, int(seconds * 16000)))).astype(np.float32))
+    return Pipe(), {"waveform": wav, "sample_rate": 16000}, Segs()
+
+
+def _shared_by_hand(torch, model, file, segs, mean: int):
+    """Each chunk alone: its features with 1.6 s of context, the mean of the `mean` frames around each taken
+    from it, through the trunk, its 125 frames pooled."""
+    import torch.nn.functional as F
+
+    wav = file["waveform"][0]
+    real = 1 + (len(wav) - 400) // 160
+    need = (len(segs.data) - 1) * 100 + 998
+    wav = F.pad(wav, (0, max(0, (need - 1) * 160 + 400 - len(wav))))
+    fbank = model._fbank(wav[None].cuda() * (1 << 15))
+    out = []
+    data = np.nan_to_num(segs.data)
+    single = data * (data.sum(2, keepdims=True) < 2)
+    r = model.resnet
+    for k, (masks, clean) in enumerate(zip(data, single, strict=True)):
+        a = max(0, 100 * k - 160) // 8 * 8
+        b = min(need, 100 * k + 998 + 160)
+        rows = []
+        for f in range(a, b):
+            lo = min(max(0, f - mean // 2), max(0, real - mean))
+            rows.append(fbank[f] - fbank[lo: min(lo + mean, real)].mean(0))
+        x = torch.stack(rows)
+        y = F.relu(r.bn1(r.conv1(x.T[None, None])))
+        y = r.layer4(r.layer3(r.layer2(r.layer1(y))))
+        first = int(np.floor((100 * k - a) / 8 + 0.5))
+        w = np.stack([c if c.sum() > 8 else m for m, c in zip(masks.T, clean.T, strict=True)])
+        out.append(r.seg_1(r.pool(y[..., first: first + 125], weights=torch.from_numpy(w)[None].float().cuda())))
+    return torch.cat(out)
+
+
+def test_shared_embeddings_are_each_chunks_own_frames_pooled(monkeypatch):
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    model = _wespeaker(torch)
+    from audioanalizer.pipeline.stages import diarization as D
+
+    assert D._fbank_is_known(model)
+    # a last chunk past the end; 5 s of mean and less audio than 10 s around the middle
+    pipe, file, segs = _shared_pipe(torch, model, 17.3, 9)
+    with torch.inference_mode():
+        want = _shared_by_hand(torch, model, file, segs, D._SHARE_MEAN).cpu().numpy()
+    for group in (64, 3):
+        monkeypatch.setattr(D, "_SHARE_CHUNKS", group)
+        got = D._embeddings_per_chunk(pipe, file, segs, True)
+        assert got.shape == want.shape == (9, 3, 256)
+        assert np.abs(got - want).max() < 1e-3 * np.abs(want).max()
+    pipe._aa_half = True
+    half = D._embeddings_per_chunk(pipe, file, segs, True)
+    cos = (half * want).sum(-1) / np.linalg.norm(half, axis=-1) / np.linalg.norm(want, axis=-1)
+    assert cos.min() > 0.999
+    # an overflow in fp16: again in fp32
+    with torch.no_grad():
+        model.resnet.conv1.weight.mul_(1e4)
+        model.resnet.bn1.weight.mul_(1e-4)
+        model.resnet.bn1.running_mean.mul_(1e4)
+    again = D._embeddings_per_chunk(pipe, file, segs, True)
+    assert np.isfinite(again).all() and again.shape == want.shape
+
+
+def test_embeddings_are_shared_only_where_the_chunks_lie_on_the_features(monkeypatch):
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    from audioanalizer.pipeline.stages import diarization as D
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+
+    assert not D._fbank_is_known(Model())
+    pipe, file, segs = _shared_pipe(torch, Model(), 20.0, 9)
+    args = (segs, segs.data, 1, False)
+    wav = file["waveform"]
+    for other in (None, {}, {**file, "sample_rate": 8000}, {**file, "channel": 0}, {**file, "waveform": wav[0]},
+                  {**file, "waveform": wav.expand(2, -1)}):
+        assert D._embeddings_shared(pipe, other, *args) is None
+    segs.sliding_window.step = 0.9995  # not on the 10 ms
+    assert D._embeddings_shared(pipe, file, *args) is None
+    segs.sliding_window.step = 1.0
+    pipe.embedding_batch_size = 9
+    assert D._embeddings_shared(pipe, file, *args) is None
+
+
+def _recon_case(rng, n_chunks, n_local, n_clusters, step=1.0):
+    """Segmentations of zeros and ones, clusters with -2 and two local speakers in one, and a count."""
+    from pyannote import core
+
+    n_frames = 589
+    data = (rng.random((n_chunks, n_frames, n_local)) < 0.4).astype(np.float32)
+    quiet = rng.random((n_chunks, n_local)) < 0.2
+    data[np.broadcast_to(quiet[:, None], data.shape)] = 0.0
+    chunks = core.SlidingWindow(start=0.0, duration=10.0, step=step)
+    segs = core.SlidingWindowFeature(data, chunks)
+    clusters = rng.integers(0, n_clusters, (n_chunks, n_local)).astype(np.int8)
+    clusters[rng.random((n_chunks, n_local)) < 0.25] = -2
+    clusters[0] = np.arange(n_local) % n_clusters  # every cluster number is there
+    clusters[-1, 0] = n_clusters - 1
+    frames = core.SlidingWindow(start=0.0, duration=0.0619375, step=0.016875)
+    total = frames.closest_frame(10.0 + (n_chunks - 1) * step + 0.5 * frames.duration) + 1
+    count = core.SlidingWindowFeature(rng.integers(0, 4, (total, 1)).astype(np.int8), frames)
+    return segs, clusters, count
+
+
+def test_pyannotes_reconstruction_over_arrays_is_its_own():
+    import copy
+
+    import pytest
+
+    pytest.importorskip("torch")
+    speaker = pytest.importorskip("pyannote.audio.pipelines.speaker_diarization")
+    from audioanalizer.pipeline.stages import diarization as D
+
+    SD = speaker.SpeakerDiarization
+
+    class Pipe:
+        reconstruct, to_diarization, to_annotation = SD.reconstruct, staticmethod(SD.to_diarization), staticmethod(SD.to_annotation)
+
+    plain, fast = Pipe(), Pipe()
+    from pyannote.audio.pipelines import clustering
+
+    real = clustering.linkage
+    if D._arrays_sources(fast) != D._ARRAYS_SOURCES:
+        assert D._install_arrays(fast) is False  # another pyannote: its own code
+        pytest.skip("another pyannote.audio")
+    assert D._install_arrays(fast) is True
+    rng = np.random.default_rng(5)
+    for n_chunks, n_local, n_clusters in ((1, 3, 2), (2, 3, 3), (40, 3, 4), (97, 4, 9), (60, 3, 1)):
+        segs, clusters, count = _recon_case(rng, n_chunks, n_local, n_clusters)
+        want = plain.reconstruct(copy.deepcopy(segs), clusters, copy.deepcopy(count))
+        given = copy.deepcopy(count)
+        got = fast.reconstruct(copy.deepcopy(segs), clusters, given)
+        assert got.data.dtype == want.data.dtype and np.array_equal(got.data, want.data)
+        a, b = got.sliding_window, want.sliding_window
+        assert (a.start, a.step, a.duration) == (b.start, b.step, b.duration)
+        for off in (0.0, 0.3):
+            a = plain.to_annotation(want, min_duration_on=0.0, min_duration_off=off)
+            b = fast.to_annotation(got, min_duration_on=0.0, min_duration_off=off)
+            assert list(a.itertracks(yield_label=True)) == list(b.itertracks(yield_label=True))
+        # the second time with the same count (the exclusive diarization, which nothing reads): empty
+        given.data = np.minimum(given.data, 1).astype(np.int8)
+        assert not list(fast.to_annotation(fast.reconstruct(segs, clusters, given)).itertracks())
+        # values between zero and one: pyannote's own
+        soft = copy.deepcopy(segs)
+        soft.data = soft.data * 0.7
+        other = copy.deepcopy(count)
+        assert np.array_equal(fast.reconstruct(copy.deepcopy(soft), clusters, other).data,
+                              plain.reconstruct(copy.deepcopy(soft), clusters, copy.deepcopy(count)).data)
+    assert clustering.linkage._aa_real is getattr(real, "_aa_real", real)
+
+
+def test_the_linkage_s_distances_on_several_threads_are_pdist_s():
+    import pytest
+
+    hierarchy = pytest.importorskip("scipy.cluster.hierarchy")
+    from scipy.spatial.distance import pdist
+
+    from audioanalizer.pipeline.stages import diarization as D
+
+    rng = np.random.default_rng(2)
+    for n in (2, 63, 64, 65, 700):
+        x = rng.standard_normal((n, 256)).astype(np.float32)
+        x /= np.linalg.norm(x, axis=1, keepdims=True)
+        assert np.array_equal(D._distances(x), pdist(x))
+    fast = D._linkage(hierarchy.linkage)
+    assert np.array_equal(fast(x, method="centroid", metric="euclidean"),
+                          hierarchy.linkage(x, method="centroid", metric="euclidean"))
+    small = x[:20]
+    assert np.array_equal(fast(small, method="centroid"), hierarchy.linkage(small, method="centroid"))
+
+
+def test_pyannotes_own_reconstruction_stays_where_its_source_is_another():
+    from audioanalizer.pipeline.stages import diarization as D
+
+    class Pipe:
+        pass
+
+    pipe = Pipe()
+    assert D._install_arrays(pipe) is False
+    assert not vars(pipe)
+
+
+def _tiny_pyannet(torch):
+    import pytest
+
+    pytest.importorskip("pyannote.audio")
+    from pyannote.audio.models.segmentation import PyanNet
+
+    torch.manual_seed(0)
+    net = PyanNet(lstm={"num_layers": 4, "bidirectional": True, "monolithic": True, "hidden_size": 128})
+    net.classifier = torch.nn.Linear(128, 7)  # what its task would build
+    net.activation = torch.nn.LogSoftmax(dim=-1)
+    return net.eval()
+
+
+def test_the_segmentation_s_lstm_in_fp16_is_the_model_but_for_rounding(monkeypatch):
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    net = _tiny_pyannet(torch)
+    from audioanalizer.pipeline.stages import diarization as D
+
+    class Seg:
+        model = net
+
+    class Pipe:
+        _segmentation, segmentation_batch_size = Seg(), 32
+
+    plain = type(net).forward
+    pipe = Pipe()
+    if not D._install_half_lstm(pipe):
+        pytest.skip("another pyannote.audio")
+    assert (pipe._aa_seg_half, pipe._aa_seg_batch) == (False, 32)
+    x = 0.1 * torch.randn(5, 1, 160000, generator=torch.Generator().manual_seed(1))
+    with torch.inference_mode():
+        want = plain(net, x)
+        assert torch.equal(net(x), want)  # off
+        pipe._aa_seg_half = True
+        assert torch.equal(net(x), want)  # on, but not on CUDA
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA")
+        net.cuda()
+        want = plain(net, x.cuda())
+        monkeypatch.setattr(D, "_SINCNET_BATCH", 2)  # the SincNet's batches of two, two and one
+        got = net(x.cuda())
+        assert got.dtype == want.dtype and (got - want).abs().max() < 0.02
+        # an overflow in fp16: the LSTM again in fp32
+        lstm, calls = net.lstm.forward, []
+
+        def overflow(y, *a):
+            calls.append(torch.is_autocast_enabled("cuda"))
+            out, hn = lstm(y, *a)
+            return (out * float("inf") if calls[-1] else out), hn
+
+        net.lstm.forward = overflow
+        assert (net(x.cuda()) - want).abs().max() < 1e-3
+        assert calls == [True, False]
+
+
+def test_another_segmentation_model_is_left_alone():
+    from audioanalizer.pipeline.stages import diarization as D
+
+    class Net:
+        def forward(self, x):
+            return x
+
+    class Seg:
+        model = Net()
+
+    class Pipe:
+        _segmentation, segmentation_batch_size = Seg(), 32
+
+    pipe = Pipe()
+    assert D._install_half_lstm(pipe) is False
+    assert not vars(pipe) and not vars(Seg.model)
+    assert D._install_half_lstm(object()) is False

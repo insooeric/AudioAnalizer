@@ -161,8 +161,8 @@ def test_disable_is_applied_at_the_first_call(monkeypatch):
     torch = pytest.importorskip("torch")
     made = []
 
-    def fake_disable(fn):
-        made.append(fn)
+    def fake_disable(fn, recursive=True):
+        made.append(fn if recursive else (fn, "itself"))
 
         def run(*a, **k):
             return ("disabled", fn(*a, **k))
@@ -180,6 +180,8 @@ def test_disable_is_applied_at_the_first_call(monkeypatch):
     assert g(1, y=2) == ("disabled", 3)
     assert g(5) == ("disabled", 6)
     assert made == [f]  # made once
+    h = _dynlazy.disable(recursive=False)(f)
+    assert made == [f] and h(1) == ("disabled", 2) and made == [f, (f, "itself")]
 
 
 def test_another_source_runs_as_it_is(stand_ins, monkeypatch):

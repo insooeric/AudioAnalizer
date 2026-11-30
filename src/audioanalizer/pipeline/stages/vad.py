@@ -8,10 +8,10 @@ Backends (``config.vad.backend``):
   while the loaded model runs are not caught: they are bugs, not a missing model.
   Stretches it calls silence (``vad.rescan_gap_sec`` or longer) get a second pass on
   their own, which finds a quiet voice that follows a loud one. The model's probabilities
-  come from ``audioanalizer._silero_batch`` (its stateless part on many windows at once, the
-  LSTM steps inside TorchScript: the values of its ``audio_forward``, 2.2 times as fast), or
-  from one ``audio_forward`` call per stretch where that does not hold; both leave Python to
-  other threads meanwhile (the diarization stage's background load).
+  come from ``audioanalizer._silero_batch`` (many windows at once, the LSTM over a block of them as
+  one sequence: the values of its ``audio_forward`` to within 1e-4), or from one
+  ``audio_forward`` call per stretch where that does not hold; both leave Python to other
+  threads meanwhile (the diarization stage's background load).
 - ``energy``: model-free frame-energy detector with an adaptive threshold and
   hysteresis. Always available; this is what tests and ``Config.model_free()`` use.
 """
@@ -166,8 +166,8 @@ def _one_call_probs(model: Any, wav: Any, sr: int) -> list[float] | None:
     8 kHz; the last zero-padded), from its ``audio_forward``: the same values, bit for bit,
     as get_speech_timestamps' loop of one call per window, which resets the recurrent state
     first as audio_forward does (opt-vad-fast2: 7 recordings and their 129 rescan stretches).
-    At 16 kHz the same values again from ``_silero_batch`` (opt-vad-batch). None when the model
-    has no audio_forward."""
+    At 16 kHz from ``_silero_batch``, which gives them to within 1e-4. None when the model has no
+    audio_forward."""
     forward = getattr(model, "audio_forward", None)
     if forward is None:
         return None

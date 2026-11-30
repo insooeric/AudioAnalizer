@@ -48,7 +48,7 @@ class _Cfg(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-SttBackendName = Literal["granite", "qwen3-asr", "whisper"]
+SttBackendName = Literal["granite", "qwen3-asr", "whisper", "parakeet"]
 
 
 class SttTier(_Cfg):
@@ -59,15 +59,58 @@ class SttTier(_Cfg):
     the next tier that may take them."""
 
     backend: SttBackendName
-    # None: the backend's default (granite / qwen3-asr: their HF repo id; whisper: stt.model)
+    # None: the backend's default (granite / qwen3-asr / parakeet: their HF repo id, below;
+    # whisper: stt.model)
     model: str | None = None
     # Canonical ISO 639 codes this tier transcribes. None: the backend's own list
     # (whisper: any language). Narrow it to keep a tier off languages it handles badly.
     languages: list[str] | None = None
     # Pass the language-ID language to the model. Off by default for the speech-LLM tiers:
     # a forced language on mixed speech (Korean with English terms) can transliterate or
-    # translate the other language, and both detect the language themselves.
+    # translate the other language, and both detect the language themselves. Parakeet cannot
+    # be told one.
     force_language: bool | None = None  # None: True for whisper, else False
+    # The tier is used only in files language ID gives its languages this share of: a model of one
+    # language's own, in a file that speaks it and not for a second elsewhere a classifier misheard.
+    file_share: float = Field(0.0, ge=0.0, le=1.0)
+    # The beams of a Whisper in this tier (1: greedy). None: stt.beam_size.
+    beam_size: int | None = Field(None, ge=1)
+
+
+class SttReader(_Cfg):
+    """A model that reads a Parakeet's clips too (``stt.second_readers``)."""
+
+    backend: Literal["turboctc", "canary"]
+    model: str  # HF repo id or local folder
+    languages: list[str] = Field(min_length=1)  # canonical ISO 639 codes of the speech it reads
+
+
+def _default_readers() -> list[SttReader]:
+    # IBM's Granite Speech TurboCTC reads an hour of audio in ten seconds (pk-ctx3, 2026-11-24:
+    # English 5.72 -> 4.99 %, German, Spanish, French and Italian 8.64 -> 8.30 %; it also hears
+    # more of the hesitations). Portuguese, which it reads too, gets no better by it.
+    # NVIDIA's Canary is told the language (cn-read, 2026-11-24, 100 FLEURS utterances a language,
+    # each alone; Parakeet, Canary, both as one): bg 10.77 10.04 9.11 %, cs 11.15 9.20 7.86, da 19.19
+    # 14.02 13.60, et 18.03 16.10 15.34, fi 10.85 7.90 7.96, hr 12.82 9.30 8.68, hu 16.09 15.13
+    # 13.89, lt 18.97 14.59 12.88, lv 20.24 11.89 11.56, mt 16.53 19.79 15.24, nl 7.17 7.12 6.49, ro
+    # 11.24 7.85 7.37 (Whisper 9.99), sk 11.16 10.18 9.10, sl 22.25 14.16 13.59, sv 16.38 12.68 12.27
+    # (Whisper 11.97, at many times the time). Not for Polish (7.81 8.64 7.55), German (5.56 5.33
+    # 4.96; 5.14 with TurboCTC) or Portuguese (5.63 5.73 5.35), too little for a third model's load,
+    # nor English, Spanish, French, Italian, Russian and Ukrainian, which get worse or no better.
+    return [
+        SttReader(backend="turboctc", model="ibm-granite/granite-speech-5.0-470m-turboctc",
+                  languages=["de", "en", "es", "fr", "it"]),
+        SttReader(backend="canary", model="nvidia/canary-1b-v2",
+                  languages=["bg", "bs", "cs", "da", "et", "fi", "hr", "hu", "lt", "lv", "mt", "nl",
+                             "ro", "sk", "sl", "sv"]),
+    ]
+
+
+# parakeet.LANGUAGES (not imported here: it needs numpy) without Greek
+_PARAKEET_LANGUAGES = frozenset({
+    "bg", "bs", "cs", "da", "de", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv", "mt", "nl",
+    "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk",
+})
 
 
 def _default_tiers() -> list[SttTier]:
@@ -107,10 +150,106 @@ def _default_tiers() -> list[SttTier]:
     # Qwen3-ASR and lost words at session joins), and VoxPopuli English +0.04 ("legislations");
     # with sv tr mk alone (arm new57, 2026-11-22) every utterance set and meeting is level but
     # AMI EN2002a, 29.08 -> 29.06 (a chunk heard as Swedish loses an inserted "Yes.").
+    # Romanian then got a Whisper tier of its own (arm new70, 2026-11-23): a tier takes a
+    # piece when 80 % of its posterior is on that tier's languages, so an Italian piece with
+    # part of its posterior on Romanian (it 0.7, ro 0.15) clears neither Whisper tier and
+    # stays on Qwen3-ASR as before; only speech heard as Romanian (ro 0.8 or more) moves.
+    # Both tiers use the one loaded Whisper.
+    # Parakeet (moondream/parakeet-ultra) came before them for its languages but Greek, whose
+    # final sigma its vocabulary does not have (arm new90, 2026-11-24; its trial, English
+    # included): utterance by utterance, without sessions, against the whole pipeline on 100 each,
+    # FLEURS de 6.20 -> 5.56, es 5.09 -> 4.34, fr 8.31 -> 5.95, it 5.75 -> 4.68, pt 5.73 -> 5.63 %,
+    # VoxPopuli de 11.63 -> 9.65, es 7.81 -> 6.07, fr 12.72 -> 12.28, it 19.43 -> 17.13 %, about
+    # 400 times faster than real time, every word timed; nl 10.20 -> 7.17, da 29.02 -> 18.96, fi
+    # 26.10 -> 10.97, uk 10.50 -> 7.68, et 21.41 -> 18.14, lv 21.40 -> 20.02 %. Swedish and
+    # Romanian, better read by Whisper than by it alone (sv 11.97, 16.28 %; ro 9.99, 11.20), came
+    # to it with Canary as its second reader (`_default_readers`; arm new96). With stt.keywords,
+    # and for what Parakeet may not take, the tiers after it are as before.
+    # Georgian and Uzbek have a model of their own each, NVIDIA's FastConformer hybrids (module
+    # fastconformer; fc-read-b, 2026-11-24, FLEURS 400 each, utterance by utterance): ka 17.15 %,
+    # 780 times faster than real time (through the pipeline: Whisper 72.75, its fine-tune 26.94),
+    # uz 15.55 %. So has Japanese, third-intelligence's Haas (ha-probe, the same day, FLEURS 100,
+    # each alone: 5.45 %, 570 times faster than real time; the pipeline's Whisper 6.27).
+    # Reson8's Rumble-2-Flash, a Qwen3-ASR of 0.8 B, reads what Whisper read badly or a token at a
+    # time, many clips together, and times its words (module ctc; qw-read, 2026-11-24, FLEURS 100
+    # each, alone; the pipeline before): el 12.37 (Whisper 14.36), mk 12.82 (20.11), tr 9.04 (9.92),
+    # ms 9.41 (Qwen3-ASR 10.42), gl 12.02 (Whisper 15.54), ta 36.79 (52.77), bn 25.42 %. It is told
+    # the first four; the others it knows without being told. Galician has a tier of its own: what
+    # language ID hears as Galician, Whisper's detection is asked about (VoxPopuli Spanish).
+    # A Danish, a Swedish and a Norwegian file have a Parakeet of their own (pkf-read, 2026-11-25,
+    # each utterance alone): KlangAI's pianissimo-da, FLEURS 400 9.65 % (Parakeet 18.62; with Canary
+    # 13.12), Common Voice 400 6.35 (15.15); pianissimo-sv 7.86 and 3.97 (14.43 and 14.23; KBLab's
+    # Whisper, the tier before, through the pipeline 7.75 and 5.11 at four times the time);
+    # norwegian-parakeet, which writes Bokmål, FLEURS 357 9.38 (Parakeet, which does not know the
+    # language, 65.71). No second reader makes them better. The language in another file stays
+    # Parakeet's and Whisper's.
+    # Armenian, Belarusian and Kazakh too (fc-conv2, 2026-11-25, FLEURS 100, their numbers as digits; the
+    # pipeline by Whisper before): hy 12.61 % (41.49), be 14.07 (54.83), kk 10.63 (38.81), and Arabic, ar
+    # 9.20 (Qwen3-ASR 11.70, at twenty times the time).
+    # Thai: NECTEC's Pathumma, a transducer (nemo-a, 2026-11-25, FLEURS 400, each alone, its numbers as
+    # digits): 6.84 % in 9 s (Qwen3-ASR with Rumble, through the pipeline: 8.17 in 159).
+    # Thirteen languages of India go to AI4Bharat's IndicConformer 600M, each as a model of its own
+    # (module fastconformer; ic-read, 2026-11-25, FLEURS 100 each, alone, 5.4-7.7 s for a hundred):
+    # te 27.93 % (through the pipeline 78.18 in 555 s, by Whisper), as 20.51, gu 17.53, kn 23.26,
+    # ml 29.38, mr 18.41, ne 26.49, or 23.29, pa 17.43, ur 15.42; with its numbers as digits hi 11.32
+    # (Qwen3-ASR with Rumble 13.00), bn 16.2 and ta 23.6 (Rumble 25.42 and 36.79, its second best).
+    # Told the language, Rumble reads better what Whisper read before (qw-told2 and qw-read3,
+    # 2026-11-25, FLEURS 100 each, alone; through the pipeline before): af 22.60 (38.08), is 22.72 (36.01),
+    # sr 12.39 (16.17, both in Cyrillic), mt 14.15 (Parakeet with Canary 18.18), and Qwen3-ASR and Rumble
+    # together worse: fa 17.00 (21.93), fil 14.34 (22.48); Maltese in a Maltese file. Where the model before is level or better, it
+    # stays: ca 8.11 (7.24), lt 16.64 (14.19), lv 12.39 (12.56), hr 10.27 (9.14). Bosnian is read as the
+    # Croatian Parakeet and Canary know: bs 12.84 and 10.71 alone (Rumble 11.10, Whisper 14.63).
+    # What no other of these models knows goes to Meta's omniASR CTC 1B v2 in a file of it (module
+    # omniasr; om-mask, 2026-11-25, FLEURS 100 each, alone, kept to the language's letters, 9-13 s a
+    # hundred): am 29.0 %, ha 23.2, jv 22.1, km 15.4 (characters), lb 39.0, ln 18.3, lo 25.0
+    # (characters), mi 30.1, mn 45.9, my 11.4 (characters), ps 39.7, sd 27.6, sn 22.3, so 38.4, tg 14.6,
+    # yo 55.5; in a file of another language such a piece stays Whisper's.
+    # A Turkish file goes to Bitig, a Whisper large-v3 trained further on Turkish (held400,
+    # 2026-11-25, FLEURS 400 through the pipeline): 8.37 % in 567 s, Rumble 10.80 in 75,
+    # Whisper large-v3 9.92; greedy 8.66 in 483 s (+0.29, -0.02 to +0.61; 9 better, 24 worse), so with
+    # stt.beam_size's beams. Turkish in another file stays Rumble's. A Hebrew file goes to ivrit.ai's
+    # Whisper large-v3 trained further on Hebrew (nb-read-ivr, 2026-11-25, FLEURS he 100, alone,
+    # greedy): 16.71 %, Whisper large-v3 through the pipeline 31.16 (-14.46, -18.74 to -10.49; 71
+    # better, 4 worse), BuzzASR/hebrew 26.84; through the pipeline 25.23 (held-zg-100), 21.37 with it as
+    # the language's own model (stt._own_model, new99zh: -3.86, -6.95 to -1.46; Turkish 400 8.37 ->
+    # 8.15, -0.78 to +0.35). BuzzASR's Welsh, Mongolian, Luxembourgish and Maori
+    # come with tokenizers of their own (no language tokens Whisper's wrapper knows): not taken.
     return [
+        SttTier(backend="parakeet", model="KlangAI/pianissimo-sv", languages=["sv"], file_share=0.5),
+        SttTier(backend="parakeet", model="KlangAI/pianissimo-da", languages=["da"], file_share=0.5),
+        SttTier(backend="parakeet", model="ahdrage/norwegian-parakeet", languages=["nn", "no"],
+                file_share=0.5),
+        SttTier(backend="whisper", model="turkish-sa-asr/bitig-large-v1.0", languages=["tr"], file_share=0.5),
+        SttTier(backend="whisper", model="ivrit-ai/whisper-large-v3", languages=["he"], file_share=0.5),
+        SttTier(backend="qwen3-asr", model="Reson8/Rumble-2-Flash", languages=["mt"], file_share=0.5,
+                force_language=True),
+        *(SttTier(backend="parakeet", model=f"hf-audio/omniasr-ctc-1b-v2#{lang}", languages=[lang],
+                  file_share=0.5)
+          for lang in ("am", "ha", "jv", "km", "lb", "ln", "lo", "mi", "mn", "my", "ps", "sd", "sn", "so",
+                       "tg", "yo")),
+        SttTier(backend="parakeet", languages=sorted(_PARAKEET_LANGUAGES)),
+        SttTier(backend="parakeet", model="nvidia/stt_ka_fastconformer_hybrid_large_pc", languages=["ka"]),
+        SttTier(backend="parakeet", model="nvidia/stt_uz_fastconformer_hybrid_large_pc", languages=["uz"]),
+        SttTier(backend="parakeet", model="nvidia/stt_hy_fastconformer_hybrid_large_pc", languages=["hy"]),
+        SttTier(backend="parakeet", model="nvidia/stt_be_fastconformer_hybrid_large_pc", languages=["be"]),
+        SttTier(backend="parakeet", model="nvidia/stt_kk_ru_fastconformer_hybrid_large", languages=["kk"]),
+        SttTier(backend="parakeet", model="nvidia/stt_ar_fastconformer_hybrid_large_pc_v1.0",
+                languages=["ar"]),
+        *(SttTier(backend="parakeet", model=f"ai4bharat/indic-conformer-600m-multilingual#{lang}",
+                  languages=[lang])
+          for lang in ("as", "bn", "gu", "hi", "kn", "ml", "mr", "ne", "or", "pa", "ta", "te", "ur")),
+        SttTier(backend="parakeet", model="third-intelligence/Haas-ja-v1.0", languages=["ja"]),
+        SttTier(backend="parakeet", model="nectec/Pathumma-parakeet-rnnt-th-0.6b", languages=["th"]),
+        SttTier(backend="qwen3-asr", model="Reson8/Rumble-2-Flash",
+                languages=["el", "fa", "mk", "ms", "tl", "tr"], force_language=True),
+        *(SttTier(backend="qwen3-asr", model="Reson8/Rumble-2-Flash", languages=[lang],
+                  force_language=True) for lang in ("af", "is", "sr")),
+        SttTier(backend="qwen3-asr", model="Reson8/Rumble-2-Flash", languages=["gl"]),
+        SttTier(backend="qwen3-asr", model="Reson8/Rumble-2-Flash", languages=["bn", "ta"]),
+        SttTier(backend="whisper", languages=["ro", "sv"]),
         SttTier(
             backend="whisper",
-            languages=["es", "de", "it", "ja", "el", "sv", "tr", "mk"],
+            languages=["es", "de", "it", "ja", "el", "tr", "mk"],
         ),
         SttTier(backend="qwen3-asr", languages=["pt"]),
         SttTier(backend="granite"),  # English, French, and the mixes with English
@@ -120,38 +259,49 @@ def _default_tiers() -> list[SttTier]:
 
 
 class TargetSpeakerConfig(_Cfg):
-    # Speaker-attributed transcription of multi-speaker speech (stage speaker_stt, after stt):
-    # DiCoW (BUT-FIT/DiCoW_v3_3, CC-BY-4.0 weights: Whisper large-v3-turbo conditioned on the
-    # diarization) writes each diarized speaker's words, overlapped speech included, in place
-    # of the first-pass transcript, which lends them its casing and punctuation. With the gate
-    # below, on four AMI test meetings speaker-attributed WER (cpWER) 30.9 -> 20.9 % and WER
-    # 24.9 -> 24.6 %; on four ICSI meetings (held out) cpWER 24.9 -> 20.1 %, WER 19.9 -> 19.2 %;
-    # speeches (VoxPopuli) gated out, unchanged (bench/RESULTS.md, "Speaker-attributed STT").
-    # On by default since 2026-11-16. none: the first-pass transcript, each word given the
-    # speaker diarized under it (stage align).
-    backend: Literal["dicow", "none"] = "dicow"
-    model: str = "BUT-FIT/DiCoW_v3_3"  # HF repo id or local folder
+    # Speaker-attributed transcription of multi-speaker speech (stage speaker_stt, after stt): a
+    # model told by the diarization who speaks when writes each speaker's words, overlapped
+    # speech included, in place of the first-pass transcript, which lends them its casing and
+    # punctuation.
+    # pandemonium: BUT-FIT/Pandemonium (CC-BY-4.0 weights: Parakeet's encoder with a CTC head, the
+    # whole recording at once). dicow: BUT-FIT/DiCoW_v3_3 (CC-BY-4.0 weights: Whisper
+    # large-v3-turbo conditioned on the diarization, window by window), on by default from
+    # 2026-11-16 to 2026-11-24. none: the first-pass transcript, each word given the speaker
+    # diarized under it (stage align). The stage on recorded words, first pass by
+    # parakeet-ultra, WER / speaker-attributed WER (cpWER), %: five AMI meetings 23.16 / 31.92
+    # none, 25.21 / 21.14 dicow, 19.85 / 20.15 pandemonium; four ICSI meetings (held out) 16.41 /
+    # 22.06, 18.46 / 17.78, 14.97 / 15.76 (bench/RESULTS.md, "Speaker-attributed STT").
+    backend: Literal["pandemonium", "dicow", "none"] = "pandemonium"
+    # HF repo id or local folder (pandemonium: a local safetensors file); None: the backend's,
+    # BUT-FIT/Pandemonium or BUT-FIT/DiCoW_v3_3
+    model: str | None = None
     # It runs when the first pass wrote at least `min_language_share` of its words in these
-    # languages and diarization found at least `min_speakers` speakers. DiCoW was trained
-    # on English only (AMI, NOTSOFAR-1, LibriMix).
+    # languages and diarization found at least `min_speakers` speakers. Both models were trained
+    # on English only (DiCoW on AMI, NOTSOFAR-1 and LibriMix).
     languages: list[str] = Field(default_factory=lambda: ["en"])
     min_language_share: float = Field(0.95, ge=0, le=1)
     min_speakers: int = Field(2, ge=1)
-    # ... and the diarized speaker changes per minute of speech (a turn: one speaker's
-    # segments less than 0.5 s apart) reach this: conversation, not speeches. The four AMI
-    # meetings change speaker 14-24 times a minute (median turn 0.6-0.9 s), where DiCoW was
-    # better on every meeting; synthetic sessions of VoxPopuli speeches 3-7 times (median
-    # turn 3-16 s), where its words were worse than the first pass's (WER 6.1 -> 10.2 % on
-    # the clean ones). Set before ICSI was run and kept: ICSI's Bro021 (7.9) and Bns001 (4.7)
-    # fall under it, though DiCoW's cpWER was better there too (its WER on Bns001 0.1 worse).
-    # 0: whenever the other conditions hold.
+    # ... and they talk with each other instead of giving speeches: the diarized speaker changes
+    # per minute of speech (a turn: one speaker's segments less than 0.5 s apart) reach
+    # `min_changes_per_min`, or the share of the speech that two or more are diarized in reaches
+    # `min_overlap` (2026-11-24). Pandemonium against the first pass, each word given the speaker
+    # diarized under it: five AMI meetings (14-24 changes a minute, 2.4-21 % overlapped) and four of
+    # ICSI's (4.7-14, 2.8-12 %), cpWER better on every one (by 2.7 to 15 points), WER on all but
+    # Bns001 (4.7 changes, 2.8 %: 14.09 -> 14.40, cpWER 17.68 -> 14.31); without `min_overlap` Bns001 and
+    # Bro021 (7.9 changes, 3.6 %: 14.91 -> 13.15, cpWER 20.30 -> 14.35) kept the first pass. Twelve
+    # synthetic sessions of VoxPopuli speeches (2.8-7.0 changes): six without overlap WER 5.81 -> 8.23,
+    # cpWER 5.68 -> 8.14; six with 0.8-2.0 % overlapped WER 9.21 -> 9.97, cpWER 11.93 -> 7.93.
+    # A 0: whenever the other conditions hold. `min_overlap` 1: the changes alone decide.
     min_changes_per_min: float = Field(10.0, ge=0)
-    # Per speaker, its diarized speech is decoded in windows of at most `max_window_sec`
-    # (Whisper's 30 s): segments less than `merge_gap_sec` apart share a window, `pad_sec`
-    # of audio is kept on each side, a longer stretch is cut at its quietest frame.
+    min_overlap: float = Field(0.025, ge=0, le=1)
+    # Per speaker, its diarized speech is taken in windows of at most `max_window_sec` (Whisper's
+    # 30 s): segments less than `merge_gap_sec` apart share a window, `pad_sec` of audio is kept
+    # on each side, a longer stretch is cut at its quietest frame. DiCoW decodes each window;
+    # Pandemonium's words go to the window around them.
     max_window_sec: float = Field(30.0, gt=1, le=30.0)
     merge_gap_sec: float = Field(2.0, ge=0)
     pad_sec: float = Field(0.3, ge=0, le=2.0)
+    # dicow only, down to loop_stop
     beam_size: int = Field(1, ge=1)  # greedy, as in the trial
     # Windows decoded together on the GPU (the encoder and the first decode batched, longest
     # windows first); 1: one window at a time. A batch the GPU has no memory for is halved.
@@ -168,9 +318,44 @@ class TargetSpeakerConfig(_Cfg):
     # segments is read, the text the fallback's repetition test reads). On in arm new44 for
     # its A/B (2026-11-20).
     loop_stop: bool = True
-    # A DiCoW word takes the cased, punctuated text of the first-pass word with the same
-    # letters closest in time, within this many seconds; 0: DiCoW's lower-case text.
+    # A word takes the cased, punctuated text of the first-pass word with the same letters
+    # closest in time, within this many seconds; 0: the model's lower-case text.
     format_max_shift_sec: float = Field(1.0, ge=0)
+    # A word left without a mark ends its sentence where its speaker then says nothing for
+    # `end_pause_sec`, or for `turn_end_pause_sec` while another speaker's word starts: the
+    # first pass, which hears one stream of speech, writes no mark where somebody else goes on.
+    # Pandemonium's words with parakeet-ultra's marks, sentence-end F1 and words with mark and
+    # case both right: five AMI meetings 71.6 -> 76.7 %, 86.1 -> 86.5 %; four ICSI meetings (held
+    # out) 68.9 -> 73.0 %, 85.1 -> 85.2 %. None: never.
+    end_pause_sec: float | None = Field(5.0, gt=0)
+    turn_end_pause_sec: float | None = Field(1.5, gt=0)
+    # The first pass (stage stt) of a file this stage will take as far as can be told before
+    # it (speakers, turns, language ID's share of the languages above, at least
+    # `first_pass_min_share`): its words in those languages are written over, so all it lends is
+    # case and punctuation, the words no diarized speech holds, and which speech is in another
+    # language. `first_pass_model` decodes it in place of the tiers' model (None: the tiers, as
+    # everywhere else): a Parakeet, or (`first_pass_backend` whisper) a Whisper decoded greedily,
+    # `first_pass_batch` chunks at a time. On six AMI meetings the words DiCoW's took their case
+    # and mark from both right 78.4 % from Granite, 80.8 % from whisper-large-v3-turbo, 84.2 %
+    # from parakeet-ultra (sentence ends F1 40.5, 58.3, 68.4 %). Only when both models' weights
+    # are on this computer (no download is tried for it). Speech language ID does not place in
+    # these languages takes them all the same when the default Whisper's detection gives them at
+    # least `first_pass_min_heard`; the rest is routed as everywhere else. Of what the two readings
+    # leave the 16 longest pieces and those of 2 s or more are asked first, the others ("yeah")
+    # only when one of those is in another language. A file language ID's
+    # share of which lies between `first_pass_try_share` and `first_pass_min_share` (far-field
+    # and accented English it hears as Welsh or Dutch: AMI EN2002a 0.69, TS3003a 0.13) is taken
+    # when the two readings of `language_by_reading`, then that check, leave at least
+    # `first_pass_min_share` of its speech with the model; else it goes to the tiers
+    # before anything is decoded (after the readings alone where they leave more than half of
+    # what they read). If what is written then
+    # falls short of `min_language_share` after all, the file is transcribed again by the tiers.
+    first_pass_backend: Literal["parakeet", "whisper"] = "parakeet"
+    first_pass_model: str | None = "moondream/parakeet-ultra"
+    first_pass_batch: int = Field(8, ge=1)
+    first_pass_min_share: float = Field(0.7, ge=0, le=1)
+    first_pass_try_share: float = Field(0.1, ge=0, le=1)
+    first_pass_min_heard: float = Field(0.1, gt=0, le=1)
 
 
 class SttConfig(_Cfg):
@@ -223,7 +408,8 @@ class SttConfig(_Cfg):
     # Spanish, French, German, Portuguese and Italian, another language's own function
     # words (data/lexicons/stopwords.json, those no other of the six lists) clearly
     # dominate it, the label moves to that language; the text stays as it is. Whisper forced
-    # to a German span writes the English it hears in English, labelled German. False: off.
+    # to a German span writes the English it hears in English, labelled German. Words usual
+    # in the label's language (data/lexicons/usual_words.json) are none of theirs. False: off.
     text_language_check: bool = True
     # A language with under 10 % of the transcribed speech (no code switch, as in
     # language.code_switching_detected) in a file one language holds 80 % of is decoded
@@ -231,21 +417,154 @@ class SttConfig(_Cfg):
     # gives that language min_forced_language_prob (STT_MINORITY_REDECODED). Forced to the
     # classifier's Dutch or Welsh, Whisper translates accented English ("First I will
     # introduce myself" -> "bestel introduceer mezelf"); all 36 such segments of three AMI
-    # meetings were English. A short switch Whisper hears clearly stays. False: off.
+    # meetings were English. A short switch Whisper hears clearly stays. The run's clip takes
+    # in the speech that goes on from it, up to 1.5 s (no farther than the segments around
+    # it): a speech LLM's words timed by Whisper can end short of the speech. Its detection
+    # is on the run, then on it with the 1.5 s when the run's says too little
+    # (stt._MINORITY_REACH_SEC). Whisper decodes it, or the model of the main language alone that
+    # read the file (Belarusian, Kazakh, Turkish ...), which Whisper is worse in. False: off.
     redecode_minority: bool = True
+    # In a file one language holds 80 % of (language ID's distribution; half of it and 80 % with the
+    # languages the detectors take for it: stt._SIBLING_GROUPS, the Indic and the Turkic ones) and
+    # Qwen3-ASR, Rumble or a model of the language's own writes, a chunk of at most minority_max_sec
+    # of speech the classifier cannot place, and so left to Whisper, goes to that model too, with the
+    # speech around it, unless both detectors hear the same other language (none of those) or, for
+    # Qwen3-ASR's own languages, which it is not told, Whisper hears another (0.5 or more) and not it.
+    # The model also takes the pieces the classifier gives half to its language and the rest to those
+    # (Malay 0.5, Indonesian 0.4, which Qwen3-ASR has both; Indonesian 0.55, Javanese 0.44): Rumble's
+    # of Galician, which is not told it and has siblings, alone does not. Parakeet takes such a piece
+    # of up to minority_max_sec in a file of one of its languages, whatever the rest (Romanian 0.53,
+    # Persian 0.39: 2 to 6 s of it had Qwen3-ASR loaded for them), and any that is 0.7 its language's,
+    # but no model one that is 0.2 or more another language's the file speaks. In a file nearly all
+    # (0.9) in its language the model takes those languages' longer pieces too (11 s of Tamil heard as
+    # Malayalam, which Whisper wrote, and then wrote again in Tamil), and in one nearly all in those any
+    # piece of 2 s, any of 4 s that is not surely another model's language and any in which no other has
+    # 0.6 (_STRAY_SEC; English a speech LLM would read aside). One the classifier hears as one
+    # of those languages, or as the file's own with a share of theirs, and
+    # Whisper, asked about it, as the file's own (0.5 or more) is that model's whatever its length:
+    # Spanish heard as Galician went to Rumble (VoxPopuli es, 26 of 100 utterances: 64 errors before,
+    # 73 there; new99b, 2026-11-24). Whisper wrote
+    # such pieces in the main language in the end (its own second decoding, or redecode_minority),
+    # worse than that model: FLEURS bn (n98-pipe, 2026-11-24), the 30 utterances holding some: 300
+    # errors, 179 read alone by Rumble; the others 276, 282. With the pieces half heard in it
+    # (n98-pipe3): ms 9.10 % for 11.16, mk 12.63 for 13.66, bn 24.60 for 25.92, ta 38.48 for 38.89,
+    # el 13.21 for 13.55, tr 9.67 for 9.72; bn in 37 s for 73, mk 26 for 49. False: off.
+    short_in_main: bool = True
+    # The longest run of such segments decoded again as one clip (a longer one is cut there;
+    # one segment that long is left as it is).
+    minority_max_sec: float = Field(10.0, gt=0, le=30.0)
+    # When the file's main language and the run's are both written in an Indic script (Hindi,
+    # Marathi, Nepali, Bengali, Assamese, Punjabi, Gujarati, Odia, Tamil, Telugu, Kannada,
+    # Malayalam, Sinhala ...), the run is decoded again whatever Whisper's detection gives the
+    # main language: it takes those languages for one another. FLEURS ta (arm new63): language
+    # ID said Tamil, Whisper heard Kannada at 0.70 (Tamil 0.025) and wrote Kannada letters;
+    # runs labelled kn, te and ml stayed, nearly every word of them wrong. False: the
+    # detection decides as for any other language.
+    minority_indic_siblings: bool = True
+    # In a file whose main language (language ID's primary, 80 % of its distribution) is
+    # written in an Indic script, Whisper is not moved off a chunk's language onto another
+    # Indic-script language: the veto of its detection (min_forced_language_prob) and the
+    # second decoding (rescore_language_mass) go toward the main language only. FLEURS ta
+    # (probe-dec-ta, arm new63): 26 decodings in Malayalam, Telugu and Kannada took 94 s of
+    # the run's 539; the Malayalam ones never won, and the Telugu and Kannada text that did
+    # is wrong there (minority_indic_siblings decodes such runs again when they are short).
+    # A main-language chunk whose veto was set aside so gets no second decoding, and the
+    # second decoding is skipped only after a first in the main language (probe-im, arm
+    # new76: Bengali heard as Hindi decoded in Maori, Swahili kept over Assamese in Hindi).
+    # False: as for any other language.
+    whisper_indic_main: bool = True
+    # The same for a main language of stt._SIBLING_GROUPS (Slavic; Iberian Romance;
+    # Scandinavian; Malay, Indonesian, Javanese and Sundanese), onto another of its group. FLEURS mk 200
+    # (probe-tb, arm new73): 26 vetoes onto Bulgarian, Russian, Slovak, Croatian, Slovenian,
+    # Bosnian, Czech (67 s) and 4 Bulgarian second decodings kept (55 s), 66 % of those
+    # paths' words wrong. Off for a file whose main language Whisper's detection does not bear
+    # out: VoxPopuli Spanish heard as Galician by language ID at 0.92-0.95 (Whisper: Spanish
+    # 0.85-0.99, Galician under 0.1) was written in Galician for 292 of 510 s (full suite,
+    # 2026-11-23; stt._doubted_main, STT_MAIN_LANGUAGE_DOUBTED). False: as for any other language.
+    whisper_main_siblings: bool = True
+    # A speech LLM that names the language itself (Qwen3-ASR) and names another language of
+    # the main language's stt._SIBLING_GROUPS group (Malay in an Indonesian file) decodes the
+    # chunk again told the main language, and that decoding is kept, when language ID gives
+    # the main language this share of the file's speech or more (under 0.8 of it, only a
+    # chunk language ID hears more as the main language than as the named one: a file of
+    # Portuguese and Spanish keeps both). FLEURS id 100 (probe-sg, arm new78): 149 s of its
+    # 911 in Qwen3-ASR segments it named Malay, written with Malay words ('wang' for 'uang',
+    # 'automatik', 'perkhidmatan'), 10.1 % of their words wrong against 6.5 % in the rest;
+    # probe-lm (arm new81): 141 -> 138 errors at 0.8, 132 at 0.5, no utterance worse (two of
+    # its three sessions hold Indonesian at 0.5-0.8). FLEURS ms 100 (probe-ms0, arm new80): no
+    # segment named Indonesian. None: the model's language stands.
+    llm_main_siblings: float | None = Field(0.5, ge=0, le=1)
     # Unload a tier's model before the next tier loads (8 GB VRAM holds one at a time).
     unload_between_tiers: bool = True
     # Word timings for tiers that return plain text (granite, qwen3-asr): forced alignment.
+    # (Whisper times its words by DTW, Parakeet writes them timed.)
     aligner: Literal["qwen3-forced-aligner", "none"] = "qwen3-forced-aligner"
     aligner_model: str = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
     # Names and terms to bias recognition towards (people, products, jargon); passed to every
     # tier that supports biasing (granite keyword list, qwen3-asr context, Whisper prompt).
+    # Parakeet does not: with keywords, its tiers are left out.
     keywords: list[str] = Field(default_factory=list)
     granite_model: str = "ibm-granite/granite-speech-5.0-2b"
     # the transformers-native checkpoint (the plain repo is for the qwen-asr package)
     qwen_asr_model: str = "Qwen/Qwen3-ASR-1.7B-hf"
+    parakeet_model: str = "moondream/parakeet-ultra"
+    # Parakeet reads the speech of its chunks in clips of its own (stt.speech_clips): neighbouring
+    # chunks together, whatever language each was given, up to a pause this long (pk-ctx,
+    # 2026-11-24: English in eight sets 6.59 % with each chunk alone, 5.83 % so, 6.03 % up to 0.5 s).
+    # 0: each chunk alone, as the router cut it.
+    parakeet_pause_sec: float = Field(1.0, ge=0)
+    # ... and that much of the recording more at either end of a clip, at most halfway to the
+    # speech beside it and up to its digital silence (10 ms of it; pk-ctx3, the second reader:
+    # 5.10 % in English, 5.50 % past it; Parakeet 0.1 points better with 0.5 s than 0.25, as with 1).
+    parakeet_margin_sec: float = Field(0.5, ge=0, le=1)
+    # The same for the clips of NVIDIA's FastConformers, IndicConformer and omniASR (stt._own_clips),
+    # models of one language that heard whole utterances in their training. omniASR writes their numbers in
+    # digits and the words at its clips' ends where it hears more of the recording around them. Its sixteen languages, FLEURS 100 each through the pipeline
+    # (held-om-*, held-zi-*, 2026-11-25), against 0.5 s and 1.0 s: 26.37 % -> 25.45 with 1 s more at
+    # the ends (Sindhi 44.90 -> 37.67, Javanese 26.52 -> 24.31; none worse), 26.01 with pauses of
+    # 1.9 s, 25.05 with both, 24.66 with 2 s more (Sindhi 31.51, Somali 42.63 -> 39.09; the digits of
+    # Javanese 0 -> 69; 12 better than with 1 s, 4 a little worse, none by its CI), 24.61 with 3 s;
+    # 462 -> 480 s. Each utterance alone, the whole of its recording, 23.13 (it writes a sentence read
+    # twice once, as FLEURS's transcripts do). The FastConformers' and IndicConformer's nineteen (held-fc-mp,
+    # FLEURS 100 each), pauses of 1.9 s and 1 s more: 15 better, none worse by its CI (Malayalam 30.20 ->
+    # 28.83, Punjabi 16.85 -> 15.85, Georgian 18.08 -> 17.12; Uzbek +0.53, -0.36 to +1.47), 276 -> 273 s.
+    own_pause_sec: float = Field(1.9, ge=0)
+    own_margin_sec: float = Field(2.0, ge=0, le=5)
+    # Other models read Parakeet's clips too, where their speech is in their languages, and the two
+    # readings are made one (readings.merged): by TurboCTC, whose words stand in the place of
+    # Parakeet's other ones where it is the surer of them; by Canary, in whose text Parakeet's
+    # stand so. Not in a meeting's first pass, which stage speaker_stt writes over. []: Parakeet's
+    # words as they are.
+    second_readers: list[SttReader] = Field(default_factory=_default_readers)
+    # Parakeet and TurboCTC read a chunk whose language is in doubt before Whisper's detection
+    # would hear it: when they write the same, sure of it, with function words of one of their
+    # languages, it is in that language (stt.reading_language): a file's own one, or in a
+    # meeting's first pass its English. Only the rest is asked of Whisper (det-short, 2026-11-24,
+    # the numbers at stt._READ_SAME: 0.06 of the seconds of a meeting's doubted speech, for a
+    # tenth of its detection's time), whose weights many files then do without. In a file sure of
+    # one of those languages they also read what language ID hears as one only Qwen3-ASR or Rumble
+    # has, which is the file's where both write the same: 21 utterances of the full suite's
+    # English and German sets (new99d) had such a piece, all of them English or German, and each a
+    # load of the LLM of 5 to 8 s. In a file it is less sure of, a tenth of the speech or less of
+    # such pieces is read for the function words. Off: Whisper hears them all.
+    language_by_reading: bool = True
     # speech-LLM decoding cap per chunk (a 30 s chunk is a few hundred tokens)
     llm_max_new_tokens: int = Field(448, ge=16)
+    # A small speech LLM of Qwen3-ASR's kind that writes a Qwen3-ASR route's chunks first
+    # (module drafts): the route's own model then checks many of its tokens a pass. With a CTC head
+    # it times the words too, in the languages the forced aligner lacks. Used on CUDA with
+    # graph_decode when the route has `draft_min_sec` seconds of speech to read or more (it has to
+    # be loaded); None: off.
+    draft_model: str | None = "Reson8/Rumble-2-Flash"
+    draft_min_sec: float = Field(60.0, ge=0)
+    # What the small model's opinion counts where the two would write another token (its
+    # log-probabilities times this; 0: the text is the route's own model's, whatever the draft
+    # says). Of 0.25 to 1.5 (joint-a2 and -a3, 2026-11-25; 400 FLEURS utterances each, errors of 100
+    # words or, ko and zh, characters): 0.5 takes id 6.49 -> 5.70, hi 14.62 -> 13.36, ms 11.63 ->
+    # 10.58, vi 7.96 -> 7.55 and leaves ko 2.52 -> 2.49 and zh 4.65 -> 4.48 within noise; with more
+    # than that ko and zh are worse in more utterances than better. It makes the read no slower:
+    # more of the draft stands, so there are fewer passes.
+    draft_weight: float = Field(0.5, ge=0)
     # Speech-LLM chunks (Granite, Qwen3-ASR) decoded together on the GPU: each chunk's audio
     # encoded and its prompt prefilled alone, the steps after the first token batched over the
     # next chunks of the route. None (default): Granite with the CUDA graph decoder the next 12,
@@ -320,6 +639,26 @@ class SttConfig(_Cfg):
     # time in eager, as before. On in arm new47 for its A/B (2026-11-20).
     detect_batch: int = Field(4, ge=1)
     detect_sdpa: bool = True
+    # In a file of one language family (80 % of language ID's distribution in one stt._SIBLING_GROUPS
+    # group) with at least twice as many doubted chunks of it, Whisper's detection hears this many of
+    # them first (an eighth of them when that is more), the longest of each part of the file; where all
+    # of them are one language (7 of 8 the one language ID hears too), what it hears in them stands for
+    # the others language ID places alike and for any of two seconds (stt._alike). Spanish that language
+    # ID hears as Galician (VoxPopuli es 200: 317 chunks asked about, 52 s of 74 before the first word is
+    # read) and Galician itself (FLEURS gl 200: 168, 28 s of 40); what Whisper hears otherwise in the
+    # others is in pieces of a second or two, and Spanish in Galician (detect-dump, 2026-11-25). In a
+    # file of a language Whisper often mistakes for its sisters' (Belarusian, Serbian:
+    # stt._TAKEN_FOR_SISTERS; 90 % of the file to language ID), what it hears in all the first ones
+    # together is what it hears in the file (FLEURS be 100: 60 asked about, 12 of them read by others).
+    # 0: all are asked about.
+    detect_few: int = Field(8, ge=0)
+    # Odia, which neither language ID nor Whisper knows, is heard as Assamese or as several languages
+    # of India at once (FLEURS or_in 400: ten sessions, as 0.55-1.0, and one ne 0.36 as 0.31 bn 0.27).
+    # In a file heard so, and in nothing else, IndicConformer reads eight clips of the speech with its
+    # output layers of those languages and of Odia: the one whose layer is the surest is the language
+    # (ic-lid, FLEURS 100 each of its thirteen: eight utterances together never wrong but for Hindi
+    # and Urdu, one speech). Where it is Odia, the file is. False: off.
+    hear_odia: bool = True
     # A language that language ID trusts is forced on Whisper only when Whisper's own
     # detection on the chunk gives it at least this probability; otherwise the chunk is
     # decoded in the language Whisper detects (STT_LANGUAGE_OVERRIDDEN). A wrongly forced
@@ -369,13 +708,81 @@ class SttConfig(_Cfg):
     # inside real text too: they are removed from its output (STT_FILLER_REMOVED; the list
     # is stt_models.WHISPER_FILLERS). False keeps them.
     whisper_drop_fillers: bool = True
+    # Base Whisper writes words of an Indic language in another Indic script now and then
+    # (FLEURS bn: Devanagari or Kannada words in 9 of 100 utterances; ta: Telugu, Kannada or
+    # Devanagari in 7). True: a Whisper decode forced to an Indic language (Hindi, Marathi,
+    # Nepali, Sanskrit, Bengali, Punjabi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam)
+    # leaves out the tokens that start a letter of another Indic script (generate's
+    # suppress_tokens, applied after its log-softmax). Off (arm new69, 2026-11-23): FLEURS ta
+    # 913 -> 918 word errors, bn 1321 -> 1324. Held to its language's script, Whisper wrote
+    # those words in Latin letters ("Thavarangal Manitharkal ...") or Hiragana instead, and
+    # the others sit in segments labelled with another language (Malayalam, Telugu where it
+    # showed), which the switch does not reach.
+    whisper_script_suppress: bool = False
     word_timestamps: bool = True
     # Whisper text in a language the aligner covers is retimed by it, keeping Whisper's
     # word probabilities: Whisper's own (DTW) word starts run ~0.1 s early. False keeps DTW.
     align_whisper: bool = True
+    # Text the aligner does not cover (Qwen3-ASR's other languages: Hindi, Indonesian, Dutch,
+    # Finnish, Vietnamese, Danish ...) is timed by the default Whisper model's alignment heads,
+    # one teacher-forced pass over that text (Whisper.align; the words stay Qwen3-ASR's).
+    # Untimed, a chunk's text was one segment over up to 30 s: on 400 FLEURS utterances in
+    # ~10-minute sessions (2026-11-20 to 11-23) the default's per-utterance WER ran 7-15 points
+    # above its words scored assignment-blind (hi 28.87 / 20.36 %, id 16.15 / 7.93, nl 25.11 /
+    # 10.13, fi 37.37 / 28.19). False: they stay untimed (STT_NO_WORD_TIMINGS).
+    whisper_align_untimed: bool = True
+    # That alignment's encoder passes: whisper_align_batch clips per call, in sdpa attention
+    # when whisper_align_sdpa (the teacher-forced pass that reads the alignment heads stays
+    # eager); the text is fixed, so only a word boundary may move by a frame of rounding.
+    # 1 and False: each clip encoded alone in the model's attention, as before.
+    whisper_align_batch: int = Field(4, ge=1)
+    whisper_align_sdpa: bool = True
     # Speech regions are merged into chunks up to this long and every chunk is transcribed
     # in one call (Whisper decodes 30 s windows).
     max_chunk_sec: float = Field(30.0, gt=0, le=30.0)
+    # language code -> a shorter limit for chunks in that language (and for the parts of
+    # `sparse_part_sec`): languages Whisper writes in so many tokens per second that a longer
+    # chunk runs out of the decoder's 448 (444 after the prompt) and stops early, to be
+    # decoded again in parts (STT_SPARSE_REDECODED) or left short. FLEURS Georgian, arm
+    # new61: about 36 tokens per second of speech, 47 at the 99th percentile; in 30 s chunks
+    # 45 of its 167 decodes ran out (377 of its 956 s), and 12 of 100 utterances kept the
+    # shortened text. 12 s (2026-11-23, probe-ka-ft, FLEURS ka 100): base Whisper 74.80 ->
+    # 72.75 % (-2.05, CI -4.49 to +0.24), 969 -> 781 s; the Georgian fine-tune
+    # (configs/finetuned.yaml) 33.63 -> 26.94 % (-6.69, CI -10.67 to -3.20), 954 -> 876 s.
+    # 9 s (444 over the 99th percentile) cut every utterance over 9 s, and Georgian's long
+    # words broke at the cuts: base +0.72 (CI -1.68 to +3.00), 2.77 worse than 12 s (CI
+    # -4.80 to -0.62); on the fine-tune 0.96 better than 12 s (CI -2.80 to +0.97), slower.
+    # Bengali writes fewer (Common Voice test clips 19.2 per second against Georgian's 26.9)
+    # and gets no limit: FLEURS bn 100 (2026-11-23, probe-chunk-bn, base Whisper 72.23 %)
+    # 13 s +3.06 (CI +0.93 to +5.32), 17 s +1.59 (CI -0.53 to +3.64), 4 % faster; the
+    # shorter chunks recovered a few cut-off tails but looped more (one word written 11
+    # times). Amharic (18.4) has no FLEURS set here; the next (Hindi 9.0, Tamil 8.8, Nepali
+    # 8.5, the rest under 8) fill a 30 s chunk only near their 99th percentile. A chunk whose
+    # language the STT detects (none from language ID) keeps `max_chunk_sec`.
+    max_chunk_sec_by_language: dict[str, float] = Field(default_factory=lambda: {"ka": 12.0})
+    # Chunks for Qwen3-ASR and Rumble-2-Flash begin at pauses: what one of them is to
+    # read is taken whole, whatever its length, and cut where it pauses for at least
+    # `llm_cut_pause_sec` with `llm_cut_speech_sec` of speech on both sides; a part still over
+    # `max_chunk_sec`, at its longest pause. None: merged up to `max_chunk_sec` one after the
+    # other, as for the other models, which cut where the 30 s were full, within a sentence
+    # more often than not. Cut and with 0.5 s beside them, against merged (n98-var, 2026-11-24,
+    # FLEURS 100 through the pipeline): tr 9.72 % for 11.87, el 13.55 for 15.12, gl 12.53 for 12.02,
+    # ko 2.88 for 2.55, zh 6.98 for 6.55 (numbers in words, which the margin below took back).
+    # 2 s of speech against 4 s and 1 s (n98-var2): 1,391 errors of ko zh id ms tr el gl, 1,402 and
+    # 1,399; with 4 s three seconds before a pause of 4.4 s stayed with the sentence after it, and
+    # the 1.7B wrote that sentence only.
+    llm_cut_pause_sec: float | None = Field(1.0, gt=0)
+    llm_cut_speech_sec: float = Field(2.0, ge=0)
+    # ... and hold that much of the recording more at either end, at most halfway to the speech
+    # beside it and up to its digital silence. chunk-probe (2026-11-24, Rumble on 100 FLEURS
+    # utterances a language, errors of the whole recording, from the first to the last speech, with
+    # 0.3 s more): tr 163 191 164, el 297 286 289, ms 181 197 184, mk 275 300 257, gl 283 304 292.
+    # The recording around them, not zeros in its place (tr 174, ms 195, mk 289), and 1.7B's Korean:
+    # 114 169 136. 1 s against 0.5 s through the pipeline (n98-var): tr 8.93 % for 9.72, el 13.89 for
+    # 13.55, gl 11.98 for 12.53, ko 2.66 for 2.88, zh 6.23 for 6.98 (CI -1.96 to -0.03): with 0.5 s
+    # the 1.7B wrote numbers in words ("802.11a" as "八零二点一一a") that it writes in digits with 1 s,
+    # as with the whole recording.
+    llm_margin_sec: float = Field(1.0, ge=0, le=1)
     # language code -> Whisper model (HF repo id or local folder, e.g. a fine-tune) preferred
     # for that language. Tried before the tiers for a piece in that language.
     per_language_models: dict[str, str] = Field(default_factory=dict)
@@ -386,16 +793,40 @@ class SttConfig(_Cfg):
     # Whisper route ("all") or on none ("off"). Without text2num only ja gl tr are converted
     # (STT_NUMBERS_NOT_CONVERTED).
     spelled_numbers: Literal["per_language_models", "all", "off"] = "per_language_models"
+    # A Parakeet writes most numbers as digits and some as words, by chance ("deux mille treize"):
+    # the large ones become digits (audioanalizer.text.numbers.large_groups; de es fr it pt nl da, with
+    # text2num). FLEURS and VoxPopuli, ten sets of 100 utterances (num-probe2, 2026-11-24): 12
+    # utterances better, none worse (VoxPopuli fr 12.69 -> 12.0 %); every number from 4 up, 34 and
+    # 27. The FastConformers and IndicConformer write every number as words: theirs too (modules
+    # said_numbers: ar be hy ka kk uz, and indic_numbers). So does Qwen3-ASR in Korean ("천구백육십년대",
+    # numbers.ko_digit_spans) and in Chinese ("二零一一年", numbers.zh_digit_spans), and what reads Thai
+    # ("สามหมื่น", module thai_numbers: FLEURS 400, 34 utterances better, 2 worse). False: as the model writes
+    # them.
+    large_numbers: bool = True
     # A chunk a `per_language_models` model writes with letters outside its language's
     # script (the French fine-tune once wrote "deux милли-cinq") goes to the chunk's next
     # route (BACKEND_FALLBACK). False keeps it.
     per_language_script_check: bool = True
     # Segments in a language whose models may write legacy look-alike letters get the
     # standard ones (audioanalizer.text.orthography): Romanian s and t with a comma below
-    # (ș ț), not the cedilla (ş ţ) that the Romanian fine-tune writes in most places.
+    # (ș ț), not the cedilla (ş ţ) that the Romanian fine-tune writes in most places; in an
+    # Indic language (whisper_script_suppress's), letters of another Indic script still
+    # written become the language's own (Unicode lays the blocks out alike: क ক க).
+    # A file in Serbian is written in Cyrillic throughout (models write Latin or Cyrillic, by chance).
     # In the segment text and its words. False: as the model writes them.
     standard_letters: bool = True
+    # What writes the sentence marks (and the sentences' ends) into the text of a model that writes
+    # none, IndicConformer's and the Kazakh one's (module marks); None: none. Horizon-Labs' punctuation-restoration-base
+    # (Apache-2.0, 88 languages): a third of a second for a hundred utterances (pm-read, 2026-11-25).
+    marks_model: str | None = "Horizon-Labs/punctuation-restoration-base"
     target_speaker: TargetSpeakerConfig = Field(default_factory=TargetSpeakerConfig)
+
+    @model_validator(mode="after")
+    def _chunk_limits(self) -> SttConfig:
+        bad = {k: v for k, v in self.max_chunk_sec_by_language.items() if not 0 < v <= 30.0}
+        if bad:
+            raise ValueError(f"stt.max_chunk_sec_by_language: limits must lie in (0, 30], got {bad}")
+        return self
 
 
 class DiarizationConfig(_Cfg):
@@ -421,6 +852,25 @@ class DiarizationConfig(_Cfg):
     # the same, the other three's DER the same or lower (EN2002a 20.78 -> 20.75, Bmr013
     # 11.01 -> 10.98, EN2002b unchanged; collar 0.25 s).
     embedding_fp16: bool = True
+    # With embedding_per_chunk: the ResNet's frames computed once over the recording and shared by
+    # the chunks, each pooling its own (a chunk starts each second, so its trunk went over every
+    # second ten times); recordings of more than a batch of chunks (41 s). Five AMI and four ICSI
+    # meetings (emb-share, 2026-11-24): DER in the mean 15.85 -> 15.87 % (against words 13.62 ->
+    # 13.62), none further than 0.2 from what it was, the same numbers of speakers; the embedding
+    # step 6 times as fast (ICSI Bns001 36 -> 6 s), the whole diarization 2.3 times (54 -> 24 s).
+    embedding_shared: bool = True
+    # On CUDA: the segmentation model's LSTM in fp16, over 128 chunks at once instead of 32 (its
+    # SincNet stays fp32, over 32). Nine meetings (seg-half, 2026-11-24): 0.19 % of the speaker
+    # time changed, DER in the mean 15.87 -> 15.87 % (against words 13.62 -> 13.63; a meeting at
+    # most +0.15, EN2002a), the segmentation 1.8 times as fast (34.5 -> 18.7 s).
+    segmentation_fp16: bool = True
+    # With embedding_per_chunk: run speaker-diarization-community-1 by audioanalizer.community, the same
+    # pipeline on the same weights without pyannote.audio's package, whose import takes 3 to 4 s
+    # of every run (own-diar2, 2026-11-24: 51 runs on AMI meetings and windows of them, the same
+    # turns, its arrays bit for bit; loaded in 0.27 s, STT on EN2002a starts at 12.3 s instead of
+    # 20.1). Another model, or files other than the ones it was written for: pyannote.audio's own.
+    # False: pyannote.audio's always.
+    own_code: bool = True
     # pyannote: load the pipeline on a background thread once ingest has the audio, beside
     # the VAD and the audio-quality checks (Silero's VAD call leaves Python free), so
     # the diarization stage finds it loaded; the same pipeline, warnings and fallbacks as
@@ -428,10 +878,10 @@ class DiarizationConfig(_Cfg):
     prefetch: bool = True
     # With prefetch on CUDA: that thread also runs the pipeline on the audio once its load has
     # ended, beside the VAD, the audio-quality checks and language ID, and the stage takes what
-    # it found when the audio, the speaker bounds, embedding_fp16 and torch's thread count are
-    # what the stage itself would run it with (else, or when that run failed, the stage runs it
-    # as before). TensorFloat-32 is off for that run as pyannote leaves it. False: pyannote
-    # runs in the stage. 2026-11-21 speed work (RUN-01).
+    # it found when the audio, the speaker bounds, the three settings above and torch's thread
+    # count are what the stage itself would run it with (else, or when that run failed, the
+    # stage runs it as before). TensorFloat-32 is off for that run as pyannote leaves it. False:
+    # pyannote runs in the stage. 2026-11-21 speed work (RUN-01).
     early_run: bool = True
 
     @model_validator(mode="after")
@@ -469,11 +919,24 @@ class LanguageIdConfig(_Cfg):
     # so one misheard window is flicker). The STT router does not use this smoothing: it
     # reads each piece's own window posteriors.
     min_dwell_sec: float = Field(4.0, ge=0)
-    # On CUDA, the windows of a frame count (window length in 10 ms frames) that at least this
-    # many windows of a run share go through the ECAPA head as one CUDA graph from that count's
-    # second window (ecapa.FrameGraphs, 2026-11-20): the same kernels, so the same numbers,
-    # without the 14 ms of launch-bound host time a window. 0: never (classify_batch).
-    graph_min_windows: int = Field(4, ge=0)
+    # On CUDA, this many windows go through the classifier at once, those of nearest length
+    # together (ecapa.EcapaClassifier.classify_windows: the numbers of a window alone, up to
+    # rounding: 1e-5 of a probability at most, no label changed, nine recordings, lid-batch2,
+    # 2026-11-24). EN2002a's 728 windows 11.6 s one at a time, 6.3 s with the CUDA graphs of
+    # before, 1.6 s; 16 take 4 % longer and 0.6 GB at most instead of 0.9. 1, and off CUDA:
+    # one window at a time.
+    batch_windows: int = Field(32, ge=1)
+    # Hindi and Urdu are one spoken language written in two scripts (language_id.SAME_SPEECH);
+    # the classifier splits a speaker's speech between them a window at a time (FLEURS ur 100,
+    # 2026-11-23: 353 s of 855 heard as Hindi, so written in Devanagari against Urdu
+    # references). On: a file whose windows name both, together half of its windowed seconds
+    # or more (less is accented or noisy English heard as one of them, AMI ES2004a and
+    # mix_en, 2026-11-23; merged, its windows would be surer Hindi), takes one of them for
+    # all of them (Urdu from a quarter of the pair's windows on: the classifier hears Urdu
+    # speech mostly as Hindi; probe-ss), and the STT's Whisper is not moved from the file's
+    # one onto the other (its detection veto, its second decoding, its detection of
+    # unlabelled chunks).
+    same_speech_by_file: bool = True
 
 
 class TextConfig(_Cfg):
@@ -524,6 +987,15 @@ class ProsodyConfig(_Cfg):
     ema_window_sec: float = Field(60.0, gt=0)
     high_arousal_threshold: float = 1.5
     affect_timeline_sec: float = Field(5.0, gt=0)
+    # transcript.segments[].words[].delivery: each word's loudness, pitch, sharpness and length
+    # against the speaker's own words and the accent-group norms (stages/word_delivery.py)
+    word_delivery: bool = True
+    # a word's z-scores need at least this many of the speaker's words with the measure
+    word_min_words: int = Field(8, ge=2)
+    # the contrasts: up to this many of the speaker's words either side, within the segment
+    word_context_words: int = Field(3, ge=1)
+    # is_emphasized: emphasis_index at or over this (a starting value, not calibrated)
+    word_emphasis_threshold: float = 1.5
 
     @model_validator(mode="after")
     def _f0_bounds(self) -> ProsodyConfig:
@@ -596,6 +1068,74 @@ class AudioEventsConfig(_Cfg):
         return self
 
 
+class EmotionConfig(_Cfg):
+    # Trained emotion models (stage emotion, audioanalizer.emotion): probabilities of every
+    # label per segment, per word and per speaker, from the voice and from the words.
+    # voice: a speech emotion classifier of the wav2vec2 family on the audio, its head read
+    # from the checkpoint (no repo code is run). Aniemore's cross-lingual model (Apache-2.0
+    # weights; XLSR-53 pretrained on 53 languages, fine-tuned on acted and podcast speech of
+    # 8 languages): anger, disgust, enthusiasm, fear, happiness, neutral, sadness.
+    voice_backend: Literal["transformers", "none"] = "transformers"
+    voice_model: str = "Aniemore/wav2vec2-xlsr-53-emotion-v1-crosslingual"
+    # text: a multilingual text emotion classifier on the transcript. Horizon-Labs' (Apache-2.0,
+    # mmBERT fine-tuned on GoEmotions and its translations into 35 languages): the 28
+    # GoEmotions labels, an independent sigmoid each.
+    text_backend: Literal["transformers", "none"] = "transformers"
+    text_model: str = "Horizon-Labs/multilingual-emotions-base"
+    # a word's voice emotion: the model's frames in a window this long centred on the word
+    # (within its segment; a word is too short to hear an emotion in)
+    word_window_sec: float = Field(1.5, gt=0)
+    # a segment shorter than this is heard in a window this long around its middle
+    voice_min_sec: float = Field(1.0, gt=0)
+    # a longer segment goes to the voice model in equal pieces at most this long
+    voice_max_sec: float = Field(20.0, gt=0)
+    # a word's text emotion: the word with this many words either side (within its
+    # segment), more where the window has under text_context_min_chars letters (zh, ja, th
+    # words are a character or two)
+    text_context_words: int = Field(3, ge=0)
+    text_context_min_chars: int = Field(12, ge=0)
+    text_batch_size: int = Field(64, ge=1)
+    text_max_tokens: int = Field(256, ge=8)
+    digits: int = Field(4, ge=1, le=8)  # probabilities rounded to this many decimals
+    # speaker decoupling: a voice model with a speaker-normalised head (our fine-tuned ones,
+    # emotion_head.json's speaker_norm) reads each speaker's segments and words against a centre:
+    # (s * their own mean voice features + k * the whole recording's) / (s + k), s their seconds
+    # of speech and k speaker_norm_shrink_sec; only when the recording has speaker_norm_min_sec
+    # of speech or more (None: the model's own figures, 10 s and 10 s for ours); "off": the
+    # plain head for everyone
+    speaker_norm: Literal["auto", "off"] = "auto"
+    speaker_norm_min_sec: float | None = Field(None, ge=0)
+    speaker_norm_shrink_sec: float | None = Field(None, ge=0)
+    # combined: a segment's or word's voice and text probabilities as one distribution over
+    # Ekman's six emotions and neutral, when both models' labels map onto them (the voice's are
+    # those seven, as emo-voice-v1's; the text's group into them, as GoEmotions' 28 do): the
+    # softmax of this weight times the voice's log-probabilities plus the rest times the text
+    # groups'. 0.35 was best on MELD dev for emo-voice-v1 (TV dialogue; macro-F1 0.33, voice
+    # alone 0.27, text alone 0.29; MELD test 0.30, 0.22, 0.27); finetuned.yaml's emo-voice-v2
+    # is best at 0.55 (0.33, 0.28, 0.29; test 0.31, 0.25, 0.27). None: off
+    combined_voice_weight: float | None = Field(0.35, ge=0, le=1)
+    # fine: fifteen finer labels inside the combined seven (stages/emotion.py FINE_LABELS: anger,
+    # annoyance; disgust; fear, nervousness; joy, excitement, amusement, relief, pride; neutral;
+    # sadness, disappointment; surprise, confusion), where a stretch has combined probabilities:
+    # each family's probability split by the text model's labels behind each fine label, tipped
+    # toward the family's high- or low-arousal label by the speaker's prosodic arousal there
+    # (fine_arousal_weight per z-score, clipped to +-2) and toward amusement by laughter heard
+    # there (fine_laughter_weight times the laugh's confidence); and, when the voice model has
+    # fine heads (emotion_head.json speaker_norm's fine_heads, trained on a teacher's fifteen
+    # labels) and the speaker was centred, by their log-probabilities times fine_voice_weight.
+    # False: off
+    fine_labels: bool = True
+    fine_arousal_weight: float = Field(1.0, ge=0)
+    fine_laughter_weight: float = Field(4.0, ge=0)
+    fine_voice_weight: float = Field(1.0, ge=0)
+
+    @model_validator(mode="after")
+    def _min_in_max(self) -> EmotionConfig:
+        if self.voice_min_sec > self.voice_max_sec:
+            raise ValueError("emotion.voice_min_sec must be <= voice_max_sec")
+        return self
+
+
 class ThresholdsConfig(_Cfg):
     long_pause_sec: float = Field(2.0, gt=0)
     pause_min_sec: float = Field(0.25, gt=0)
@@ -643,6 +1183,7 @@ class Config(_Cfg):
     text: TextConfig = Field(default_factory=TextConfig)
     prosody: ProsodyConfig = Field(default_factory=ProsodyConfig)
     audio_events: AudioEventsConfig = Field(default_factory=AudioEventsConfig)
+    emotion: EmotionConfig = Field(default_factory=EmotionConfig)
     thresholds: ThresholdsConfig = Field(default_factory=ThresholdsConfig)
     main_speaker_weights: MainSpeakerWeights = Field(default_factory=MainSpeakerWeights)
 
@@ -673,6 +1214,8 @@ class Config(_Cfg):
         cfg.text.accent_backend = "none"
         cfg.audio_events.backend = "none"
         cfg.audio_events.laughter_backend = "none"
+        cfg.emotion.voice_backend = "none"
+        cfg.emotion.text_backend = "none"
         return cfg
 
     def apply_env(self) -> None:

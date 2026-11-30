@@ -34,10 +34,10 @@ WORDS_URL = (  # CC0-1.0; pinned to a release tag so the list cannot change unde
 WORDS_BYTES = 1_520_247  # size at v5.4.0 (62,107 lines)
 WORDS_SHA256 = "35f65d43ea83b5b981134d5edc3b9afcb64b4ba96146900fc4d312f2940c3265"
 
-_THAI = re.compile(r"[ก-๛]+")
+THAI = re.compile(r"[ก-๛]+")
 _OTHER_WORD = re.compile(r"[^\W_]+(?:[.,'’][^\W_]+)*")
 _LEADING_VOWELS = frozenset("เแโใไ")  # เ แ โ ใ ไ
-_NO_BREAK_BEFORE = frozenset(
+NO_BREAK_BEFORE = frozenset(
     "ะาำๅ"  # sara a, sara aa, sara am, lakkhangyao
     "ๆฯ"  # mai yamok (repetition), paiyannoi (abbreviation)
     "ัิีึืฺุู"  # above / below vowels, phinthu
@@ -66,7 +66,7 @@ class ThaiSegmenter:
     def __call__(self, text: str) -> list[str]:
         out: list[str] = []
         pos = 0
-        for m in _THAI.finditer(text):
+        for m in THAI.finditer(text):
             out.extend(_OTHER_WORD.findall(text[pos:m.start()]))
             out.extend(self.segment_run(m.group()))
             pos = m.end()
@@ -123,7 +123,7 @@ def cluster_boundaries(run: str) -> list[int]:
     """Offsets in `run` where a word may start or end (always 0 and len(run))."""
     bounds = [0]
     for i in range(1, len(run)):
-        if run[i] in _NO_BREAK_BEFORE or run[i - 1] in _LEADING_VOWELS:
+        if run[i] in NO_BREAK_BEFORE or run[i - 1] in _LEADING_VOWELS:
             continue
         bounds.append(i)
     if run:

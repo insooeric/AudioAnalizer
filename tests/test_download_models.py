@@ -97,19 +97,9 @@ def _fake_hf_hub(monkeypatch, *, fail_for=(), token=None, log=None, files=None):
 
 
 def _fake_urlopen(monkeypatch, dm, body: bytes, log: list):
-    class Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def read(self):
-            return body
-
     def urlopen(url, timeout=None):
         log.append(url)
-        return Response()
+        return io.BytesIO(body)
 
     monkeypatch.setattr(dm.urllib.request, "urlopen", urlopen)
 
@@ -151,11 +141,15 @@ def test_specs_include_the_models_the_config_routes_to(dm, tmp_path):
                      SttTier(backend="whisper", model="openai/whisper-large-v3-turbo"),
                      SttTier(backend="whisper")]  # None: stt.model
     specs = _specs(dm, cfg)
+    assert specs["stt-first-pass"].repo == "moondream/parakeet-ultra"  # no tier of it here
+    assert specs["stt-first-pass"].allow_patterns == dm.PARAKEET_ALLOW_PATTERNS
+    assert not dm.allowed(specs["stt-first-pass"], "parakeet-tdt-0.6b-v3.nemo")
     whisper = {k: s.repo for k, s in specs.items() if s.allow_patterns == dm.WHISPER_ALLOW_PATTERNS}
     assert whisper == {"whisper": "openai/whisper-large-v3",
                        "stt-whisper-2": "openai/whisper-large-v3-turbo",
-                       "whisper-ko": "org/whisper-ko",
-                       "stt-target-speaker": "BUT-FIT/DiCoW_v3_3"}  # DiCoW is a Whisper too
+                       "whisper-ko": "org/whisper-ko"}
+    cfg.stt.target_speaker.backend = "dicow"  # a Whisper too
+    assert _specs(dm, cfg)["stt-target-speaker"].allow_patterns == dm.WHISPER_ALLOW_PATTERNS
     assert specs["whisper-ko"].approx_mb is None
     assert specs["stt-whisper-2"].note.endswith("MIT")
 
@@ -164,11 +158,57 @@ def test_specs_include_the_stt_tiers_and_the_aligner(dm, tmp_path):
     specs = _specs(dm, _cfg(tmp_path))
     hf = {k: (s.repo, s.group) for k, s in specs.items() if k.startswith("stt-")}
     assert hf == {
+        "stt-parakeet-3": ("ahdrage/norwegian-parakeet", "required"),
+        "stt-parakeet": ("moondream/parakeet-ultra", "required"),  # the first pass of meetings too
+        "stt-second-reader-turboctc": ("ibm-granite/granite-speech-5.0-470m-turboctc", "required"),
+        "stt-second-reader-canary": (dm.canary.url("nvidia/canary-1b-v2"), "required"),
+        "stt-fastconformer-sv": (dm.fastconformer.url("KlangAI/pianissimo-sv"), "required"),
+        "stt-fastconformer-da": (dm.fastconformer.url("KlangAI/pianissimo-da"), "required"),
+        "stt-fastconformer-ka": (dm.fastconformer.url("nvidia/stt_ka_fastconformer_hybrid_large_pc"), "required"),
+        "stt-fastconformer-uz": (dm.fastconformer.url("nvidia/stt_uz_fastconformer_hybrid_large_pc"), "required"),
+        "stt-fastconformer-hy": (dm.fastconformer.url("nvidia/stt_hy_fastconformer_hybrid_large_pc"), "required"),
+        "stt-fastconformer-be": (dm.fastconformer.url("nvidia/stt_be_fastconformer_hybrid_large_pc"), "required"),
+        "stt-fastconformer-kk": (dm.fastconformer.url("nvidia/stt_kk_ru_fastconformer_hybrid_large"), "required"),
+        "stt-fastconformer-ar": (dm.fastconformer.url("nvidia/stt_ar_fastconformer_hybrid_large_pc_v1.0"), "required"),
+        "stt-fastconformer-ja": (dm.fastconformer.url("third-intelligence/Haas-ja-v1.0"), "required"),
+        "stt-fastconformer-th": (dm.fastconformer.url("nectec/Pathumma-parakeet-rnnt-th-0.6b"), "required"),
+        "stt-fastconformer-indic": (dm.fastconformer.url("ai4bharat/indic-conformer-600m-multilingual#te"), "required"),
+        "stt-omniasr": (dm.fastconformer.url("hf-audio/omniasr-ctc-1b-v2#mn"), "required"),
+        "stt-whisper-4": ("turkish-sa-asr/bitig-large-v1.0", "required"),
+        "stt-whisper-5": ("ivrit-ai/whisper-large-v3", "required"),
+        "stt-marks": (dm.marks.url("Horizon-Labs/punctuation-restoration-base"), "required"),
+        "stt-qwen3-asr-6": ("Reson8/Rumble-2-Flash", "required"),
         "stt-granite": ("ibm-granite/granite-speech-5.0-2b", "required"),
         "stt-qwen3-asr": ("Qwen/Qwen3-ASR-1.7B-hf", "required"),
         "stt-aligner": ("Qwen/Qwen3-ForcedAligner-0.6B-hf", "required"),
-        "stt-target-speaker": ("BUT-FIT/DiCoW_v3_3", "required"),  # on by default
+        "stt-target-speaker": (dm.pandemonium.CHECKPOINT_URL, "required"),  # on by default
     }
+    assert specs["stt-marks"].kind == "file" and specs["stt-marks"].approx_mb == 1270
+    other = _cfg(tmp_path)  # not one this script stores its own way
+    other.stt.marks_model = "org/marks"
+    other = _specs(dm, other)["stt-marks"]
+    assert (other.kind, other.repo, other.allow_patterns) == ("hf", "org/marks", dm.MARKS_ALLOW_PATTERNS)
+    assert not dm.allowed(other, "onnx/model.onnx") and dm.allowed(other, "NOTICE")
+    unmarked = _cfg(tmp_path)
+    unmarked.stt.marks_model = None
+    assert "stt-marks" not in _specs(dm, unmarked)
+    turbo = _cfg(tmp_path)
+    turbo.stt.target_speaker.first_pass_backend = "whisper"
+    turbo.stt.target_speaker.first_pass_model = "openai/whisper-large-v3-turbo"
+    first = _specs(dm, turbo)["stt-first-pass"]
+    assert first.repo == "openai/whisper-large-v3-turbo"
+    assert first.allow_patterns == dm.WHISPER_ALLOW_PATTERNS
+    timed = _cfg(tmp_path)  # Parakeet writes its words timed: no aligner
+    timed.stt.tiers = [SttTier(backend="parakeet"), SttTier(backend="whisper")]
+    assert not {"stt-aligner", "stt-marks"} & set(_specs(dm, timed))
+    assert {"stt-second-reader-turboctc", "stt-second-reader-canary"} <= set(_specs(dm, timed))
+    readers, timed.stt.second_readers = timed.stt.second_readers, []
+    assert not any("second-reader" in k for k in _specs(dm, timed))
+    timed.stt.second_readers, timed.stt.tiers = readers, [SttTier(backend="granite")]
+    assert not any("second-reader" in k for k in _specs(dm, timed))  # they read what a Parakeet tier does
+    other = _cfg(tmp_path)  # not one this script stores its own way
+    other.stt.second_readers[1].model = "org/canary"
+    assert _specs(dm, other)["stt-second-reader-canary"].allow_patterns == dm.PARAKEET_ALLOW_PATTERNS
     whisper_only = _specs(dm, _cfg(tmp_path, backend="whisper"))
     assert [k for k in whisper_only if k.startswith("stt-")] == ["stt-target-speaker"]
     assert whisper_only["whisper"].repo == "openai/whisper-large-v3"
@@ -342,7 +382,7 @@ def test_thai_word_list_downloads_to_where_the_segmenter_reads_it(dm, tmp_path, 
     urls: list[str] = []
     _fake_urlopen(monkeypatch, dm, b"a\nbc\n", urls)  # 5 bytes: a short read
     assert dm.download_models([spec], cfg, token=None) == 1
-    assert not path.exists() and not path.with_name(path.name + ".part").exists()
+    assert not path.exists() and not path.with_name(path.name + ".download").exists()
     _fake_urlopen(monkeypatch, dm, b"a\nbc\nX", urls)  # right size, wrong content
     assert dm.download_models([spec], cfg, token=None) == 1
     assert not path.exists()
@@ -419,7 +459,7 @@ def test_script_runs_as_a_script(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "pyannote/speaker-diarization-community-1 (gated)" in out
     assert "openai/whisper-large-v3" in out
-    for gone in ("omniASR", "faster-whisper", "Systran"):
+    for gone in ("faster-whisper", "Systran"):
         assert gone not in out
 
 
@@ -474,11 +514,26 @@ def test_target_speaker_model_only_when_on(dm, tmp_path):
     cfg = _cfg(tmp_path)
     cfg.stt.target_speaker.backend = "none"
     assert "stt-target-speaker" not in _specs(dm, cfg)
-    cfg.stt.target_speaker.backend = "dicow"  # the default
+    cfg.stt.target_speaker.backend = "pandemonium"  # the default
+    spec = _specs(dm, cfg)["stt-target-speaker"]
+    assert (spec.kind, spec.repo, spec.group) == ("file", dm.pandemonium.CHECKPOINT_URL, "required")
+    assert "BUT-FIT/Pandemonium/resolve/" in spec.repo and "/main/" not in spec.repo  # a pinned revision
+    assert "stt-first-pass" not in _specs(dm, cfg)  # the Parakeet tier's model
+    cfg.stt.target_speaker.model = str(tmp_path)  # a local model: nothing to download
+    assert "stt-target-speaker" not in _specs(dm, cfg)
+    cfg.stt.target_speaker.model = None
+    cfg.stt.target_speaker.backend = "dicow"
     spec = _specs(dm, cfg)["stt-target-speaker"]
     assert (spec.repo, spec.group, spec.approx_mb) == ("BUT-FIT/DiCoW_v3_3", "required", 3400)
     assert not dm.allowed(spec, "modeling_dicow.py")  # its model code is never fetched
     assert dm.allowed(spec, "model.safetensors")
+    assert "stt-first-pass" not in _specs(dm, cfg)  # the Parakeet tier's model
+    cfg.stt.target_speaker.first_pass_backend = "whisper"
+    cfg.stt.target_speaker.first_pass_model = "openai/whisper-large-v3-turbo"
+    first = _specs(dm, cfg)["stt-first-pass"]
+    assert (first.repo, first.group, first.approx_mb) == ("openai/whisper-large-v3-turbo", "required", 1620)
+    cfg.stt.target_speaker.first_pass_model = None
+    assert "stt-first-pass" not in _specs(dm, cfg)
     cfg.stt.target_speaker.model = str(tmp_path)  # a local folder: nothing to download
     assert "stt-target-speaker" not in _specs(dm, cfg)
 
@@ -493,6 +548,26 @@ def test_audio_event_tagger_only_when_on_and_one_copy_of_its_weights(dm, tmp_pat
     assert not dm.allowed(spec, "pytorch_model.bin")
     cfg.audio_events.backend = "none"
     assert "audio-events" not in _specs(dm, cfg)
+
+
+def test_emotion_models_only_when_on_and_root_weights_only(dm, tmp_path):
+    cfg = _cfg(tmp_path)
+    specs = _specs(dm, cfg)
+    voice, text = specs["emotion-voice"], specs["emotion-text"]
+    assert (voice.repo, voice.group, voice.approx_mb) == (
+        "Aniemore/wav2vec2-xlsr-53-emotion-v1-crosslingual", "required", 1266)
+    assert (text.repo, text.group, text.approx_mb) == (
+        "Horizon-Labs/multilingual-emotions-base", "required", 1265)
+    for spec in (voice, text):
+        assert "Apache-2.0" in spec.note
+        assert dm.allowed(spec, "model.safetensors") and dm.allowed(spec, "config.json")
+        assert not dm.allowed(spec, "int8/model.safetensors")  # quantized copies stay behind
+        assert not dm.allowed(spec, "model.onnx") and not dm.allowed(spec, "pytorch_model.bin")
+    assert dm.allowed(text, "thresholds.json") and dm.allowed(text, "tokenizer.json")
+    cfg.emotion.voice_backend = "none"
+    cfg.emotion.text_model = str(tmp_path)  # a local folder: nothing to download
+    specs = _specs(dm, cfg)
+    assert "emotion-voice" not in specs and "emotion-text" not in specs
 
 
 def test_laughter_checkpoint_is_pinned_checked_and_converted(dm, tmp_path, monkeypatch):
@@ -529,6 +604,54 @@ def test_laughter_checkpoint_is_pinned_checked_and_converted(dm, tmp_path, monke
     monkeypatch.setattr(dm.laughter, "CHECKPOINT_SHA256", "0" * 64)
     assert dm.download_models([spec], cfg, token=None) != 0
     assert seen == [b"ckpt"] and not path.exists()
+
+
+def test_pandemonium_is_pinned_checked_and_converted(dm, tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    cfg.stt.target_speaker.backend = "pandemonium"
+    spec = _specs(dm, cfg)["stt-target-speaker"]
+    path = dm.file_path(spec, cfg.models_dir)
+    assert path == dm.pandemonium.weights_path(cfg.models_dir) and path.suffix == ".safetensors"
+    assert dm.model_status(spec, cfg.models_dir) == dm.MISSING
+    bodies = {dm.pandemonium.CHECKPOINT_URL: b"ckpt", dm.pandemonium.TOKENIZER_URL: b"tok"}
+    urls = []
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(url, timeout):
+        urls.append(url)
+        return _Resp(bodies[url])
+
+    P = dm.pandemonium
+    monkeypatch.setattr(dm.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(P, "CHECKPOINT_BYTES", 4)
+    monkeypatch.setattr(P, "CHECKPOINT_SHA256", hashlib.sha256(b"ckpt").hexdigest())
+    monkeypatch.setattr(P, "TOKENIZER_BYTES", 3)
+    monkeypatch.setattr(P, "TOKENIZER_SHA256", hashlib.sha256(b"tok").hexdigest())
+    seen = []
+
+    def convert(checkpoint, tokenizer, dst):
+        seen.append((checkpoint.read_bytes(), tokenizer))
+        if len(seen) == 1:
+            raise OSError("disk full")
+        dst.write_bytes(b"safetensors")
+
+    monkeypatch.setattr(P, "convert", convert)
+    assert dm.download_models([spec], cfg, token=None) != 0  # the converter failed
+    assert dm.model_status(spec, cfg.models_dir) == dm.MISSING
+    assert dm.download_models([spec], cfg, token=None) == 0  # the files it left are taken
+    assert urls == [P.CHECKPOINT_URL, P.TOKENIZER_URL]
+    assert seen == [(b"ckpt", b"tok")] * 2 and dm.model_status(spec, cfg.models_dir) == dm.CACHED
+    assert sorted(p.name for p in path.parent.iterdir()) == [path.name]  # no download left
+    path.unlink()
+    monkeypatch.setattr(P, "CHECKPOINT_SHA256", "0" * 64)
+    assert dm.download_models([spec], cfg, token=None) != 0
+    assert len(seen) == 2 and not list(path.parent.iterdir())
 
 
 def test_laughter_detector_only_when_on(dm, tmp_path):

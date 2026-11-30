@@ -28,6 +28,7 @@ exception; text_metrics records the reason in `language_support[].skipped_metric
 
 from __future__ import annotations
 
+import functools
 import inspect
 import math
 import threading
@@ -82,6 +83,13 @@ def settle() -> None:
     running when the run is over)."""
     for thread in list(_PRELOADS.values()):
         thread.join()
+
+
+def release() -> None:
+    """Let go of the loaded models (a failed load stays remembered); the next call loads again."""
+    settle()
+    _AGENTS.clear()
+    _PRELOADS.clear()
 
 
 def availability(cfg: TextConfig) -> tuple[bool, str | None]:
@@ -258,6 +266,8 @@ def _guard_construction() -> None:
     outside it) under audioanalizer._dtypelock's lock, as transformers' constructions are.
     Its tokenizer's added tokens are read from the head of tokenizer.json instead of the whole
     file in Python (audioanalizer._tokjson: 0.55 s less of the load, most of it with the GIL held).
+    Its head is made without torch's Python references (audioanalizer._metainit), and its forward
+    asks torch._dynamo nothing off the CPU (``_off_cpu``): either imported it, and sympy, 2 s.
     Anything missing (no transformers, another laya layout) leaves the load as it was."""
     try:
         import laya.agent  # type: ignore[import-not-found]
@@ -270,11 +280,38 @@ def _guard_construction() -> None:
     except Exception:  # noqa: BLE001, S110 - the load goes on unguarded, as before
         pass
     try:
+        import laya.agent
+        import laya.common  # type: ignore[import-not-found]
+
+        from audioanalizer import _metainit
+
+        _metainit.guard(laya.agent, "build_model")
+        for name in ("_can_use_cpu_windows", "_can_use_cpu_head"):
+            _off_cpu(laya.common, name)
+    except Exception:  # noqa: BLE001, S110 - it imports what it did before
+        pass
+    try:
         from audioanalizer import _tokjson
 
         _tokjson.install()
     except Exception:  # noqa: BLE001, S110 - transformers reads the file as before
         pass
+
+
+def _off_cpu(module: Any, name: str) -> None:
+    """``module.<name>(module, tensor, ...)`` (wrapped once), one of laya's two questions whether
+    its CPU path may run, answered no for a tensor that is not on the CPU, as laya answers it after
+    asking torch._dynamo (an import of 1.7 s) whether something is compiling."""
+    real = getattr(module, name, None)
+    if not callable(real) or getattr(real, "_audioanalizer_off_cpu", False):
+        return
+
+    @functools.wraps(real)
+    def asked(part: Any, tensor: Any, *rest: Any) -> Any:
+        return False if tensor.device.type != "cpu" else real(part, tensor, *rest)
+
+    asked._audioanalizer_off_cpu = True  # type: ignore[attr-defined]
+    setattr(module, name, asked)
 
 
 def _import_failure(exc: ImportError | OSError | RuntimeError) -> str:

@@ -9,6 +9,7 @@ from audioanalizer.text import tokenize as tok
 from audioanalizer.text.lexicons import Lexicons, PhraseMatcher
 from audioanalizer.text.tokenize import (
     SCRIPTIO_CONTINUA,
+    break_levels,
     ends_with_question_mark,
     ends_with_terminal,
     has_terminal_punct,
@@ -288,6 +289,11 @@ def test_sentence_ends_on_token_surfaces():
     ]
     assert sentence_ends(["Τι", "κάνεις;", "Καλά."], lang="el") == [False, True, True]
     assert not ends_with_terminal("so...")  # the run's last sentence is unfinished
+
+
+def test_break_levels_rank_sentence_ends_over_clause_ends():
+    surfaces = ["Dr.", "Smith,", "said", "\"hi.\"", "Then", "we", "left;", "目前、", "好"]
+    assert break_levels(surfaces) == [0, 1, 0, 2, 0, 0, 1, 1, 0]
 
 
 def test_has_terminal_punct_ignores_decimal_points():

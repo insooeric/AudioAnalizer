@@ -89,6 +89,89 @@ def test_digit_groups_keep_each_numbers_words():
     assert N._diffed(["cento", "cinquanta"], ["150"]) == [(0, 2, "150")]
 
 
+@pytest.mark.parametrize(("lang", "text", "want"), [
+    ("fr", "En deux mille treize, trois cents euros pour vingt et un hommes.", "En 2013, 300 euros pour 21 hommes."),
+    ("it", "nel duemilatredici", "nel 2013"),
+    ("pt", "cento e cinquenta pessoas", "150 pessoas"),
+    ("es", "en mil novecientos treinta y seis", "en 1936"),
+    # one word below 100, a round hundred or thousand: references write both
+    ("fr", "trente ans, mille ans, quatre skieuses", "trente ans, mille ans, quatre skieuses"),
+    ("de", "das Land der tausend Seen, dreizehn Tage", "das Land der tausend Seen, dreizehn Tage"),
+    ("nl", "meer dan duizend jaar", "meer dan duizend jaar"),
+    # read as two numbers, which text2num makes "18 38"
+    ("en", "in eighteen thirty eight", "in eighteen thirty eight"),
+    ("ja", "二十九日", "二十九日"),
+])
+def test_large_numbers(lang, text, want):
+    assert N.to_digits(text, lang, large=True) == want
+
+
+@pytest.mark.parametrize(("text", "want"), [
+    ("천구백육십년대에", "1960년대에"),
+    ("천구백육십 년대에 시작", "1960 년대에 시작"),
+    ("인쇄물이 백오십에서 이백 장 만들어졌다", "인쇄물이 150에서 200 장 만들어졌다"),
+    ("무려 삼십 마리에 달하는", "무려 30 마리에 달하는"),
+    ("이천십이년에 칠십팔 개", "2012년에 78 개"),
+    ("이십여 명이 이십사시간", "20여 명이 24시간"),
+    ("십이월 이십일", "12월 20일"),
+    ("이십일일에", "21일에"),
+    ("천오백원짜리", "1500원짜리"),
+    ("삼십 퍼센트가 사십대 여성", "30 퍼센트가 40대 여성"),
+    ("백이십 킬로미터", "120 킬로미터"),
+])
+def test_korean_numbers(text, want):
+    assert N.to_digits(text, "ko", large=True) == want
+    assert N.to_digits(text, "ko") == text  # not `large`
+
+
+@pytest.mark.parametrize("text", [
+    "이 주 만에", "이삼십 명", "수백 명", "몇백 년", "이십만 명", "오백만 달러", "열세 마리", "십 년", "백 년",  # no such number
+    "백일장에서", "이천시에", "천일염", "백사장에", "구천동", "천사가", "이백이 쓴", "사천왕", "백조", "천만에",  # words
+    "이천 쌀", "이십 대학", "십이지장", "십자가", "오십보백보", "삼천리", "제이십회", "십오 분의 일", "오십 세기",
+    "이백에서 왔다",  # a range needs its second number
+])
+def test_korean_words_that_hold_numerals_stay(text):
+    assert N.to_digits(text, "ko", large=True) == text
+
+
+def test_korean_number_groups():
+    assert N.large_groups(["인쇄물이", "백오십에서", "이백", "장"], "ko") == [(1, 2, "150에서"), (2, 3, "200")]
+    assert N.large_groups(["이십일일에", "갔다"], "ko") == [(0, 1, "21일에")]
+    assert N.large_groups([], "ko") == N.large_groups(["갔다"], "ko") == []
+
+
+@pytest.mark.parametrize(("text", "want"), [
+    ("布满了七十多颗剃刀", "布满了70多颗剃刀"), ("另外三十四起过热", "另外34起过热"), ("总计三十三万人中只有六千人", "总计33万人中只有6000人"),
+    ("一万两千五百元", "12500元"), ("一万零五百人", "10500人"), ("一千零五十人", "1050人"), ("十三亿人", "13亿人"),
+    ("数量不足四万。", "数量不足4万。"), ("除以十二，得到", "除以12，得到"), ("二十五到三十个", "25到30个"), ("五到十五岁", "5到15岁"),
+    ("两千零二年", "2002年"), ("于二零一一年八月完工", "于2011年8月完工"), ("一九四零年八月十五日", "1940年8月15日"),
+    ("始于十月份", "始于10月份"), ("七月一日", "7月1日"), ("二十世纪六十年代", "20世纪60年代"), ("长达六十年的", "长达60年的"),
+    ("二十年前", "20年前"), ("天使二零零六将", "天使2006将"), ("一一七名选手", "117名选手"), ("M十六步枪", "M16步枪"),
+    ("占百分之二十。", "占20%。"), ("百分之三点五", "3.5%"), ("三点五公里", "3.5公里"), ("零点五米", "0.5米"), ("三点五亿美元", "3.5亿美元"),
+    ("晚上十点到十一点之间", "晚上10点到11点之间"), ("十点半", "10点半"), ("三点十五分", "3点15分"), ("三点五分", "3点5分"),
+    ("新版五元和一百元纸币", "新版5元和100元纸币"), ("高達百分之五十一", "高達51%"),
+])
+def test_chinese_numbers(text, want):
+    assert N.to_digits(text, "zh", large=True) == want
+    assert N.to_digits(text, "zh") == text  # not `large`
+
+
+@pytest.mark.parametrize("text", [
+    "三个人", "六名学生", "十多年", "三四十人", "十五六岁", "二百五", "百姓", "数百人", "几十名", "二十几个", "第十五届",  # no such number
+    "十分重要", "万一", "千万不要", "一二三四五", "七七八八", "三三两两", "九一八事变", "二氧化碳", "二元运算", "一点也不",  # words
+    "星期三", "周二", "三月里", "二十四节气", "十二指肠", "九十九朵玫瑰", "三点建议", "两点一线", "百分之百", "一公里",
+    "三分之二", "二十分之一", "二十九又四分之三英寸", "不怕一万，就怕万一",
+    "嘉庆八年八月", "开元二十五年去世", "乾隆二十一年以同知", "正月十五日", "八月十五", "农历四月五日",  # another calendar
+])
+def test_chinese_words_that_hold_numerals_stay(text):
+    assert N.to_digits(text, "zh", large=True) == text
+
+
+def test_chinese_number_groups():
+    assert N.large_groups(["一九四", "零年", "八月", "十五", "日"], "zh") == [(0, 2, "1940年"), (2, 3, "8月"), (3, 4, "15")]
+    assert N.large_groups([], "zh") == N.large_groups(["你好"], "zh") == []
+
+
 def test_whisper_digits_merges_words():
     words = [M.WhisperWord(" Ha", 0.0, 0.2, 0.9), M.WhisperWord(" pagato", 0.2, 0.6, 0.8),
              M.WhisperWord(" cento", 0.6, 0.9, 0.7), M.WhisperWord(" cinquanta", 0.9, 1.4, 0.5),
@@ -112,3 +195,17 @@ def test_whisper_digits_merges_words():
 ])
 def test_foreign_letters(text, lang, want):
     assert N.foreign_letters(text, lang) == want
+
+
+def test_swedish_numbers_nobody_writes_as_words_become_digits():
+    for word, value in (("femtiotre", 53), ("tjugoen", 21), ("nittonhundrafyrtio", 1940), ("etthundraen", 101), ("hundrafem", 105),
+                        ("trehundrafemtiosju", 357), ("tvåtusentjugosex", 2026), ("tusenfyrahundra", 1400), ("tiotusen", 10_000),
+                        ("etthundratjugotusen", 120_000), ("tvåhundraoch", None), ("sex", 6), ("sextio", 60), ("sexa", None), ("", None),
+                        ("hundratal", None), ("ettusen", 1000), ("trettiotolv", None), ("hundrahundra", None), ("tusen", 1000)):
+        assert N._sv_number(word) == value, word
+    tokens = ["Cuomo,", "femtiotre,", "förlorade", "sju", "av", "tjugofem", "matcher", "nittonhundrafyrtio", "och", "åttahundra,", "trettio,", "tusen"]
+    assert N.large_groups(tokens, "sv") == [(1, 2, "53,"), (5, 6, "25"), (7, 8, "1940")]
+    ages = ["under", "nittonhundratjugotalet", "till", "Trettonhundratalets.", "hundratals", "tusentals", "tjugotalet", "tvåtusentalet", "hundratalet"]
+    assert N.large_groups(ages, "sv") == [(1, 2, "1920-talet"), (3, 4, "1300-talets."), (7, 8, "2000-talet")]
+    assert N.to_digits("I tjugotre år.", "sv", large=True) == "I 23 år."
+    assert N.large_groups([], "sv") == [] == N.large_groups(["tiotusenfemhundra", "tvåhundratalet"], "sv")[1:]

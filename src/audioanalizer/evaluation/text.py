@@ -9,6 +9,9 @@
   Indic and other abugida scripts into pieces (Tamil "யாவை" counted as two units, "யா"
   and "வை"; a Tamil CV sentence of 3 words as 9) and so understates their error rate
   (Tamil CV, base Whisper: 17.0 % over pieces, 51.4 % over words; changed 2026-11-16).
+  Arabic-script vowel marks (harakat, tanween, shadda, sukun, superscript alef) are optional
+  in writing and are dropped, as Arabic ASR evaluations drop them: FLEURS Urdu references
+  write some ("بچّے", "جِن", "بُوڑھے") where every model writes the bare word (2026-11-23).
 - Languages written without spaces between words (ja, zh, th) and Korean are scored per
   character (CER): word splits there depend on a segmenter, not on what was said.
 """
@@ -25,12 +28,21 @@ from pathlib import Path
 CHARACTER_LANGUAGES = frozenset({"ja", "zh", "ko", "th", "yue", "lo", "my", "km"})
 
 _BRACKETS = re.compile(r"[<\[][^>\]]*[>\]]|\([^)]*\)")
+# Arabic harakat and tanween, shadda, sukun (U+064B-U+0653), the marks after hamza below
+# (U+0656-U+065F) and superscript alef (U+0670); not hamza above / below (U+0654, U+0655),
+# which NFKC joins to their letter (heh + hamza above = U+06C2) and which are not optional
+_ARABIC_MARKS = re.compile("[\u064b-\u0653\u0656-\u065f\u0670]")
+# Uzbek's and Ukrainian's apostrophe is a letter to Unicode in one spelling (o\u02bbzbek), a mark in
+# the others (o'zbek, o\u2018zbek): a mark in all
+_APOSTROPHES = str.maketrans("\u02bb\u02bc", "''")
 
 
 def basic_normalize(text: str) -> str:
     """Whisper's basic-normaliser rules, except that combining marks (vowel signs, viramas,
-    diacritics NFKC leaves apart) stay in their word."""
-    text = _BRACKETS.sub(" ", unicodedata.normalize("NFKC", text).lower())
+    diacritics NFKC leaves apart) stay in their word; Arabic-script vowel marks are dropped
+    (_ARABIC_MARKS), apostrophes that are letters are marks (_APOSTROPHES)."""
+    text = _BRACKETS.sub(" ", unicodedata.normalize("NFKC", text).lower()).translate(_APOSTROPHES)
+    text = _ARABIC_MARKS.sub("", text)
     text = "".join(" " if unicodedata.category(c)[0] in "SP" else c for c in text)
     return " ".join(text.split())
 

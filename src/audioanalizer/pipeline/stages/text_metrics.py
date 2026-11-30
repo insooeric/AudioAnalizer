@@ -380,6 +380,13 @@ class TextMetrics:
         if tcfg.sentiment_backend == "laya" and any(s.text.strip() for s in ctx.stt_segments):
             sentiment_mod.preload(tcfg)
 
+    def release_late(self) -> None:
+        """Let go of the sentiment model and the accent classifiers (runner._make_room); the next
+        use loads them again."""
+        sentiment_mod.release()
+        for key in [k for k, (clf, _why) in self._accent_cache.items() if clf is not None]:
+            del self._accent_cache[key]
+
     def __call__(self, ctx: Context) -> None:
         try:
             self._run(ctx)

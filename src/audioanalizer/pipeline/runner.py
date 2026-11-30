@@ -2,8 +2,9 @@
 
 One stage may run ahead of the next while that one's prefetched load is in flight (``_AHEAD``:
 language ID inside diarization's wait for pyannote), one may run on a thread beside the stages
-after it until a stage needs what it provides (``_BESIDE``: prosody beside interaction and
-audio_events), a later stage may start a load on a thread from an earlier one's start
+after it until a stage needs what it provides (``_BESIDE``: audio_quality beside language ID
+and diarization, prosody beside interaction and audio_events), a later stage may start a load
+on a thread from an earlier one's start
 (``_LOAD_AT``: text_metrics' sentiment model from prosody's), and a stage may compute in a
 child process from an earlier stage's start, its fields taken in its own place (``_IN_CHILD``:
 prosody from the STT stage's); the output lists warnings and stage times in the given order
@@ -24,10 +25,11 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from audioanalizer import __version__, _child_stage
+from audioanalizer import __version__, _child_stage, _tflean, _torchahead
 from audioanalizer.config import Config
 from audioanalizer.pipeline.base import Context, Stage
 from audioanalizer.pipeline.stages import DEFAULT_STAGES, assemble
@@ -47,6 +49,61 @@ def _resolve_device(cfg: Config) -> str:
     except ImportError:
         pass
     return "cpu"
+
+
+class _Device:
+    """The run's device (``_resolve_device``), set on its context: before ingest, or, while the
+    CLI's import of torch is still running on its thread (_torchahead), on a thread beside ingest,
+    which needs no device."""
+
+    def __init__(self, cfg: Config, ctx: Context) -> None:
+        self._cfg, self._ctx = cfg, ctx
+        self._lock = threading.Lock()
+        self._known = False
+        self._then: Callable[[], None] | None = None
+        self._error: BaseException | None = None
+        self._thread: threading.Thread | None = None
+        if cfg.device == "auto" and _torchahead.importing():
+            self._thread = threading.Thread(target=self._find, name="audioanalizer-device", daemon=True)
+            self._thread.start()
+        else:
+            ctx.device = _resolve_device(cfg)
+            self._known = True
+
+    def _find(self) -> None:
+        try:
+            self._ctx.device = _resolve_device(self._cfg)
+            with self._lock:
+                self._known = True
+                then, self._then = self._then, None
+            if then is not None:
+                then()
+        except BaseException as exc:  # noqa: BLE001 - wait raises it
+            self._error = exc
+
+    def when_known(self, then: Callable[[], None]) -> None:
+        """Call `then`: now, or on the thread that finds the device as soon as it has."""
+        with self._lock:
+            if not self._known:
+                self._then = then
+                return
+        then()
+
+    def wait(self) -> None:
+        """Until the device is on the context and what waited for it was called."""
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+        if self._error is not None:
+            error, self._error = self._error, None
+            raise error
+
+    def drop(self) -> None:
+        """What waits for the device is not called any more (unless it was); the thread ends."""
+        with self._lock:
+            self._then = None
+        if self._thread is not None:
+            self._thread.join()
 
 
 def _free_memory() -> None:
@@ -128,9 +185,10 @@ PREFETCH_AT_ENV = "AUDIOANALIZER_PREFETCH_AT"
 _SETTLE_SEC = 60.0  # the longest an ingest that failed waits for each prefetch thread
 
 
-def _ingest(st: Stage, stages: list[Stage], ctx: Context) -> None:
-    """Runs ingest, the prefetches started from its probe or after it (PREFETCH_AT_ENV), and once
-    it has the audio the early runs (_start_early). An ingest that fails once the prefetches
+def _ingest(st: Stage, stages: list[Stage], ctx: Context, device: _Device) -> float:
+    """Runs ingest, the prefetches started from its probe or after it (PREFETCH_AT_ENV) once the
+    device is known, and once it has the audio the early runs (_start_early); ingest's own seconds.
+    An ingest that fails once the prefetches
     started (a file that probes but does not decode) waits for their threads
     (``settle_prefetch``) before the error ends the run, so that no load is left running into the
     interpreter's exit; not on Ctrl+C."""
@@ -143,10 +201,12 @@ def _ingest(st: Stage, stages: list[Stage], ctx: Context) -> None:
             _start_prefetches(stages, ctx)
 
     if os.environ.get(PREFETCH_AT_ENV, "probe").strip().lower() != "audio":
-        ctx.on_audio_stream = found
+        ctx.on_audio_stream = lambda: device.when_known(found)
+    t = time.perf_counter()
     try:
         st(ctx)
     except Exception:
+        device.drop()
         if started:
             for other in stages:
                 settle = getattr(other, "settle_prefetch", None)
@@ -155,8 +215,11 @@ def _ingest(st: Stage, stages: list[Stage], ctx: Context) -> None:
         raise
     finally:
         ctx.on_audio_stream = None
+    seconds = time.perf_counter() - t
+    device.wait()
     found()
     _start_early(stages, ctx)
+    return seconds
 
 
 def _start_early(stages: list[Stage], ctx: Context) -> None:
@@ -202,13 +265,28 @@ def _run_order(done: list[Stage], rest: list[Stage], ctx: Context
 
 
 # A stage run on a thread from its own place, beside the stages after it, up to the first one
-# that requires something it provides (or the end of the run), on a shallow copy of the
-# context: the fields it set and the warnings it gave are taken back when it is joined, and
-# the output lists warnings and stage times in the given order all the same. Prosody (numpy
-# and its own threads, CPU only) beside interaction and audio_events (the AST on the GPU):
-# neither reads what the other writes, and only text_metrics and assemble read prosody's
-# fields (opt-tail, 2026-11-17).
-_BESIDE = ("prosody",)
+# that reads something it provides (what that one requires, or what its child process is given;
+# or the end of the run), on a shallow copy of the context: the fields it set and the warnings
+# it gave are taken back when it is joined, and the output lists warnings and stage times in
+# the given order all the same. Prosody (numpy and its own threads, CPU only) beside interaction
+# and audio_events (the AST on the GPU): neither reads what the other writes, and only
+# text_metrics and assemble read prosody's fields (opt-tail, 2026-11-17). audio_quality (numpy
+# on the CPU) beside language ID and diarization, up to the STT stage, at whose start prosody's
+# child is given the mains hum it found.
+_BESIDE = ("audio_quality", "prosody")
+# For measuring: "name,..." replaces _BESIDE for the run (empty: every stage in its own place).
+BESIDE_ENV = "AUDIOANALIZER_BESIDE"
+
+
+def _beside_names() -> tuple[str, ...]:
+    said = os.environ.get(BESIDE_ENV)
+    return _BESIDE if said is None else tuple(n.strip() for n in said.split(",") if n.strip())
+
+
+def _reads(st: Stage) -> tuple[str, ...]:
+    """The fields of the context that `st` reads: what it requires and what its child is given."""
+    return (*st.requires, *getattr(st, "child_reads", ()))
+
 
 # A stage -> the stage at whose start the runner calls its ``preload`` (a load on a thread,
 # for its own use later in the run): text_metrics' sentiment model from prosody's start, so
@@ -262,7 +340,7 @@ class _Beside:
         self.seconds = computed if computed is not None else time.perf_counter() - t
 
     def needed_by(self, st: Stage) -> bool:
-        return any(r in self.stage.provides for r in st.requires)
+        return any(r in self.stage.provides for r in _reads(st))
 
     def join(self) -> list[S.Warning]:
         """Wait for the stage; every field it set goes to the run's context. Returns its
@@ -282,8 +360,8 @@ def _runs_beside(order: list[Stage], k: int) -> bool:
     """Whether order[k] runs beside the stages after it: a _BESIDE stage with at least one
     stage after it that does not need what it provides."""
     st = order[k]
-    return (st.name in _BESIDE and k + 1 < len(order)
-            and not any(r in st.provides for r in order[k + 1].requires))
+    return (st.name in _beside_names() and k + 1 < len(order)
+            and not any(r in st.provides for r in _reads(order[k + 1])))
 
 
 def _preloads(order: list[Stage], st: Stage, ctx: Context) -> None:
@@ -299,14 +377,18 @@ def _preloads(order: list[Stage], st: Stage, ctx: Context) -> None:
                 pass
 
 
+def _started_from(order: list[Stage], st: Stage) -> list[Stage]:
+    """The stages that _IN_CHILD starts in a child process from `st`'s start."""
+    return [later for later in order if _IN_CHILD.get(later.name) == st.name]
+
+
 def _start_children(order: list[Stage], st: Stage, ctx: Context,
                     children: dict[int, _child_stage.Child]) -> None:
     """Start in a child process every stage that _IN_CHILD starts from `st`'s start and whose
     ``child_worth`` holds for this run."""
-    for later in order:
+    for later in _started_from(order, st):
         worth = getattr(later, "child_worth", None)
-        if (_IN_CHILD.get(later.name) == st.name and id(later) not in children
-                and worth is not None and worth(ctx)):
+        if id(later) not in children and worth is not None and worth(ctx):
             child = _child_stage.start(later, ctx)
             if child is not None:
                 children[id(later)] = child
@@ -343,6 +425,36 @@ def _release_front(stages: list[Stage]) -> None:
             release()
 
 
+# What a process that analyzes several files keeps from one for the next (the sentiment model's
+# 1,320 MB, the AST's 175 MB, the front's 135 MB) stays on the card while the next file's STT loads
+# its own: with 4.8 GB to the process, a 160 s file's 389 words became 24 (multi-mem2, 2026-11-24,
+# torch held to it; the card's own 6 GB spilled 0.3 GB to the host, slower by nothing to measure).
+# Under this much CUDA memory left to the process at the STT stage's start, the late stages' models
+# go first (Whisper's peak without them 4.4 GB), and load again beside the tail (0.3-1.8 s a file).
+_STT_ROOM_MB = 5500
+
+
+def _make_room(stages: list[Stage], ctx: Context) -> bool:
+    """Every stage's ``release_late``, where the card has less than _STT_ROOM_MB left to this
+    process (free on the card, or torch's and unused) at the STT stage's start."""
+    torch = sys.modules.get("torch")
+    if torch is None or not str(ctx.device).startswith("cuda"):
+        return False
+    try:
+        free = torch.cuda.mem_get_info()[0]
+        left = free + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    except Exception:  # noqa: BLE001 - no figures to be had: as it is
+        return False
+    if left >= _STT_ROOM_MB * 2**20:
+        return False
+    for st in stages:
+        release = getattr(st, "release_late", None)
+        if release is not None:
+            release()
+    _free_memory()
+    return True
+
+
 def run(
     input_path: str | Path,
     config: Config | None = None,
@@ -352,14 +464,16 @@ def run(
 ) -> S.AnalysisOutput:
     """Analyze one file. `single`: this is the process's only analysis (the CLI), so the
     front's models are let go at the STT stage's start (_release_front); a process that runs
-    several keeps them for the next file."""
+    several keeps them for the next file, and the late stages' where they leave the STT's room
+    (_make_room)."""
     cfg = config or Config()
     stages = stages if stages is not None else list(DEFAULT_STAGES)
     _check_order(stages)
 
     cfg.apply_env()
+    _tflean.install()  # before anything of the run imports transformers
     ctx = Context(config=cfg, input_path=Path(input_path))
-    ctx.device = _resolve_device(cfg)
+    device = _Device(cfg, ctx)
     t0 = time.perf_counter()
 
     times: dict[int, float] = {}  # id(stage) -> its seconds
@@ -379,13 +493,18 @@ def run(
         k = 0
         while k < len(order):
             st = order[k]
-            for job in [j for j in beside if j.needed_by(st)]:
+            if st.name != "ingest":
+                device.wait()
+            due = [st, *_started_from(order, st)]
+            for job in [j for j in beside if any(j.needed_by(s) for s in due)]:
                 take_back(job)
             _preloads(order, st, ctx)
             _start_children(order, st, ctx, children)
             if st.name == _FREEZE_BEFORE and not froze:  # after the loads it starts, as measured
                 if single:
                     _release_front(order)
+                else:
+                    _make_room(order, ctx)
                 froze = _freeze_gc()
                 _release_full_gc(held)
                 held = None
@@ -397,7 +516,7 @@ def run(
             n = len(ctx.warnings)
             computed = None
             if st.name == "ingest":
-                _ingest(st, stages, ctx)
+                computed = _ingest(st, stages, ctx, device)
                 order[k + 1:], ahead_of = _run_order(order[:k + 1], order[k + 1:], ctx)
             else:
                 late = ahead_of.get(id(st))

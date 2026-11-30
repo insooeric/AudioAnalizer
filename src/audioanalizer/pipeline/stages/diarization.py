@@ -3,7 +3,8 @@
 Backends (``config.diarization.backend``):
 
 - ``pyannote``: ``config.diarization.model`` (default
-  ``pyannote/speaker-diarization-community-1``) via ``pyannote.audio`` 4.x
+  ``pyannote/speaker-diarization-community-1``), that model by ``audioanalizer.community``
+  (``config.diarization.own_code``), others via ``pyannote.audio`` 4.x
   (``pyannote/speaker-diarization-3.1`` with 3.x also loads). Lazy import; weights
   come from the HF cache in ``models_dir/hub``, the token from ``$<hf_token_env>``.
   Telemetry is switched off. A missing package, missing / partial / gated weights or
@@ -125,7 +126,8 @@ class Diarization:
         weights load while the stages before this one run (Silero's VAD call leaves the GIL to
         it). ``__call__`` waits for that load and reports what loading it itself would have
         reported: the same warnings, in order, and the same errors, so the same fallbacks.
-        The load holds base.FRONT_LOADS until it ends (Stt.prefetch's imports wait for it).
+        A load that imports pyannote.audio holds base.FRONT_LOADS until it ends (Stt.prefetch's
+        imports wait for it); community.py's imports nothing large and does not.
         On CUDA with ``diarization.early_run`` the thread then waits for ``start_early``'s run
         (or the stage, or settle_prefetch) before it ends.
         Nothing when the backend is not pyannote, ``diarization.prefetch`` is off, or the
@@ -136,15 +138,15 @@ class Diarization:
         if self._pyannote_pipeline is not None and self._pyannote_key == (cfg.model, ctx.device):
             return
         job = _Prefetch(_prefetch_key(ctx, cfg))
-        config, device = ctx.config, ctx.device
+        config, device, settings = ctx.config, ctx.device, cfg.model_copy(deep=True)
         early = cfg.early_run and str(device).startswith("cuda")
         # the front's other background imports wait for this load (base.FRONT_LOADS); a lock
         # some earlier run's thread still holds is not waited for long
-        held = FRONT_LOADS.acquire(timeout=_FRONT_WAIT_SEC)
+        held = not _own_expected(config, settings) and FRONT_LOADS.acquire(timeout=_FRONT_WAIT_SEC)
 
         def work() -> None:
             try:
-                job.result = _load_pyannote_pipeline(config, cfg, device, job.warnings)
+                job.result = _load_pyannote_pipeline(config, settings, device, job.warnings)
             except BaseException as exc:  # noqa: BLE001 - __call__ raises it as its own load would
                 job.error = exc
             finally:
@@ -169,7 +171,7 @@ class Diarization:
         pipeline on it as soon as its load has ended, beside the stages before this one (the VAD,
         the audio-quality checks, language ID run ahead of this stage), and ``__call__`` takes what
         that run found when it is the run the stage would make: the same audio, speaker bounds and
-        embedding_fp16, and torch's intra-op thread count as the stage's thread has it then (the
+        embedding_fp16, embedding_shared, and torch's intra-op thread count as the stage's thread has it then (the
         run sets 1 when the VAD is Silero, whose import sets that for the process; the stage
         checks). TensorFloat-32 is off for the run, as pyannote turns it off at every call, and
         stays off, as it does after the stage (``ahead``'s context for language ID does not turn
@@ -253,9 +255,8 @@ class Diarization:
                 else:
                     segments, conf = result
                     ctx.overlap_measurable = True
-                    ctx.pipeline_info.diarization = S.ModelInfo(
-                        name="pyannote.audio", version=_pyannote_version(), model=cfg.model
-                    )
+                    name, version = _backend_of(pipeline)
+                    ctx.pipeline_info.diarization = S.ModelInfo(name=name, version=version, model=cfg.model)
 
         if backend == "simple":
             segments, conf = simple_diarization(
@@ -404,7 +405,7 @@ def _torch_threads(n: int | None) -> int | None:
 
 def _run_args(cfg: DiarizationConfig) -> tuple:
     """The settings _run_pyannote reads."""
-    return (cfg.min_speakers, cfg.max_speakers, cfg.embedding_fp16)
+    return (cfg.min_speakers, cfg.max_speakers, cfg.segmentation_fp16, cfg.embedding_fp16, cfg.embedding_shared)
 
 
 def _run_early(job: _Prefetch) -> None:
@@ -435,7 +436,7 @@ def _run_early(job: _Prefetch) -> None:
 def _prefetch_key(ctx: Context, cfg: DiarizationConfig) -> tuple:
     """What a pyannote load depends on: a prefetched load serves the stage only if equal."""
     c = ctx.config
-    return (cfg.model, ctx.device, cfg.embedding_per_chunk, str(c.models_dir), c.hf_token_env,
+    return (cfg.model, ctx.device, cfg.embedding_per_chunk, cfg.own_code, str(c.models_dir), c.hf_token_env,
             os.environ.get(c.hf_token_env))
 
 
@@ -490,7 +491,56 @@ def _load_pyannote_pipeline(config: Any, cfg: DiarizationConfig, device: str,
     """(the pyannote pipeline for cfg.model, the device it runs on), loaded from the HF cache
     in ``config.models_dir/hub``; the warnings the load gives are appended to `warns` as
     (code, message), for the stage to report (``Context.warn`` is the stage's, and this may
-    run on a background thread). Raises what ``Diarization._load_pyannote`` documents.
+    run on a background thread). Raises what ``Diarization._load_pyannote`` documents. With
+    ``diarization.own_code`` and where it is the one audioanalizer.community was written for, its
+    pipeline, without pyannote.audio; else pyannote's (_load_package)."""
+    own = None
+    if getattr(cfg, "own_code", False):
+        from audioanalizer import community
+
+        own = community.load(config, cfg)
+    pipeline = own if own is not None else _load_package(config, cfg)
+    import torch
+
+    try:
+        pipeline.to(torch.device(device))
+    except (RuntimeError, AssertionError) as exc:
+        if device == "cpu":
+            raise
+        warns.append(("BACKEND_FALLBACK",
+                      f"diarization: pyannote cannot run on {device} ({exc}); running on the CPU"))
+        pipeline.to(torch.device("cpu"))
+        used = "cpu"
+    else:
+        used = device
+    if own is None:
+        if cfg.embedding_per_chunk:
+            _install_embeddings_per_chunk(pipeline)
+        _install_arrays(pipeline)
+        _install_half_lstm(pipeline)
+    return pipeline, used
+
+
+def _own_expected(config: Any, cfg: DiarizationConfig) -> bool:
+    """Whether ``_load_pyannote_pipeline`` will try audioanalizer.community."""
+    if not getattr(cfg, "own_code", False):
+        return False
+    from audioanalizer import community
+
+    return community.expected(config, cfg)
+
+
+def _backend_of(pipeline: Any) -> tuple[str, str | None]:
+    """(name, version) of what ran the diarization, for the output's pipeline info."""
+    from audioanalizer import __version__, community
+
+    if isinstance(pipeline, community.Pipeline):
+        return "audioanalizer.community", __version__
+    return "pyannote.audio", _pyannote_version()
+
+
+def _load_package(config: Any, cfg: DiarizationConfig) -> Any:
+    """pyannote.audio's pipeline for cfg.model, on the CPU.
     torchmetrics, which pyannote's import pulls in, is imported without its transformers-backed
     text and multimodal metrics (audioanalizer._tmimport): diarization uses none of them. lightning,
     which it imports too, is imported without torch._dynamo (audioanalizer._dynlazy): the STT's model
@@ -501,7 +551,6 @@ def _load_pyannote_pipeline(config: Any, cfg: DiarizationConfig, device: str,
     _dynlazy.install()
     cache_dir = config.models_dir / "hub"  # where scripts/download_models.py writes
     _prepare_pyannote(cache_dir)
-    import torch
     from pyannote.audio import Pipeline
 
     token = os.environ.get(config.hf_token_env)
@@ -524,20 +573,7 @@ def _load_pyannote_pipeline(config: Any, cfg: DiarizationConfig, device: str,
             f"pyannote pipeline '{cfg.model}' not found in {cache_dir} "
             f"(download it with scripts/download_models.py; gated: set ${config.hf_token_env})"
         )
-    try:
-        pipeline.to(torch.device(device))
-    except (RuntimeError, AssertionError) as exc:
-        if device == "cpu":
-            raise
-        warns.append(("BACKEND_FALLBACK",
-                      f"diarization: pyannote cannot run on {device} ({exc}); running on the CPU"))
-        pipeline.to(torch.device("cpu"))
-        used = "cpu"
-    else:
-        used = device
-    if cfg.embedding_per_chunk:
-        _install_embeddings_per_chunk(pipeline)
-    return pipeline, used
+    return pipeline
 
 
 def _install_embeddings_per_chunk(pipeline: Any) -> bool:
@@ -558,7 +594,223 @@ def _install_embeddings_per_chunk(pipeline: Any) -> bool:
     pipeline._aa_half_ok = (hasattr(model, "compute_fbank") and not getattr(model, "fbank_only", False)
                             and all(hasattr(resnet, n) for n in trunk))
     pipeline._aa_half = False
+    pipeline._aa_share_ok = pipeline._aa_half_ok and _fbank_is_known(model)
+    pipeline._aa_share = False
     return True
+
+
+# What _install_arrays replaces: the source, as pyannote.audio 4.0 has it, of the functions whose
+# results it makes another way (sha256, first 16 digits). Another source: pyannote's own stay.
+_ARRAYS_SOURCES = {
+    "reconstruct": "dcc07ec3890daf4e", "to_diarization": "e298939741869ba3", "to_annotation": "790584fc8b37c710",
+    "Binarize.__call__": "bb520b7e9f6f5729", "Inference.aggregate": "b874c31926ee62a7",
+}
+
+
+def _arrays_sources(pipeline: Any) -> dict[str, str]:
+    """The sources of the pyannote functions that _install_arrays replaces, as _ARRAYS_SOURCES has them."""
+    import hashlib
+
+    from pyannote.audio.core.inference import Inference
+    from pyannote.audio.utils.signal import Binarize
+
+    found = {n: getattr(type(pipeline), n) for n in ("reconstruct", "to_diarization", "to_annotation")}
+    found |= {"Binarize.__call__": Binarize.__call__, "Inference.aggregate": Inference.aggregate}
+    return {n: hashlib.sha256(inspect.getsource(f).encode()).hexdigest()[:16] for n, f in found.items()}
+
+
+# PyanNet.forward as _half_lstm was written from (as _ARRAYS_SOURCES), and the chunks of a batch: those its
+# LSTM takes together (its time is mostly the 589 steps, however many chunks), and its SincNet (most of the memory).
+_SEGMENTATION_SOURCE = "2e40af2101c2c578"
+_SEGMENTATION_BATCH, _SINCNET_BATCH = 128, 32
+
+
+def _install_half_lstm(pipeline: Any) -> bool:
+    """Let the pipeline's segmentation model (pyannote.audio 4.0's PyanNet, one LSTM of all layers) run its LSTM in
+    fp16 where the pipeline's _aa_seg_half says so (DiarizationConfig.segmentation_fp16, set per call by
+    _run_pyannote) and the audio is on CUDA; False, and nothing changed, for another model."""
+    import hashlib
+
+    net = getattr(getattr(pipeline, "_segmentation", None), "model", None)
+    try:
+        source = hashlib.sha256(inspect.getsource(type(net).forward).encode()).hexdigest()[:16]
+        ok = source == _SEGMENTATION_SOURCE and net.hparams.lstm["monolithic"] and net.hparams.linear["num_layers"] > 0
+    except (AttributeError, OSError, TypeError, KeyError):
+        return False
+    if not ok or not hasattr(pipeline, "segmentation_batch_size"):
+        return False
+    plain = net.forward
+
+    def forward(waveforms: Any) -> Any:
+        half = pipeline._aa_seg_half and waveforms.device.type == "cuda"
+        return _half_lstm(net, waveforms) if half else plain(waveforms)
+
+    net.forward = forward
+    pipeline._aa_seg_half, pipeline._aa_seg_batch = False, pipeline.segmentation_batch_size
+    return True
+
+
+def _half_lstm(net: Any, waveforms: Any) -> Any:
+    """PyanNet.forward with the LSTM under fp16 autocast, again in fp32 where that is not finite. The SincNet
+    stays fp32: its fp16 changes 2.5 to 5.5 % of the speaker time, the LSTM's 0.04 to 0.2 % (seg-half, 2026-11-24)."""
+    import warnings
+
+    import torch
+    import torch.nn.functional as F
+
+    x = torch.cat([net.sincnet(p) for p in waveforms.split(_SINCNET_BATCH)]).transpose(1, 2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the cast weights are not one piece of memory
+        with torch.autocast("cuda", dtype=torch.float16):
+            y = net.lstm(x)[0]
+    y = y.float()
+    if not torch.isfinite(y).all():
+        y = net.lstm(x)[0]
+    for linear in net.linear:
+        y = F.leaky_relu(linear(y))
+    return net.activation(net.classifier(y))
+
+
+def _install_arrays(pipeline: Any) -> bool:
+    """Replace the pipeline's reconstruct and to_annotation (pyannote.audio 4.0's SpeakerDiarization) with
+    the same results made over arrays instead of a Python step a frame (_reconstruct, _to_annotation), and give its
+    clustering's linkage the same distances made on several threads (_linkage). False, and nothing
+    changed, where pyannote's source is not the one these were written from."""
+    import types
+
+    try:
+        if _arrays_sources(pipeline) != _ARRAYS_SOURCES:
+            return False
+        from pyannote.audio.pipelines import clustering
+    except (ImportError, AttributeError, OSError, TypeError):
+        return False
+    pipeline.reconstruct = types.MethodType(_reconstruct, pipeline)
+    pipeline.to_annotation = types.MethodType(_to_annotation, pipeline)
+    pipeline._aa_count = None
+    real = getattr(clustering, "linkage", None)
+    if real is not None and not hasattr(real, "_aa_real"):
+        clustering.linkage = _linkage(real)
+    return True
+
+
+def _reconstruct(self: Any, segmentations: Any, hard_clusters: np.ndarray, count: Any) -> Any:
+    """SpeakerDiarization.reconstruct: per chunk and cluster the highest of its local speakers, summed over the chunks,
+    and per frame as many clusters as `count` says, the most active first. For segmentations of
+    zeros and ones, whose sums are whole numbers; others, and cluster numbers below -2, go to
+    pyannote's own.
+
+    A run asks twice, with one `count` whose values are capped at 1 in between: the second time for
+    an exclusive diarization, which is not read here and is left empty."""
+    from pyannote.core import SlidingWindow, SlidingWindowFeature
+
+    if count is self._aa_count:
+        return SlidingWindowFeature(np.zeros((2, 1), dtype=np.float32), count.sliding_window)
+    self._aa_count = count
+    data, chunks = segmentations.data, segmentations.sliding_window
+    clusters = np.asarray(hard_clusters)
+    ones = data == 1
+    if not (ones | (data == 0)).all() or ((clusters < 0) & (clusters != -2)).any():
+        return type(self).reconstruct(self, segmentations, hard_clusters, count)
+    n_chunks, n_frames, n_local = data.shape
+    frames = count.sliding_window
+    frames = SlidingWindow(start=chunks.start, duration=frames.duration, step=frames.step)
+    total = frames.closest_frame(chunks.start + chunks.duration + (n_chunks - 1) * chunks.step
+                                 + 0.5 * frames.duration) + 1
+    n_clusters = int(clusters.max()) + 1
+    active = np.zeros((total, n_clusters), dtype=np.float32)
+    for c, row in enumerate(clusters.tolist()):
+        at = frames.closest_frame(chunks[c].start + 0.5 * frames.duration)
+        here = active[at: at + n_frames]
+        for k in set(row):
+            if k != -2:
+                local = [s for s in range(n_local) if row[s] == k]
+                here[:, k] += ones[c, :, local[0]] if len(local) == 1 else ones[c][:, local].any(1)
+    most = int(count.data.max())
+    if n_clusters < most:
+        active = np.pad(active, ((0, 0), (0, most - n_clusters)))
+    activations = SlidingWindowFeature(active, frames)
+    extent = activations.extent & count.extent
+    activations = activations.crop(extent, return_data=False)
+    count = count.crop(extent, return_data=False)
+    order = np.argsort(-activations.data, axis=-1)
+    n = min(len(count.data), len(order))
+    binary = np.zeros_like(activations.data)
+    taken = np.arange(order.shape[1]) < count.data[:n, :1].astype(np.int64)
+    np.put_along_axis(binary[:n], order[:n], taken.astype(binary.dtype), axis=-1)
+    return SlidingWindowFeature(binary, activations.sliding_window)
+
+
+def _to_annotation(self: Any, discrete_diarization: Any, min_duration_on: float = 0.0,
+                   min_duration_off: float = 0.0) -> Any:
+    """SpeakerDiarization.to_annotation (Binarize at 0.5) for zeros and ones: each speaker's runs of frames,
+    from the middle of the first to the middle of the first one after it."""
+    from pyannote.core import Annotation, Segment
+    from pyannote.core.utils.generators import string_generator
+
+    data, frames = discrete_diarization.data, discrete_diarization.sliding_window
+    on = data > 0.5
+    if min_duration_on > 0 or len(data) < 2 or not ((data == 1) | (data == 0)).all():
+        return type(self).to_annotation(discrete_diarization, min_duration_on=min_duration_on,
+                                        min_duration_off=min_duration_off)
+    annotation, tracks = Annotation(), string_generator()
+    labels = discrete_diarization.labels
+    for k in range(data.shape[1]):
+        track = next(tracks)
+        edges = np.flatnonzero(np.diff(np.concatenate([[False], on[:, k], [False]])))
+        for a, b in zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True):
+            annotation[Segment(frames[a].middle, frames[min(b, len(data) - 1)].middle), track] = (
+                k if labels is None else labels[k])
+    return annotation.support(collar=min_duration_off) if min_duration_off > 0.0 else annotation
+
+
+_LINKAGE_MIN = 500  # rows from which the distances are worth several threads
+
+
+def _linkage(real: Any) -> Any:
+    """scipy's linkage, given the Euclidean distances between the rows (the ones it would make itself, _distances)."""
+
+    def linkage(y: Any, method: str = "single", metric: Any = "euclidean", **kw: Any) -> Any:
+        a = np.asarray(y)
+        if a.ndim == 2 and len(a) >= _LINKAGE_MIN and metric == "euclidean" and np.isfinite(a).all():
+            y = _distances(a)
+        return real(y, method=method, metric=metric, **kw)
+
+    linkage._aa_real = real  # type: ignore[attr-defined]
+    return linkage
+
+
+def _distances(x: np.ndarray, rows: int = 64) -> np.ndarray:
+    """scipy.spatial.distance.pdist(x), made in blocks of rows on several threads (it leaves the GIL)."""
+    import concurrent.futures as cf
+
+    from scipy.spatial.distance import cdist
+
+    from audioanalizer import dsp
+
+    x = np.ascontiguousarray(x, dtype=np.float64)
+    n = len(x)
+    out = np.empty(n * (n - 1) // 2)
+
+    def block(a: int) -> None:
+        d = cdist(x[a: a + rows], x[a:])
+        for i in range(len(d)):
+            r = a + i
+            at = r * (2 * n - r - 1) // 2
+            out[at: at + n - 1 - r] = d[i, i + 1:]
+
+    with cf.ThreadPoolExecutor(max(1, dsp.cpu_threads())) as pool:
+        list(pool.map(block, range(0, n, rows)))
+    return out
+
+
+def _fbank_is_known(model: Any) -> bool:
+    """Whether the embedding model's features are what _embeddings_shared makes: frames of 25 ms each
+    10 ms of 16 kHz audio, none past the end, no dither, the whole chunk's mean subtracted."""
+    kw = getattr(getattr(model, "_fbank", None), "keywords", None) or {}
+    hparams = getattr(model, "hparams", None)
+    span = hparams.get("fbank_centering_span") if hasattr(hparams, "get") else None
+    return (kw.get("frame_length") == 25 and kw.get("frame_shift") == 10 and not kw.get("dither")
+            and kw.get("sample_frequency") == 16000 and kw.get("snip_edges", True) and span is None)
 
 
 def _half_trunk(torch: Any, model: Any, waveforms: Any, weights: Any, half: bool = True) -> Any:
@@ -594,7 +846,9 @@ def _embeddings_per_chunk(self: Any, file: Any, binary_segmentations: Any, exclu
 
     With the pipeline's _aa_half (DiarizationConfig.embedding_fp16, set per call by
     _run_pyannote) and on CUDA, the batches go through _half_trunk; a batch whose embeddings
-    are not all finite is run again through the model in fp32 when it is read.
+    are not all finite is run again through the model in fp32 when it is read. With its
+    _aa_share (DiarizationConfig.embedding_shared) the chunks share their frames, where they can
+    (_embeddings_shared).
 
     Returns (num_chunks, num_speakers, dimension), like pyannote's."""
     import math
@@ -619,6 +873,10 @@ def _embeddings_per_chunk(self: Any, file: Any, binary_segmentations: Any, exclu
     device = self._embedding.device
     on_cuda = torch.device(device).type == "cuda"
     half = on_cuda and bool(getattr(self, "_aa_half", False))
+    if getattr(self, "_aa_share", False):
+        shared = _embeddings_shared(self, file, binary_segmentations, clean_data, min_num_frames, half, hook)
+        if shared is not None:
+            return shared
     size = max(1, int(self.embedding_batch_size))
     total = math.ceil(num_chunks / size)
     if hook is not None:
@@ -685,6 +943,97 @@ def _embeddings_per_chunk(self: Any, file: Any, binary_segmentations: Any, exclu
     return np.concatenate(out, axis=0) if out else np.zeros((0, num_speakers, 0), dtype=np.float32)
 
 
+# What _embeddings_shared computes together, in chunks, and around it, in fbank frames (10 ms): context on
+# each side (the trunk sees 112), the frames around each whose mean is subtracted from it; _TRUNK fbank
+# frames are one of the trunk's
+_SHARE_CHUNKS, _SHARE_MARGIN, _SHARE_MEAN, _TRUNK = 64, 160, 500, 8
+
+
+def _embeddings_shared(self: Any, file: Any, segmentations: Any, clean_data: np.ndarray,
+                       min_num_frames: int, half: bool, hook: Any = None) -> np.ndarray | None:
+    """get_embeddings with the chunks' ResNet frames computed once: pyannote embeds a 10 s chunk each
+    second, so its trunk goes over every second ten times. Here it goes over stretches of many
+    chunks, and every chunk's statistics are pooled from its own frames of them, with its own masks
+    (as _embeddings_per_chunk makes them). What a chunk's frames differ in from the chunk's alone:
+    what is before and after the chunk (seen up to 1.1 s away at its ends, silence alone), the mean that is
+    subtracted (of the 5 s around each frame, the chunk's 10 s alone), and every other chunk's
+    place on the trunk's 80 ms (40 ms off). None (nothing done) when the chunks are not more than a
+    batch, or not a 16 kHz one-channel waveform's on the fbank's 10 ms."""
+    import torch
+    import torch.nn.functional as F
+
+    data, window = segmentations.data, segmentations.sliding_window
+    model, device = self._embedding.model_, torch.device(self._embedding.device)
+    wav = file.get("waveform") if hasattr(file, "get") else None
+    hop, length, n = 160, 400, len(data)
+    if (wav is None or getattr(wav, "ndim", 0) != 2 or wav.shape[0] != 1 or "channel" in file
+            or file.get("sample_rate") != 16000 or self._embedding.sample_rate != 16000
+            or n <= int(self.embedding_batch_size) or device.type not in ("cuda", "cpu")):
+        return None
+    starts = np.floor((window.start + window.step * np.arange(n)) * 16000 + 1e-6).astype(np.int64)
+    step = int(starts[1] - starts[0])
+    if step % hop or starts[0] % hop or (np.diff(starts) != step).any():
+        return None
+    starts, step = starts // hop, step // hop
+    size = 1 + (round(window.duration * 16000) - length) // hop  # fbank frames of a chunk
+    n_trunk = size
+    for _ in range(3):
+        n_trunk = (n_trunk + 1) // 2
+    masks = np.nan_to_num(data, nan=0.0).astype(np.float32)
+    clean = np.nan_to_num(clean_data, nan=0.0).astype(np.float32)
+    weights = np.where((clean.sum(1) > min_num_frames)[:, None], clean, masks).transpose(0, 2, 1)
+    real = 1 + max(0, wav.shape[1] - length) // hop  # fbank frames of the recording
+    need = int(starts[-1]) + size  # the last chunk runs past the recording's end: silence, as cropped
+    wav = F.pad(wav[0], (0, max(0, (need - 1) * hop + length - wav.shape[1])))
+    # one length for every stretch but the last, so that cuDNN sees one size
+    longest = (_SHARE_CHUNKS - 1) * step + size + 2 * _SHARE_MARGIN + _TRUNK
+    before = _SHARE_MEAN // 2
+    total = -(-n // _SHARE_CHUNKS)
+    if hook is not None:
+        hook("embeddings", None, total=total, completed=0)
+
+    def stretch(g: int, half: bool) -> Any:
+        at = starts[g: g + _SHARE_CHUNKS]
+        a = max(0, int(at[0]) - _SHARE_MARGIN) // _TRUNK * _TRUNK
+        b = min(need, int(at[-1]) + size + _SHARE_MARGIN)
+        aa, bb = max(0, a - before), min(need, b + before)
+        piece = wav[aa * hop: (bb - 1) * hop + length].to(device)
+        fbank = model._fbank(piece[None] * (1 << 15))  # (frames, mels)
+        good = min(bb, real) - aa  # those of the recording: the means are of them
+        sums = torch.cat([fbank.new_zeros(1, fbank.shape[1], dtype=torch.float64), fbank[:good].double().cumsum(0)])
+        lo = torch.arange(a, b, device=device) - before - aa
+        hi = (lo + _SHARE_MEAN).clamp(max=good)
+        lo = lo.clamp(min=0)
+        if aa == 0:  # a frame at the recording's ends has as many around it as any
+            hi = hi.clamp(min=min(_SHARE_MEAN, good))
+        if bb >= real:
+            lo = lo.clamp(max=max(0, good - _SHARE_MEAN))
+        lo, hi = lo.clamp(0, good), hi.clamp(0, good)
+        x = fbank[a - aa: b - aa] - ((sums[hi] - sums[lo]) / (hi - lo).clamp(min=1)[:, None]).float()
+        if b < need:  # the recording's last frames end as a chunk's do, with nothing after them
+            x = F.pad(x, (0, 0, 0, longest - x.shape[0]))
+        r = model.resnet
+        with torch.autocast("cuda", dtype=torch.float16, enabled=half):
+            y = F.relu(r.bn1(r.conv1(x.T[None, None])))
+            y = r.layer4(r.layer3(r.layer2(r.layer1(y))))[0]  # (channels, mels / 8, frames / 8)
+        first = torch.from_numpy(np.floor((at - a) / _TRUNK + 0.5).astype(np.int64)).to(device)
+        y = y[:, :, first[:, None] + torch.arange(n_trunk, device=device)].permute(2, 0, 1, 3)
+        w = torch.from_numpy(weights[g: g + _SHARE_CHUNKS]).to(device)
+        return r.seg_1(r.pool(y.float(), weights=w))
+
+    def run(half: bool) -> np.ndarray:
+        got = []
+        with torch.inference_mode():
+            for k in range(total):
+                got.append(stretch(k * _SHARE_CHUNKS, half))
+                if hook is not None:
+                    hook("embeddings", None, total=total, completed=k + 1)
+            return torch.cat(got).cpu().numpy()
+
+    out = run(half)
+    return run(False) if half and not np.isfinite(out).all() else out
+
+
 def _prepare_pyannote(cache_dir: Path) -> None:
     """Environment for pyannote.audio, set before it is imported.
 
@@ -733,6 +1082,11 @@ def _run_pyannote(
 
     if hasattr(pipeline, "_aa_half"):
         pipeline._aa_half = bool(cfg.embedding_fp16 and pipeline._aa_half_ok)
+        pipeline._aa_share = bool(cfg.embedding_shared and getattr(pipeline, "_aa_share_ok", False))
+    if hasattr(pipeline, "_aa_seg_half"):
+        pipeline._aa_seg_half = cfg.segmentation_fp16 and getattr(pipeline, "device", None) is not None and (
+            pipeline.device.type == "cuda")
+        pipeline.segmentation_batch_size = _SEGMENTATION_BATCH if pipeline._aa_seg_half else pipeline._aa_seg_batch
     result = pipeline({"waveform": waveform, "sample_rate": ctx.sample_rate}, **kwargs)
     # 4.x returns a DiarizeOutput whose .speaker_diarization keeps overlapping speech
     # (.exclusive_speaker_diarization would drop it); 3.x returns the Annotation itself.

@@ -33,6 +33,15 @@ chunk to its next route.
 text2num is optional (the ``ml`` extra): without it `available()` is False and nothing is
 converted.
 
+`large_groups` is for a model that writes most numbers as digits and some, by chance, as words
+(Parakeet: "2013" in one sentence, "deux mille treize" in the next): only what nobody writes as
+words is converted. Whole numbers of two words or more from 13 up ("trois cents", "vingt et un"),
+and of one word from 100 up that is no round hundred ("duemilatredici"); "trente", "mille",
+"duizend", "dreizehn" stay, as references write both. Not English, whose numbers are read as "eighteen
+thirty eight", which text2num makes "18 38". On ten sets of 100 utterances (FLEURS de es fr it pt nl,
+VoxPopuli de es fr it; 2026-11-24): 12 utterances better, none worse (VoxPopuli fr 12.69 to
+12.0 %); every number from 4 up: 34 better, 27 worse.
+
 Japanese (`ja_digit_spans`, no dependency): the Japanese fine-tune writes kanji numerals
 ("二十九", "千九百八十四年") where FLEURS and the base model write digits. The rules follow
 Japanese newspaper style (算用数字 for quantities, dates and times; 漢数字 in words and idioms),
@@ -94,6 +103,52 @@ looked at:
   alone before punctuation, a conjunction or the end are the verbs (ate, get on), and
   "yediler" (they ate) and "altının" (the gold's) stay words; "altı" alone after a genitive
   is the noun (underneath), "yüz" alone after "bir" or before "yüze" is a face.
+
+Korean (`ko_digit_spans`, no dependency; with `large_groups`): Qwen3-ASR writes most numbers as
+digits and some, by chance, in Hangul ("천구백육십년대" in one sentence, "1960년대" in the next;
+more of them the less it hears around one). The rules, set before the outputs of the utterances
+they were measured on were looked at:
+
+- Sino-Korean numbers of two syllables or more below 10,000 in their full form ("천구백육십" ->
+  "1960", "이백" -> "200", "이십오" -> "25"; not "이삼십", twenty to thirty), at the start of a word,
+  before a unit or counter, written together or apart ("삼십 마리", "이십명이", "이십여 명"), or before
+  에서, 부터, 내지, 이나 and another such number ("백오십에서 이백 장");
+- never before 만, 억, 조 ("이십만" stays), a lone syllable ("이 주": this week, or two weeks),
+  a native number ("열세 마리"), after 수 or 몇 ("수백 명"), in a fraction ("십오 분의 일") or
+  where it makes a word ("백일장" a contest, "이천시" a town, "천일염" a salt).
+
+Chinese (`zh_digit_spans`, no dependency; with `large_groups`): Qwen3-ASR writes six of ten numbers
+as digits and the others in characters. The rules follow GB/T 15835 (digits for dates, times,
+measures and counts; characters in words, idioms and approximate numbers):
+
+- numbers of two characters or more in their full form ("三十四" -> "34", "两千零二" -> "2002"; not
+  "三四十", thirty to forty, nor "一百二") before a counter or unit ("七十多颗" -> "70多颗", "六千人"),
+  before 到, 至 or 或 and another such number ("二十五到三十年" -> "25到30年"), or after 约, 超过, 不足,
+  达到 and the like; 万 and 亿 stay after their number ("三十三万人" -> "33万人"), and a number that
+  goes on after 万 is written out ("一万两千五百元" -> "12500元");
+- a year said digit by digit ("二零一一年" -> "2011年"), percentages ("百分之二十" -> "20%"), decimals
+  before a unit ("三点五公里" -> "3.5公里"), and a number after a Latin letter ("M十六" -> "M16");
+- a single character only in a date ("八月十五日" -> "8月15日", "十月份"), a time of day ("晚上十点"), before
+  a unit of measure or money ("五公里", not "一公里") or beside such a number ("五到十五岁" -> "5到15岁");
+- the years and dates of other calendars stay ("嘉庆八年八月", "正月十五"): 年 alone is a count only where
+  what stands beside it says so ("长达六十年", "二十年前");
+- never after 第, 几 or 数 ("几十名"), before 几 ("二十几"), in a fraction ("二十分之一") or a word ("十分",
+  "百姓", "二十四节气", "九一八事变").
+
+Swedish (`sv_digit_groups`, no dependency; with `large_groups`): text2num has none. pianissimo-sv writes
+seven of ten numbers of FLEURS's references as digits and the others as words. Numbers are one word
+there ("femtiotre"); what nobody writes so becomes digits: compounds that are no round ten or hundred
+("tjugofem" -> "25", "nittonhundrafyrtio" -> "1940"; "sjutton", "trettio", "femhundra", "tusen" stay), below
+ten thousand, and the decades and centuries named by one ("nittonhundratjugotalet" -> "1920-talet",
+"trettonhundratalet" -> "1300-talet"; "hundratal", "tusentals", hundreds and thousands of something, stay).
+
+Languages of India (as bn gu hi kn ml mr ne or pa ta te ur; module `indic_numbers`, no dependency; with
+`large_groups`): IndicConformer writes every number as words.
+
+Arabic, Armenian, Belarusian, Georgian, Kazakh, Uzbek (ar be hy ka kk uz; module `said_numbers`, no dependency; with
+`large_groups`): so do NVIDIA's FastConformer models of them.
+
+Thai (module `thai_numbers`, no dependency; with `large_groups`): so does Pathumma's transducer, of most.
 """
 
 from __future__ import annotations
@@ -102,6 +157,8 @@ import difflib
 import re
 import string
 import unicodedata
+
+from audioanalizer.text import indic_numbers, said_numbers, thai_numbers
 
 # The languages text2num 3.1 converts.
 SUPPORTED = frozenset({"en", "fr", "es", "pt", "de", "nl", "it", "da"})
@@ -138,6 +195,8 @@ _WORD_ORDINALS = frozenset({"es", "fr", "it", "pt"})
 _PLAIN = re.compile(r"[+-]?\d+(?:[.,]\d+)*")
 
 _STRIP = string.punctuation + "«»“”„‘’¿¡…"
+_STRIP_WHOLE = _STRIP.replace("+", "").replace("-", "")
+_WHOLE = re.compile(r"[0-9]+")
 
 # Scripts by the first word of a letter's Unicode name. A language listed here may hold
 # Latin letters too (English words in Georgian speech), except the Latin ones, which may
@@ -155,6 +214,7 @@ _OWN_SCRIPT = {
     "hi": "DEVANAGARI", "mr": "DEVANAGARI", "ne": "DEVANAGARI", "th": "THAI", "ko": "HANGUL",
     "bn": "BENGALI", "te": "TELUGU", "kn": "KANNADA", "ml": "MALAYALAM", "gu": "GUJARATI",
 }
+_CJK = {"zh": frozenset({"CJK"}), "yue": frozenset({"CJK"}), "ja": frozenset({"CJK", "HIRAGANA", "KATAKANA"})}
 # Letters with no script word in their names that Latin text holds.
 _LATIN_EXTRA = frozenset("ªºµ")
 
@@ -208,6 +268,36 @@ def digit_groups(tokens: list[str], lang: str, threshold: float = DEFAULT_THRESH
             return groups
         for a, b, _ in words:
             keep.update(range(a, b))
+
+
+def large_groups(tokens: list[str], lang: str) -> list[tuple[int, int, str]]:
+    """The `digit_groups` that are whole numbers of two words or more from 13 up, or of one word
+    from 100 up that is no round hundred ("deux mille treize", "duemilatredici"; not "mille" or
+    "trente"). Korean, Chinese, Thai, Swedish: those of `ko_digit_spans`, `zh_digit_spans`,
+    `thai_numbers.spans`, `sv_digit_groups`; languages of India: `indic_numbers.groups`; `said_numbers.groups`. Empty for
+    English and a language text2num does not convert."""
+    if lang == "sv":
+        return sv_digit_groups(tokens)
+    if lang == "ko":
+        return ko_digit_groups(tokens)
+    if lang == "zh":
+        return _joined_groups(tokens, zh_digit_spans)
+    if lang == "th":
+        return _joined_groups(tokens, thai_numbers.spans)
+    if lang in indic_numbers.LANGUAGES:
+        return indic_numbers.groups(tokens, lang)
+    if lang in said_numbers.LANGUAGES:
+        return said_numbers.groups(tokens, lang)
+    if lang == "en" or lang not in SUPPORTED:
+        return []
+    out = []
+    for a, b, text in digit_groups(tokens, lang):
+        whole = text.strip(_STRIP_WHOLE)
+        if _WHOLE.fullmatch(whole):
+            value = int(whole)
+            if value >= 13 if b - a > 1 else value > 100 and value % 100:
+                out.append((a, b, text))
+    return out
 
 
 def _groups_between(tokens: list[str], keep: set[int], lang: str, threshold: float
@@ -308,14 +398,22 @@ def _diffed(run: list[str], out: list[str]) -> list[tuple[int, int, str]]:
     return groups
 
 
-def to_digits(text: str, lang: str, threshold: float = DEFAULT_THRESHOLD) -> str:
+def to_digits(text: str, lang: str, threshold: float = DEFAULT_THRESHOLD,
+              large: bool = False) -> str:
     """`text` with its spelled numbers as digits (`digit_groups` over its whitespace tokens,
-    joined by single spaces; Japanese: `ja_digit_spans`, spacing kept); `text` itself when
+    joined by single spaces; Japanese: `ja_digit_spans`, spacing kept; `large`: `large_groups`,
+    Korean `ko_digit_spans`, Chinese `zh_digit_spans`, Thai `thai_numbers.spans`); `text` itself when
     nothing changes."""
-    if lang == "ja":
+    if lang == "ja" and not large:
         return replace_spans(text, ja_digit_spans(text))
+    if lang == "ko" and large:
+        return replace_spans(text, ko_digit_spans(text))
+    if lang == "zh" and large:
+        return replace_spans(text, zh_digit_spans(text))
+    if lang == "th" and large:
+        return replace_spans(text, thai_numbers.spans(text))
     tokens = text.split()
-    groups = digit_groups(tokens, lang, threshold)
+    groups = large_groups(tokens, lang) if large else digit_groups(tokens, lang, threshold)
     if not groups:
         return text
     out: list[str] = []
@@ -433,8 +531,12 @@ def ja_digit_groups(tokens: list[str]) -> list[tuple[int, int, str]]:
     """`ja_digit_spans` over the joined `tokens` (Whisper's Japanese words, a character or a
     few each), as `digit_groups` gives them: ``(i, j, text)``, the tokens a number touches
     read as one token, its other characters kept ("二十", "九日" -> "29日")."""
+    return _joined_groups(tokens, ja_digit_spans)
+
+
+def _joined_groups(tokens: list[str], digit_spans) -> list[tuple[int, int, str]]:
     joined = "".join(tokens)
-    spans = ja_digit_spans(joined)
+    spans = digit_spans(joined)
     if not spans:
         return []
     starts, pos = [], 0
@@ -455,6 +557,323 @@ def ja_digit_groups(tokens: list[str]) -> list[tuple[int, int, str]]:
         lo, hi = starts[i], ends[j - 1]
         inner = [(a - lo, b - lo, d) for a, b, d in spans if lo <= a and b <= hi]
         out.append((i, j, replace_spans(joined[lo:hi], inner)))
+    return out
+
+
+_KO_DIGIT = {"일": 1, "이": 2, "삼": 3, "사": 4, "오": 5, "육": 6, "칠": 7, "팔": 8, "구": 9}
+_KO_SMALL = {"십": 10, "백": 100, "천": 1000}
+_KO_RUN = re.compile("(?<![가-힣0-9A-Za-z])[일이삼사오육칠팔구십백천]{2,}")
+# Units and counters, the longer ones first
+_KO_COUNTER = "|".join(sorted((
+    "년대", "년간", "년도", "년생", "년", "개월", "월", "일간", "일", "시간", "시", "분간", "분", "초간", "초",
+    "주년", "주간", "주", "세기", "세대", "세", "살", "대", "명", "인", "개국", "개", "장", "마리", "번째", "번",
+    "회", "차례", "권", "퍼센트", "프로", "제곱킬로미터", "제곱미터", "킬로미터", "센티미터", "밀리미터", "미터",
+    "킬로그램", "밀리그램", "그램", "킬로", "톤", "리터", "원", "달러", "유로", "파운드", "엔", "위안", "층", "위",
+    "가지", "곳", "종", "배", "점", "도", "쪽", "페이지", "조각", "통", "병", "잔", "척", "채", "석", "표", "건", "골",
+    "호선", "호", "동", "노트", "마일", "피트", "인치", "헥타르", "에이커", "평", "경기", "종류", "여개", "여명",
+), key=len, reverse=True))
+# What may follow a counter in its word: particles and the like
+_KO_AFTER = (
+    "(?![가-힣])|이|가|은|는|을|를|에|의|도|로|만|과|와|씩|쯤|간|째|들|마다|보다|부터|까지|으로|나|이상|이하|"
+    "미만|정도|동안|뿐|라|란|며|고|인|였|입|전|후|내|당|짜리|가량|남짓|차|중|대|짝|분|용"
+)
+_KO_COUNTED = re.compile(f"여? ?(?:{_KO_COUNTER})(?:{_KO_AFTER})")
+_KO_RANGE = re.compile("(?:에서|부터|내지|이나) ")
+# Attached, a number of two syllables without 십 and what follows it can be a word ("백일장",
+# "이천시", "구천동"): only these make it a number
+_KO_SURE = re.compile(f"여?(?:년대|년간|년|명|개월|개|원|달러|유로|퍼센트|킬로|미터|마리|그램|톤|세기)(?:{_KO_AFTER})")
+_KO_FRACTION = re.compile(" ?분의")
+_KO_TOP = {"월": 12, "시": 24, "세기": 30}
+
+
+def _ko_value(run: str) -> int | None:
+    """The value of a Sino-Korean number below 10,000 in its full form ("천구백육십" -> 1960); None
+    when it is none, or has no 십, 백 or 천."""
+    total, cur, last = 0, None, 10**4
+    for c in run:
+        if c in _KO_DIGIT:
+            if cur is not None:
+                return None  # "이삼십"
+            cur = _KO_DIGIT[c]
+        else:
+            u = _KO_SMALL[c]
+            if u >= last or cur == 1 and u != 1000:  # units must fall; "일백" is not how one counts
+                return None
+            total += (1 if cur is None else cur) * u
+            cur, last = None, u
+    return total + (cur or 0) if total else None
+
+
+def ko_digit_spans(text: str) -> list[tuple[int, int, str]]:
+    """The numbers of Korean `text` written in Hangul to write as digits, as ``(start, end,
+    digits)`` character spans (sorted, not overlapping); the rules are in the module docstring."""
+    found: list[tuple[int, int, str]] = []
+    maybe: list[tuple[int, int, str]] = []  # a range's first number, if the second one is found
+    for m in _KO_RUN.finditer(text):
+        a, run = m.start(), m.group()
+        for n in range(len(run), 1, -1):
+            value, b = _ko_value(run[:n]), a + n
+            if value is None or _KO_FRACTION.match(text, b):
+                continue
+            counted = _KO_COUNTED.match(text, b)
+            if counted and n == 2 and run[1] != "십" and text[b] != " " and run[0] != "십":
+                counted = _KO_SURE.match(text, b)
+            if counted:
+                unit = re.match(f"여? ?({_KO_COUNTER})", text[b:]).group(1)
+                if value <= _KO_TOP.get(unit, value):
+                    found.append((a, b, str(value)))
+                    break
+            elif n == len(run) and _KO_RANGE.match(text, b):
+                maybe.append((a, b, str(value)))
+                break
+    starts = {a for a, _, _ in found}
+    for a, b, digits in reversed(maybe):
+        if _KO_RANGE.match(text, b).end() in starts:
+            found.append((a, b, digits))
+            starts.add(a)
+    return sorted(found)
+
+
+def ko_digit_groups(tokens: list[str]) -> list[tuple[int, int, str]]:
+    """`ko_digit_spans` over `tokens` (words without whitespace), as `digit_groups` gives them."""
+    spans = ko_digit_spans(" ".join(tokens))
+    out, at, k = [], 0, 0
+    for i, t in enumerate(tokens):
+        inner = []
+        while k < len(spans) and spans[k][0] < at + len(t):
+            inner.append((spans[k][0] - at, spans[k][1] - at, spans[k][2]))
+            k += 1
+        if inner:
+            out.append((i, i + 1, replace_spans(t, inner)))
+        at += len(t) + 1
+    return out
+
+
+_ZH_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "兩": 2, "三": 3, "四": 4, "五": 5, "六": 6,
+             "七": 7, "八": 8, "九": 9}
+_ZH_SMALL = {"十": 10, "百": 100, "千": 1000}
+_ZH_RUN = re.compile("[零〇一二两兩三四五六七八九十百千万亿萬億]+")
+_ZH_FRACTION = re.compile("[点點]([零〇一二三四五六七八九]+)(万亿|[万亿萬億]|)(?![十百千])")
+_ZH_YEAR = re.compile("(?:一[八九]|二[零〇])[零〇一二三四五六七八九]{2}")
+_ZH_PARTS = re.compile("([^万亿萬億]+)(万亿|萬億|[万亿萬億])?([^万亿萬億]*)")
+# Units of measure and money; counters
+_ZH_MEASURE = (
+    "平方公里", "平方千米", "平方米", "平方英里", "平方英尺", "立方米", "公里", "千米", "厘米", "毫米", "纳米", "微米", "米",
+    "英里", "英尺", "英寸", "海里", "公顷", "英亩", "公斤", "千克", "毫克", "微克", "克", "吨", "噸", "磅", "盎司", "毫升",
+    "升", "加仑", "摄氏度", "华氏度", "千瓦", "兆瓦", "瓦", "伏", "兆赫", "赫兹", "美元", "欧元", "英镑", "日元", "韩元",
+    "人民币", "港元", "加元", "澳元", "卢比", "法郎", "元",
+)
+_ZH_COUNTER = (
+    "年代", "年间", "周年", "週年", "个月", "個月", "月", "天", "日", "号", "號", "星期", "周", "週", "小时", "小時",
+    "分钟", "分鐘", "秒钟", "秒", "世纪", "世紀", "岁", "歲", "个", "個", "名", "人", "位", "次", "场", "場", "项", "項",
+    "所", "座", "架", "辆", "輛", "艘", "枚", "颗", "顆", "起", "件", "条", "條", "只", "隻", "头", "頭", "匹", "张", "張",
+    "份", "本", "部", "篇", "首", "册", "页", "頁", "层", "層", "楼", "樓", "级", "級", "度", "倍", "分", "块", "塊", "里",
+    "国家", "國家", "州", "省", "种", "種", "类", "類", "对", "對", "双", "雙", "套", "支", "队", "隊", "班", "户", "戶",
+    "间", "間", "票", "席", "股", "桶", "箱", "袋", "瓶", "杯", "片", "局", "轮", "輪", "盘", "台", "臺", "站", "版", "期",
+    "强", "点", "點", "家", "道", "处", "處", "款", "集", "组", "組", "节课",
+)
+
+
+def _zh_any(units) -> str:
+    return "|".join(sorted(set(units), key=len, reverse=True))
+
+
+_ZH_COUNTED = re.compile(f"[多余餘来來]?(?!分之|分音|月|日)(?:{_zh_any(_ZH_MEASURE + _ZH_COUNTER)})")
+_ZH_MEASURED = re.compile(f"多?(?:{_zh_any(_ZH_MEASURE)})(?<!元)|多?元(?=[，。、；：！？和到至或的每纸硬钱以左一]|$)")
+# Where 年 counts years: after these, or before those
+_ZH_YEARS = re.compile("(?:多|余|餘)年|年(?:来|來|前|后|後|内|內|以[来來上下内內前后後外]|之|左右|时间|時間|历史|歷史|徒刑|有期)")
+_ZH_YEARS_AFTER = ("过", "過", "了", "用", "有", "花", "共", "满", "滿", "逾", "每", "前", "过去", "未来", "最近", "整", "隔", "历时",
+                   "持续", "长达", "長達", "到", "至", "或", "这", "這", "那")
+_ZH_DIGITWISE = re.compile("名|号|號|路|次|航班|国道")  # what digits said one by one stand before
+_ZH_JOINS = "到至或"
+_ZH_ABOUT = ("约", "約", "近", "超过", "超過", "不足", "达", "達", "达到", "達到", "至少", "至多", "最多", "约有", "共有",
+             "低于", "高于", "多于", "少于", "等于", "除以", "乘以", "乘", "加上", "减去")
+_ZH_HOURS = ("凌晨", "清晨", "早上", "早晨", "上午", "中午", "下午", "傍晚", "晚上", "夜里", "深夜", "半夜", "时间", "時間",
+             "夏令时")
+_ZH_HOUR_END = re.compile("[点點](?:半|整|钟|鐘|左右|[零〇一二三四五六七八九十]+分(?!之))")
+_ZH_OTHER_CALENDAR = re.compile("(?:年|[历曆子丑寅卯辰巳午未申酉戌亥闰閏])$")
+_ZH_MONTH_PART = re.compile("份|底|末|[上中下]旬|初(?![一二三四五六七八九十])")
+_ZH_NO_NUMBER_AFTER = ("第", "几", "幾", "数", "數", "分之", "星期", "周", "週", "礼拜", "初", "正月", "腊月")
+_ZH_NO_NUMBER_BEFORE = ("几", "幾", "分之", "又")
+
+
+def _zh_small(run: str) -> int | None:
+    """The value of a Chinese number below 10,000 in its full form ("三十四", "两千零二"; also one
+    digit); None when it is none ("三四十", "一百二")."""
+    total, cur, last, zero = 0, None, 10**4, False
+    for c in run:
+        if c in "零〇":
+            if cur is not None or zero or not total:
+                return None
+            zero = True
+        elif c in _ZH_DIGIT:
+            if cur is not None:
+                return None
+            cur = _ZH_DIGIT[c]
+        else:
+            u = _ZH_SMALL[c]
+            if u >= last or cur is None and (u != 10 or total):  # "百", "一百十"
+                return None
+            total += (1 if cur is None else cur) * u
+            cur, last, zero = None, u, False
+    if cur is None:
+        return None if zero else total
+    return None if total and last != 10 and not zero else total + cur  # "一百二": 120
+
+
+def _zh_number(run: str) -> str | None:
+    """The digits of a number of Chinese numerals, its 万 or 亿 kept where nothing follows it; None
+    for what is no full form of one."""
+    m = _ZH_PARTS.fullmatch(run)
+    value = _zh_small(m[1]) if m else None
+    if not value:
+        return None
+    big, rest = m[2] or "", m[3]
+    if not rest:
+        return f"{value}{big}"
+    low = _zh_small(rest.lstrip("零〇"))
+    if big not in ("万", "萬") or low is None or rest[0] not in "零〇" and low < 1000:
+        return None
+    return str(value * 10000 + low)
+
+
+def _zh_said(run: str) -> str | None:
+    """Digits said one by one ("二零一一" -> "2011")."""
+    if any(c not in _ZH_DIGIT or c in "两兩" for c in run):
+        return None
+    return "".join(str(_ZH_DIGIT[c]) for c in run)
+
+
+def _zh_decimal(text: str, m: re.Match) -> tuple[int, str] | None:
+    """(end, digits) of the decimal number whose whole part is `m`."""
+    part = _ZH_FRACTION.match(text, m.end())
+    whole = "0" if m.group() in "零〇" else _zh_number(m.group())
+    if not part or not whole or not whole.isdigit():
+        return None
+    return part.end(), f"{whole}.{_zh_said(part[1])}{part[2]}"
+
+
+def _zh_date(text: str, month: re.Match, dated: bool) -> list[tuple[int, int, str]]:
+    """The month `month`, before 月, and the day after it, where they are a date's (`dated`: after
+    a year in digits)."""
+    a, b = month.span()
+    digits = _zh_number(month.group()) or ""
+    if not digits.isdigit() or int(digits) > 12 or not dated and _ZH_OTHER_CALENDAR.search(text, 0, a):
+        return []
+    day = _ZH_RUN.match(text, b + 1)
+    of = day and text[day.end(): day.end() + 1] in ("日", "号", "號") and _zh_number(day.group()) or ""
+    if of.isdigit() and int(of) <= 31:
+        return [(a, b, digits), (day.start(), day.end(), of)]
+    if dated or _ZH_MONTH_PART.match(text, b + 1):
+        return [(a, b, digits)]
+    return []
+
+
+def zh_digit_spans(text: str) -> list[tuple[int, int, str]]:
+    """The numbers of Chinese `text` written in characters to write as digits, as ``(start, end,
+    digits)`` character spans (sorted, not overlapping); the rules are in the module docstring."""
+    found: list[tuple[int, int, str]] = []
+    maybe: list[tuple[int, int, str]] = []  # a range's first number, if the second one is found
+    done = 0
+    for m in _ZH_RUN.finditer(text):
+        a, b, run = m.start(), m.end(), m.group()
+        before, after = text[:a], text[b:]
+        if a < done or before[-1:] in ("点", "點") and _ZH_RUN.fullmatch(before[-2:-1]) and done != a - 1:
+            continue  # minutes or decimals of a number that stays
+        if run == "百" and after.startswith("分之"):  # a percentage
+            n = _ZH_RUN.match(text, b + 2)
+            if n and (decimal := _zh_decimal(text, n)):
+                found.append((a, decimal[0], decimal[1] + "%"))
+            elif n and n.group() not in ("百", "一百") and (digits := _zh_number(n.group())):
+                found.append((a, n.end(), digits + "%"))
+            done = found[-1][1] if found else b
+            continue
+        if before.endswith(_ZH_NO_NUMBER_AFTER) or after.startswith(_ZH_NO_NUMBER_BEFORE):
+            continue
+        decimal = _zh_decimal(text, m)
+        if decimal and _ZH_COUNTED.match(text, decimal[0]) and text[decimal[0]] not in "分点點":
+            found.append((a, *decimal))
+            done = decimal[0]
+            continue
+        said = _zh_said(run) if len(run) > 2 else None
+        if said:
+            counts = run in "一二三四五六七八九"
+            if _ZH_YEAR.fullmatch(run) or len(run) == 4 and after.startswith("年") or (
+                    _ZH_DIGITWISE.match(after) and not counts):
+                found.append((a, b, said))
+                done = b
+            continue
+        digits = _zh_number(run)
+        if digits is None:
+            continue
+        if after.startswith("月"):
+            found += _zh_date(text, m, before.endswith("年") and (
+                done == a - 1 or before[-2:-1].isdecimal() or before[-2:-1] in "今去明当當同本"))
+            done = found[-1][1] if found else b
+            continue
+        hour = after.startswith(("点", "點")) and digits.isdigit() and int(digits) <= 24
+        minutes = before.endswith(("点", "點")) and after.startswith("分")
+        if (before[-1:].isascii() and before[-1:].isalpha()
+                or run != "一" and _ZH_MEASURED.match(text, b)
+                or hour and (before.endswith(_ZH_HOURS) or _ZH_HOUR_END.match(after))
+                or minutes
+                or len(run) > 1 and (
+                    _ZH_COUNTED.match(text, b) or before.endswith(_ZH_ABOUT) or _ZH_YEARS.match(text, b)
+                    or after.startswith("年") and (
+                        before.endswith(_ZH_YEARS_AFTER) or digits.isdigit() and int(digits) >= 1000))):
+            found.append((a, b, digits))
+            done = b
+        else:
+            maybe.append((a, b, digits))
+    starts = {a for a, _, _ in found}
+    for a, b, digits in reversed(maybe):
+        if b + 1 in starts and text[b] in _ZH_JOINS:
+            found.append((a, b, digits))
+            starts.add(a)
+    return sorted(found)
+
+
+_SV_UNIT = {"en": 1, "ett": 1, "et": 1, "två": 2, "tre": 3, "fyra": 4, "fem": 5, "sex": 6, "sju": 7, "åtta": 8,
+            "nio": 9}  # "ettusen": three t are two
+_SV_TEEN = {"tio": 10, "elva": 11, "tolv": 12, "tretton": 13, "fjorton": 14, "femton": 15, "sexton": 16,
+            "sjutton": 17, "arton": 18, "nitton": 19}
+_SV_TEN = {"tjugo": 20, "trettio": 30, "fyrtio": 40, "femtio": 50, "sextio": 60, "sjuttio": 70, "åttio": 80,
+           "nittio": 90}
+_SV_BELOW_100 = {**_SV_UNIT, **_SV_TEEN, **_SV_TEN, **{
+    ten + unit: a + b for ten, a in _SV_TEN.items() for unit, b in _SV_UNIT.items()}}
+_SV_AGE = re.compile("(.+hundra.*|(?:et|ett|två)tusen)(talets?)")  # a decade or century named by a number
+
+
+def _sv_part(word: str, unit: str, size: int, below, most: int) -> int | None:
+    """The number `word`: so many `unit`s of `size` (at most `most`) and a number less than one, both by
+    `below`; None when it is none."""
+    many, has, rest = word.partition(unit)
+    if not has:
+        return below(word)
+    a = below(many) if many else 1
+    b = below(rest.removeprefix("och")) if rest else 0
+    return a * size + b if a is not None and a <= most and b is not None and b < size else None
+
+
+def _sv_number(word: str) -> int | None:
+    """The cardinal a Swedish word is, below a million ("nittonhundrafyrtio": 1940); None for none."""
+    return _sv_part(word, "tusen", 1000, lambda w: _sv_part(w, "hundra", 100, _SV_BELOW_100.get, 20), 999)
+
+
+def sv_digit_groups(tokens: list[str]) -> list[tuple[int, int, str]]:
+    """The Swedish numbers among `tokens` nobody writes as words, as `digit_groups` gives them; the rules
+    are in the module docstring."""
+    out = []
+    for i, token in enumerate(tokens):
+        core = token.strip(_STRIP)
+        word = core.lower()
+        age = _SV_AGE.fullmatch(word)
+        value = _sv_number(age[1] if age else word)
+        if value is None or not (200 <= value <= 2000 and value % 10 == 0 if age else 20 < value < 10_000 and (
+                value % 10 != 0 if value < 100 else value % 100 != 0)):
+            continue
+        at = token.index(core)
+        out.append((i, i + 1, token[:at] + (f"{value}-{age[2]}" if age else str(value)) + token[at + len(core):]))
     return out
 
 
@@ -786,6 +1205,21 @@ def replace_spans(text: str, spans: list[tuple[int, int, str]]) -> str:
 
 def _script(ch: str) -> str:
     return unicodedata.name(ch, "").split(" ")[0]
+
+
+def in_script(text: str, lang: str | None) -> bool | None:
+    """Whether at least half of `text`'s letters are in a script `lang` is written in; None without
+    letters, or for a language whose scripts are not listed (_LATIN_LANGUAGES, _OWN_SCRIPT, _CJK)."""
+    if lang in _LATIN_LANGUAGES:
+        own = frozenset({"LATIN"})
+    elif lang in _OWN_SCRIPT:
+        own = frozenset({_OWN_SCRIPT[lang]})
+    else:
+        own = _CJK.get(lang or "", frozenset())
+    letters = [_script(ch) for ch in text if unicodedata.category(ch).startswith("L")]
+    if not own or not letters:
+        return None
+    return 2 * sum(x in own for x in letters) >= len(letters)
 
 
 def foreign_letters(text: str, lang: str | None) -> str:

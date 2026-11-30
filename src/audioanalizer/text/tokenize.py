@@ -428,6 +428,21 @@ def sentence_ends(surfaces: list[str], *, lang: str | None = None) -> list[bool]
     return out
 
 
+# Marks that close a clause without ending the sentence (comma, semicolon, colon and their
+# CJK, Arabic, Ethiopic and Myanmar forms).
+_CLAUSE_MARKS = frozenset(",;:、，；：،؛፣፤၊")
+
+
+def break_levels(surfaces: list[str], *, lang: str | None = None) -> list[int]:
+    """For token surfaces in order (as `sentence_ends` takes them), how strong a break follows
+    each token: 2 when a sentence ends after it (`sentence_ends`), 1 when a clause does (a
+    comma, semicolon or colon of any script at its end, closing quotes / brackets ignored),
+    else 0."""
+    ends = sentence_ends(surfaces, lang=lang)
+    return [2 if end else int(_strip_end(surface)[-1:] in _CLAUSE_MARKS)
+            for end, surface in zip(ends, surfaces, strict=True)]
+
+
 def _add_sentence(out: list[str], piece: str) -> None:
     s = piece.strip()
     if s and any(ch.isalnum() for ch in s):

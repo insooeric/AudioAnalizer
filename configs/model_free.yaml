@@ -16,3 +16,6 @@ text:
 audio_events:
   backend: none
   laughter_backend: none
+emotion:
+  voice_backend: none
+  text_backend: none

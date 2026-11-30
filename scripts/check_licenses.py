@@ -102,22 +102,48 @@ DENY_CONTENT = {
 
 # Hugging Face repo -> license of the weights (as on the model card)
 MODELS = {
+    "moondream/parakeet-ultra": "CC-BY-4.0",  # attribution: NOTICE.md
     "ibm-granite/granite-speech-5.0-2b": "Apache-2.0",
+    "ibm-granite/granite-speech-5.0-470m-turboctc": "Apache-2.0",
+    "nvidia/canary-1b-v2": "CC-BY-4.0",  # attribution: NOTICE.md
+    "nvidia/stt_ar_fastconformer_hybrid_large_pc_v1.0": "CC-BY-4.0",  # attribution: NOTICE.md
+    "nvidia/stt_be_fastconformer_hybrid_large_pc": "CC-BY-4.0",  # attribution: NOTICE.md
+    "nvidia/stt_hy_fastconformer_hybrid_large_pc": "CC-BY-4.0",  # attribution: NOTICE.md
+    "nvidia/stt_ka_fastconformer_hybrid_large_pc": "CC-BY-4.0",  # attribution: NOTICE.md
+    "nvidia/stt_kk_ru_fastconformer_hybrid_large": "CC-BY-4.0",  # attribution: NOTICE.md
+    "nvidia/stt_uz_fastconformer_hybrid_large_pc": "CC-BY-4.0",  # attribution: NOTICE.md
+    "third-intelligence/Haas-ja-v1.0": "Apache-2.0",
+    "nectec/Pathumma-parakeet-rnnt-th-0.6b": "CC-BY-4.0",  # attribution: NOTICE.md
+    "Reson8/Rumble-2-Flash": "Apache-2.0",
+    "hf-audio/omniasr-ctc-1b-v2": "Apache-2.0",  # attribution: NOTICE.md
+    "Horizon-Labs/punctuation-restoration-base": "Apache-2.0",  # attribution: NOTICE.md
     "Qwen/Qwen3-ASR-1.7B-hf": "Apache-2.0",
     "Qwen/Qwen3-ForcedAligner-0.6B-hf": "Apache-2.0",
+    "KlangAI/pianissimo-da": "CC-BY-4.0",  # attribution: NOTICE.md
+    "KlangAI/pianissimo-sv": "CC-BY-4.0",  # attribution: NOTICE.md
+    "ahdrage/norwegian-parakeet": "CC-BY-4.0",  # attribution: NOTICE.md
+    "turkish-sa-asr/bitig-large-v1.0": "Apache-2.0",
+    "ivrit-ai/whisper-large-v3": "Apache-2.0",
     "openai/whisper-large-v3": "Apache-2.0",
+    "openai/whisper-large-v3-turbo": "MIT",
     "pyannote/speaker-diarization-community-1": "CC-BY-4.0",  # attribution: NOTICE.md
+    "BUT-FIT/Pandemonium": "CC-BY-4.0",  # attribution: NOTICE.md
+    "nvidia/parakeet-tdt-0.6b-v3": "CC-BY-4.0",  # Pandemonium's pieces; attribution: NOTICE.md
     "BUT-FIT/DiCoW_v3_3": "CC-BY-4.0",  # attribution: NOTICE.md
     "speechbrain/lang-id-voxlingua107-ecapa": "Apache-2.0",
     "Jzuluaga/accent-id-commonaccent_ecapa": "MIT",
     "convaiinnovations/laya-multilingual": "Apache-2.0",
     "MIT/ast-finetuned-audioset-10-10-0.4593": "BSD-3-Clause",  # attribution: NOTICE.md
+    "Aniemore/wav2vec2-xlsr-53-emotion-v1-crosslingual": "Apache-2.0",  # attribution: NOTICE.md
+    "Horizon-Labs/multilingual-emotions-base": "Apache-2.0",  # attribution: NOTICE.md
+    "facebook/w2v-bert-2.0": "MIT",  # emo-voice-v1/v2's second encoder (local folders); attribution: NOTICE.md
 }
 MODEL_ALLOWED = ALLOWED | {"CC-BY-4.0"}  # attribution only, recorded in NOTICE.md
 # Files fetched from a pinned URL (download_models.py) -> license of the source, read by hand
 # (no model card to compare against)
 PINNED_FILES = {
     "jrgillick/laughter-detection resnet_with_augmentation": "MIT",  # attribution: NOTICE.md
+    "AI4Bharat/IndicConformerASR indicconformer_stt_multi_hybrid_rnnt_600m": "MIT",  # attribution: NOTICE.md
     "PyThaiNLP words_th.txt": "CC0-1.0",
 }
 

@@ -165,6 +165,11 @@ class AudioEventsStage:
         ctx.audio_events = detect(ctx, cfg, tagger, names, columns, extra)
         _count_in_turns(ctx, ctx.audio_events, names)
 
+    def release_late(self) -> None:
+        """Let go of the loaded models (runner._make_room); the next file loads them again."""
+        self._tagger = self._key = None
+        self._laughter = self._laughter_device = None
+
     def _load(self, ctx: Context, cfg: AudioEventsConfig) -> AstTagger:
         key = (cfg.model, ctx.device)
         if self._tagger is None or self._key != key:

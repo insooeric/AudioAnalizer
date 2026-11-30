@@ -1,6 +1,6 @@
 """The one CUDA graph memory pool per device that every graph the pipeline captures goes into: the
-decoding steps of stt_models (Whisper, Granite, Qwen3-ASR) and, from 2026-11-20, the language-ID heads
-of ecapa.FrameGraphs. Moved here from stt_models (2026-11-20) so that ecapa needs no pipeline stage.
+decoding steps of stt_models (Whisper, Granite, Qwen3-ASR) and Parakeet's loop (2026-11-23). Language
+ID's graphs were here too (2026-11-20 to 2026-11-24, ecapa.py).
 
 The rule for a graph in this pool: it never runs at the same time as another one, and it keeps nothing
 in the pool between replays (its inputs and outputs are buffers made before its capture), so any graph
@@ -9,6 +9,18 @@ may reuse what another one left there."""
 from __future__ import annotations
 
 _POOLS: dict = {}  # CUDA device index -> (pool handle, keeper graph, its tensor)
+_SIDES: dict = {}  # CUDA device index -> the stream ``side_stream`` gives
+
+
+def side_stream(torch, device):
+    """The stream on `device` that a decoding step is warmed up on before its capture, one for all of them
+    (2026-11-24). With a new stream for every capture, cuBLAS kept a workspace of 8 MB for each (on 23 streams
+    187 MB, drafts-many2), and the allocator the blocks a warm-up had freed, which serve only their own stream."""
+    dev = torch.device(device)
+    index = torch.cuda.current_device() if dev.index is None else dev.index
+    if index not in _SIDES:
+        _SIDES[index] = torch.cuda.Stream(device=torch.device("cuda", index))
+    return _SIDES[index]
 
 
 def graph_pool(torch, device):
@@ -21,8 +33,8 @@ def graph_pool(torch, device):
     torch never releases it. The graphs never run at once and keep nothing in the pool between
     replays (their outputs go to buffers made before the capture), so sharing is safe.
 
-    The keeper's capture is thread-local (2026-11-20): language ID's graphs can make the pool
-    while the diarization prefetch loads pyannote on another thread, whose CUDA calls a global
+    The keeper's capture is thread-local (2026-11-20): one thread can make the pool while
+    another calls CUDA (the diarization prefetch, the first-pass model's load), which a global
     capture would refuse."""
     dev = torch.device(device)
     if dev.index is None:  # "cuda" and "cuda:0" are one device, so one pool

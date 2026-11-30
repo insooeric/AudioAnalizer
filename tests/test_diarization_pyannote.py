@@ -236,6 +236,7 @@ def test_missing_package_falls_back_to_simple(monkeypatch):
     monkeypatch.setitem(sys.modules, "pyannote.audio", None)  # import raises ImportError
     _guard_env(monkeypatch)
     ctx = _ctx(with_speech=True)
+    ctx.config.diarization.own_code = False  # audioanalizer.community needs no package
     Diarization()(ctx)
     assert "BACKEND_FALLBACK" in _codes(ctx)
     assert ctx.pipeline_info.diarization.name == "simple-mfcc-agglomerative"
@@ -444,10 +445,42 @@ def test_a_prefetched_load_holds_the_front_lock_until_it_ends(monkeypatch):
         _install(monkeypatch, api="4", **failure)
         stage = Diarization()
         assert not FRONT_LOADS.locked()
-        stage.prefetch(ctx := _ctx())
+        ctx = _ctx()
+        ctx.config.diarization.own_code = False  # (the package's load holds it)
+        stage.prefetch(ctx)
         stage(ctx)
         assert not FRONT_LOADS.locked()  # let go when the load ended, or failed
     assert held == [True]  # held while the (first, successful) load ran
+
+
+def test_a_load_by_our_own_code_does_not_hold_the_front_lock(monkeypatch):
+    from audioanalizer import community
+    from audioanalizer.pipeline.base import FRONT_LOADS
+
+    held: list[bool] = []
+    real_to = FakePipeline.to
+
+    def to(self, device):
+        held.append(FRONT_LOADS.locked())
+        return real_to(self, device)
+
+    monkeypatch.setattr(FakePipeline, "to", to)
+    _install(monkeypatch, api="4")
+    monkeypatch.setattr(community, "expected", lambda config, cfg: True)
+    monkeypatch.setattr(community, "load", lambda config, cfg: None)  # the package's after all
+    ctx = _ctx()
+    ctx.config.diarization.own_code = True
+    stage = Diarization()
+    stage.prefetch(ctx)
+    stage(ctx)
+    assert held == [False]
+    assert not FRONT_LOADS.locked()
+    # off, or a model it was not written for: the package is imported, under the lock
+    monkeypatch.setattr(community, "expected", lambda config, cfg: False)
+    stage = Diarization()
+    stage.prefetch(ctx)
+    stage(ctx)
+    assert held == [False, True]
 
 
 def test_no_front_lock_without_a_prefetch(monkeypatch):
@@ -575,9 +608,11 @@ def test_an_early_run_that_fails_on_the_gpu_is_run_again_by_the_stage(monkeypatc
 @pytest.mark.parametrize("change", [
     lambda ctx: setattr(ctx.config.diarization, "max_speakers", 3),
     lambda ctx: setattr(ctx.config.diarization, "embedding_fp16", False),
+    lambda ctx: setattr(ctx.config.diarization, "embedding_shared", False),
+    lambda ctx: setattr(ctx.config.diarization, "segmentation_fp16", False),
     lambda ctx: setattr(ctx, "audio", ctx.audio.copy()),
     lambda ctx: setattr(ctx, "sample_rate", 8000),
-], ids=["speakers", "fp16", "audio", "rate"])
+], ids=["speakers", "fp16", "shared", "segmentation", "audio", "rate"])
 def test_an_early_run_on_other_inputs_is_not_taken(monkeypatch, change):
     names = _threads_of_calls(monkeypatch)
     _, calls = _early(monkeypatch, change=change)
@@ -762,9 +797,10 @@ def test_lightning_s_restricted_classmethod_decides_as_before_under_stack0(monke
 
 
 @pytest.mark.parametrize("fp16", [False, True])
-def test_the_fp16_switch_is_set_from_the_config_for_each_call(fp16):
-    """_run_pyannote sets the pipeline's _aa_half from diarization.embedding_fp16 (and whether the
-    installed per-chunk embeddings can run the trunk in fp16) before each call."""
+def test_the_embedding_switches_are_set_from_the_config_for_each_call(fp16):
+    """_run_pyannote sets the pipeline's _aa_half from diarization.embedding_fp16 and its _aa_share from
+    diarization.embedding_shared (and whether the installed per-chunk embeddings can do either)
+    before each call."""
     pytest.importorskip("torch")
     from audioanalizer.pipeline.stages.diarization import _run_pyannote
 
@@ -772,17 +808,45 @@ def test_the_fp16_switch_is_set_from_the_config_for_each_call(fp16):
 
     class Recording(FakePipeline):
         def __call__(self, file, **kwargs):
-            seen.append(self._aa_half)
+            seen.append((self._aa_half, self._aa_share))
             return super().__call__(file, **kwargs)
 
     for ok in (True, False):
         pipe = Recording(FakeDiarizeOutput(OVERLAPPING), [])
         pipe._aa_half, pipe._aa_half_ok = (not fp16), ok
+        pipe._aa_share, pipe._aa_share_ok = fp16, ok
         cfg = Config()
-        cfg.diarization.embedding_fp16 = fp16
+        cfg.diarization.embedding_fp16, cfg.diarization.embedding_shared = fp16, not fp16
         segments, _ = _run_pyannote(pipe, _ctx(cfg), cfg.diarization)
         assert [s.speaker_id for s in segments] == ["spk_b", "spk_a", "spk_b"]
-    assert seen == [fp16, False]
+    assert seen == [(fp16, not fp16), (False, False)]
     plain = FakePipeline(FakeDiarizeOutput(OVERLAPPING), [])  # no per-chunk embeddings: nothing set
     _run_pyannote(plain, _ctx(), Config().diarization)
     assert not hasattr(plain, "_aa_half")
+
+
+@pytest.mark.parametrize("device", ["cuda", "cpu"])
+def test_the_segmentation_s_fp16_and_batch_are_set_from_the_config_for_each_call(device):
+    """_run_pyannote sets the pipeline's _aa_seg_half from diarization.segmentation_fp16 (on CUDA only), and the
+    batch that goes with it."""
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from audioanalizer.pipeline.stages.diarization import _SEGMENTATION_BATCH, _run_pyannote
+
+    seen = []
+
+    class Recording(FakePipeline):
+        def __call__(self, file, **kwargs):
+            seen.append((self._aa_seg_half, self.segmentation_batch_size))
+            return super().__call__(file, **kwargs)
+
+    pipe = Recording(FakeDiarizeOutput(OVERLAPPING), [])
+    pipe.device = SimpleNamespace(type=device)
+    pipe._aa_seg_half, pipe._aa_seg_batch, pipe.segmentation_batch_size = False, 32, 32
+    cfg = Config()
+    for on in (True, False):
+        cfg.diarization.segmentation_fp16 = on
+        _run_pyannote(pipe, _ctx(cfg), cfg.diarization)
+    cuda = device == "cuda"
+    assert seen == [(cuda, _SEGMENTATION_BATCH if cuda else 32), (False, 32)]

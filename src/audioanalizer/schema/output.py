@@ -14,7 +14,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-SCHEMA_VERSION = "0.5.0"
+SCHEMA_VERSION = "0.9.0"
 
 SpeakerId = str  # opaque, e.g. "SPK_00"
 LangCode = str  # ISO 639-1, e.g. "ko"
@@ -78,7 +78,8 @@ class PipelineInfo(_Model):
     accent_id: ModelInfo | None = None  # the first accent model used
     accent_models: list[ModelInfo] = Field(default_factory=list)  # every one, with its languages
     prosody: ModelInfo | None = None
-    emotion: ModelInfo | None = None
+    emotion: ModelInfo | None = None  # the voice emotion model
+    text_emotion: ModelInfo | None = None  # the text emotion model
     audio_events: ModelInfo | None = None  # the AudioSet tagger (AST)
     laughter: ModelInfo | None = None  # the conversational-laughter detector of audio_events
 
@@ -392,7 +393,7 @@ class Content(_Model):
     sentiment: dict[str, float] | None = None
 
 
-# --- affect: speaker-relative prosodic arousal, no trained emotion model ---------------
+# --- affect: speaker-relative prosodic arousal (prosody alone) --------------------------
 #
 # Each speaker is their own reference. F0 is converted to semitones (log scale) so
 # deviations are comparable across low and high voices. Two baselines:
@@ -457,7 +458,8 @@ class GroupRelative(_Model):
 
 
 class Affect(_Model):
-    method: str = "speaker-relative prosodic arousal (no trained emotion model)"
+    # prosody alone; the trained emotion models' probabilities are speakers[].emotion
+    method: str = "speaker-relative prosodic arousal"
     baseline: AffectBaseline = Field(default_factory=AffectBaseline)
     ema_window_sec: float = 60.0
     arousal_index_mean: float | None = None
@@ -466,10 +468,139 @@ class Affect(_Model):
     high_arousal_ratio: float | None = None
     high_arousal_segments: list[HighArousalSegment] = Field(default_factory=list)
     arousal_timeline: list[ArousalFrame] = Field(default_factory=list)
-    # Optional output of a trained SER model if one is enabled in config. Off by default.
-    model_emotion: dict[str, float] | None = None
     # None: no accent norms for the speaker's language, or text.accent_norms off
     group_relative: GroupRelative | None = None
+
+
+# --- emotion: trained models on the voice and on the words -----------------------------
+#
+# voice: a speech emotion model on the audio (any language; its labels, softmax: they sum
+#        to 1). A segment's are the model on the segment; a word's are the model's frames
+#        in a window of emotion.word_window_sec centred on the word (a word alone is too
+#        short to hear an emotion in), within its segment.
+# text:  a multilingual text emotion model on the transcript (its labels, an independent
+#        sigmoid each: a text can have several emotions, they need not sum to 1). A
+#        segment's are the model on the segment's text; a word's are the model on the word
+#        with emotion.text_context_words words either side, within its segment.
+# combined: the two in one distribution over Ekman's six emotions and neutral (softmax:
+#        they sum to 1), where the stretch has both and both models' labels map onto those
+#        seven (EmotionOverview.combined_method).
+# Model probabilities, not judgements; the models were trained on acted or written
+# emotion and are not calibrated on this recording's speakers.
+
+
+class Emotion(_Model):
+    """One stretch's emotion probabilities, every label of each model; None: that model did
+    not run on it (no model, no words, too little audio)."""
+
+    voice: dict[str, float] | None = None
+    text: dict[str, float] | None = None
+    combined: dict[str, float] | None = None  # None: not both, or labels that do not map
+    # fifteen finer labels inside combined's seven families (EmotionOverview.fine_family), summing
+    # by family to combined; the label shown is the top family's top fine label. None: no
+    # combined, or emotion.fine_labels off (without prosody the split is the text's and laughter's)
+    fine: dict[str, float] | None = None
+    # the highest precision target (0.95 or 0.85) whose threshold for this stretch's language the
+    # voice's top probability reaches (EmotionOverview.voice_selective): on the model's human-labelled
+    # test clips of that language, labels this sure were right that often. None: under both, no
+    # threshold for the language (not measured, or the target never reached), or no voice
+    voice_confident_at: float | None = None
+
+
+class SelectiveLanguage(_Model):
+    """How far the voice model's labels can be trusted in one language of the recording, from the
+    model's own tests on human-labelled clips of that language (its selective_thresholds.json)."""
+
+    language: str
+    seconds: float = 0.0  # the recording's speech in this language the voice model heard
+    tier: Literal["A", "B"] | None = None  # the project's language tiers (A: 28 core, B: others tested)
+    measured: bool = False  # False: no human-labelled test in this language ("not measurable")
+    test_clips: int | None = None
+    test_speakers: int | None = None  # the speakers behind them (few: a rough figure)
+    test_top1: float | None = Field(None, ge=0, le=1)  # share of test clips whose top label was right
+    # the top probability at which the labels were 95 % (85 %) right on all the test clips; None:
+    # never reached
+    threshold_95: float | None = None
+    threshold_85: float | None = None
+    # the honest estimate: the threshold fitted on one half of the test speakers, applied to the
+    # other half: the share of clips labelled (coverage) and the share of those right (precision)
+    coverage_95: float | None = Field(None, ge=0, le=1)
+    precision_95: float | None = Field(None, ge=0, le=1)
+    coverage_85: float | None = Field(None, ge=0, le=1)
+    precision_85: float | None = Field(None, ge=0, le=1)
+
+
+class SpeakerEmotion(_Model):
+    """A speaker's emotion over their segments."""
+
+    # mean of the segments' voice probabilities weighted by segment seconds (sums to 1)
+    voice_mix: dict[str, float] | None = None
+    voice_top: str | None = None
+    voice_sec: float = 0.0  # the seconds behind voice_mix
+    # share of voice_sec whose segment's most probable voice label is each label
+    voice_top_share: dict[str, float] | None = None
+    # mean of the segments' text probabilities weighted by their words (independent
+    # sigmoids, as each segment's); text_mix: the same normalised to sum to 1
+    text_mean: dict[str, float] | None = None
+    text_mix: dict[str, float] | None = None
+    text_top: str | None = None
+    text_words: int = 0  # the words behind text_mean
+    # mean of the segments' combined probabilities weighted by segment seconds (sums to 1)
+    combined_mix: dict[str, float] | None = None
+    combined_top: str | None = None
+    # mean of the segments' fine probabilities weighted by segment seconds (sums to 1); fine_top:
+    # the top family's top fine label of it
+    fine_mix: dict[str, float] | None = None
+    fine_top: str | None = None
+    # what this speaker's voice features were centred on for the voice model's speaker-normalised
+    # head: a mix of their own mean and the whole recording's, "speaker" when their own weighs half
+    # or more, "recording" when it weighs less (little speech of their own); None: the plain head
+    # (the model has no such head, it is off, too little speech in the whole recording, or no
+    # voice of theirs was heard)
+    voice_centre: Literal["speaker", "recording"] | None = None
+    # the weight of their own mean in that centre, s / (s + k): s their seconds of speech, k the
+    # model's shrink seconds (EmotionOverview.voice_speaker_norm)
+    voice_centre_own: float | None = Field(None, ge=0, le=1)
+
+
+class EmotionOverview(_Model):
+    """The whole recording: the models, their labels and the mixes over every speaker."""
+
+    voice_method: str | None = None
+    # how the voice probabilities were made independent of who speaks (None: they were not)
+    voice_speaker_norm: str | None = None
+    text_method: str | None = None
+    combined_method: str | None = None  # None: no combined probabilities
+    fine_method: str | None = None  # None: no fine probabilities
+    voice_labels: list[str] = Field(default_factory=list)
+    text_labels: list[str] = Field(default_factory=list)
+    combined_labels: list[str] = Field(default_factory=list)
+    fine_labels: list[str] = Field(default_factory=list)
+    # each fine label's family, one of combined_labels
+    fine_family: dict[str, str] | None = None
+    # the text model's own per-label decision thresholds (its thresholds.json), where it
+    # ships them: a label at or over its threshold is "present" by the model's own tuning
+    text_thresholds: dict[str, float] | None = None
+    # the languages the voice model heard here, most speech first, with how its labels did on
+    # human-labelled test clips of each (Emotion.voice_confident_at uses their thresholds); empty:
+    # the model ships no thresholds
+    voice_selective: list[SelectiveLanguage] = Field(default_factory=list)
+    voice_selective_method: str | None = None
+    word_window_sec: float | None = None
+    text_context_words: int | None = None
+    # as SpeakerEmotion's, over all segments
+    voice_mix: dict[str, float] | None = None
+    voice_top: str | None = None
+    voice_sec: float = 0.0
+    voice_top_share: dict[str, float] | None = None
+    text_mean: dict[str, float] | None = None
+    text_mix: dict[str, float] | None = None
+    text_top: str | None = None
+    text_words: int = 0
+    combined_mix: dict[str, float] | None = None
+    combined_top: str | None = None
+    fine_mix: dict[str, float] | None = None
+    fine_top: str | None = None
 
 
 class Speaker(_Model):
@@ -491,9 +622,47 @@ class Speaker(_Model):
     interaction: Interaction
     content: Content | None = None  # None without a transcript (acoustic tier)
     affect: Affect
+    emotion: SpeakerEmotion | None = None  # None when no emotion model ran
 
 
 # --------------------------------------------------------------------------- transcript
+
+
+class WordGroupNorm(_Model):
+    """A word's rise against one accent group's norm (data/norms/prosody_by_accent.json)."""
+
+    group: str  # "<language>:<accent label>", as speakers[].affect.group_relative
+    # the word's rise over the speaker's typical level (intensity_rel_db, f0_peak_rel_semitones)
+    # over 1.4826 x the group's median within-speaker MAD: how far the same rise is for a
+    # typical speaker of the group; None where the word or the norm has no value
+    intensity_z: float | None = None
+    f0_z: float | None = None
+
+
+class WordDelivery(_Model):
+    """How the word itself was said, from prosody alone (no trained model); see "Word
+    delivery". z-scores are robust z against the speaker's own words. None where the word has
+    too little of the speaker's own (non-overlapped, voiced) audio or the speaker too few words."""
+
+    intensity_peak_db: float | None = None  # dBFS, the word's loudest 30 ms of voice
+    intensity_rel_db: float | None = None  # minus the speaker's typical syllable peak
+    f0_peak_rel_semitones: float | None = None  # the word's high pitch minus the speaker's median
+    f0_movement_semitones: float | None = None  # pitch rise or fall inside the word
+    # dB per octave, 100-4000 Hz; closer to 0 = brighter, more pressed than a lower value
+    spectral_tilt_db: float | None = None
+    duration_ratio: float | None = None  # over the speaker's median for words this long
+    intensity_contrast_db: float | None = None  # peak minus the words either side
+    f0_contrast_semitones: float | None = None
+    intensity_z: float | None = None
+    f0_z: float | None = None
+    tilt_z: float | None = None  # positive: brighter, more pressed than their other words
+    duration_z: float | None = None  # on log2(duration_ratio)
+    # mean of the available intensity_z, f0_z, tilt_z; is_emphasized: at or over
+    # prosody.word_emphasis_threshold
+    emphasis_index: float | None = None
+    is_emphasized: bool | None = None
+    own_group: WordGroupNorm | None = None  # the speaker's accent group (affect.group_relative)
+    listener_group: WordGroupNorm | None = None  # text.listener_groups' group of the language
 
 
 class Word(_Model):
@@ -503,6 +672,8 @@ class Word(_Model):
     # null: the STT model gives no per-word score (Granite / Qwen3-ASR words timed by the
     # forced aligner; Whisper words keep Whisper's probability whoever timed them)
     confidence: float | None
+    emotion: Emotion | None = None  # the window around the word (see Emotion); None: not run
+    delivery: WordDelivery | None = None  # how the word itself was said; None: not computed
 
 
 class Segment(_Model):
@@ -521,6 +692,7 @@ class Segment(_Model):
     is_backchannel: bool = False
     is_question: bool = False
     overlaps_with: list[int] = Field(default_factory=list)
+    emotion: Emotion | None = None  # None when no emotion model ran
     words: list[Word] = Field(default_factory=list)
 
 
@@ -584,3 +756,4 @@ class AnalysisOutput(_Model):
     transcript: Transcript
     timeline: Timeline
     audio_events: AudioEvents | None = None  # None when not computed (backend none or no model)
+    emotion: EmotionOverview | None = None  # None when no emotion model ran

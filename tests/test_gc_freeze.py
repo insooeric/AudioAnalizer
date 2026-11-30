@@ -85,6 +85,12 @@ def _comparable(out) -> dict:
     return d
 
 
+# More than the collector itself holds frozen: from Python 3.12 on it moves the immortal objects it
+# meets there (gc.c update_refs; 377 of them on the MSI in a whole test session), the run's are
+# tens of thousands
+_FEW = 5000
+
+
 @pytest.fixture
 def unfrozen():
     gc.unfreeze()
@@ -98,9 +104,9 @@ def test_frozen_from_the_stt_stage_and_unfrozen_after(unfrozen, monkeypatch):
     stages = _stages(seen)
     before = stages[[getattr(s, "name", "") for s in stages].index(R._FREEZE_BEFORE) - 1].name
     out = R.run(Path("synthetic.wav"), Config.model_free(), stages)
-    assert seen[before] == 0
-    assert seen[R._FREEZE_BEFORE] > 1000  # the run's objects, frozen
-    assert gc.get_freeze_count() == 0
+    assert seen[before] < _FEW
+    assert seen[R._FREEZE_BEFORE] > _FEW  # the run's objects, frozen
+    assert gc.get_freeze_count() < _FEW
     assert out.schema_version
 
 
@@ -108,8 +114,8 @@ def test_off_from_the_environment_leaves_the_collector_alone(unfrozen, monkeypat
     monkeypatch.setenv(R.GC_FREEZE_ENV, "0")
     seen: dict[str, int] = {}
     R.run(Path("synthetic.wav"), Config.model_free(), _stages(seen))
-    assert seen[R._FREEZE_BEFORE] == 0
-    assert gc.get_freeze_count() == 0
+    assert seen[R._FREEZE_BEFORE] < _FEW
+    assert gc.get_freeze_count() < _FEW
 
 
 def test_the_output_is_the_same_frozen_or_not(unfrozen, monkeypatch):
@@ -125,8 +131,8 @@ def test_a_run_that_ends_early_after_the_freeze_still_unfreezes(unfrozen, monkey
     seen: dict[str, int] = {}
     with pytest.raises(_Stop):
         R.run(Path("synthetic.wav"), Config.model_free(), _stages(seen, stop_at=R._FREEZE_BEFORE))
-    assert seen[R._FREEZE_BEFORE] > 1000
-    assert gc.get_freeze_count() == 0
+    assert seen[R._FREEZE_BEFORE] > _FEW
+    assert gc.get_freeze_count() < _FEW
 
 
 def test_full_collections_are_held_off_until_the_freeze_and_restored(unfrozen, monkeypatch):
@@ -150,7 +156,7 @@ def test_a_run_that_ends_early_restores_the_thresholds(unfrozen, monkeypatch, st
     with pytest.raises(_Stop):
         R.run(Path("synthetic.wav"), Config.model_free(),
               _stages({}, stop_at=stop, watch=_Thresholds))
-    assert gc.get_threshold() == old and gc.get_freeze_count() == 0
+    assert gc.get_threshold() == old and gc.get_freeze_count() < _FEW
 
 
 def test_off_from_the_environment_leaves_the_thresholds_alone(unfrozen, monkeypatch):

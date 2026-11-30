@@ -1,9 +1,332 @@
 # Results
 
-Measured on the second PC (RTX 3060 6 GB laptop GPU), on 2026-11-09 to 2026-11-12, with
-this checkout's code as it stood at each run. The code changed between runs, and the GPU
-was thermally throttled on 2026-11-09 but cooled on 2026-11-10: see Caveats at the end.
+Measured on the second PC (RTX 3060 6 GB laptop GPU) since 2026-11-09, each section on the
+date it gives (2026-11-09 to 2026-11-12 where it gives none), with this checkout's code as it
+stood at each run. The code changed between runs, and the GPU was thermally throttled on
+2026-11-09 but cooled on 2026-11-10: see Caveats at the end.
 How the numbers are made: [README.md](README.md).
+
+## The default now (2026-11-25 evening, arm new99zm), against 2026-11-16 and 2026-11-23
+
+The A/B suite (`ops/msi/tests/opt/ab_suite.ps1`) on the MSI's 6 GB RTX 3060: 23 utterance sets,
+100 utterances each (LibriSpeech 200, AMI 300, of which 278 have words), the same sample for
+every version (seed 0), joined into ~10-minute sessions and run as `audioanalizer analyze` runs
+them; six AMI meetings and four two-language mixes whole. Word error rate (CER for Japanese,
+Korean and Chinese) after Whisper's normalisers, paired bootstrap 95 % intervals over utterances.
+"2026-11-16" is that day's code; "2026-11-23" the same models with faster loops (arm new87);
+"now" is the working tree of 2026-11-25 23:00 (arm new99zm). The sections after this one were measured on the
+versions their dates give, most of them with Granite, Qwen3-ASR and Whisper as the models.
+
+| Set | Words | 2026-11-16 | 2026-11-23 | Now | Now - 2026-11-16 | Now - 2026-11-23 | Seconds 2026-11-16 / 2026-11-23 / now |
+|---|---|---|---|---|---|---|---|
+| LibriSpeech test-clean | 4,038 | 1.16 | 1.19 | **1.39** | +0.22 (-0.12 to +0.58) | +0.20 (-0.15 to +0.56) | 476 / 152 / 24 |
+| LibriSpeech test-other | 3,680 | 3.23 | 3.18 | **3.04** | -0.19 (-0.78 to +0.42) | -0.14 (-0.73 to +0.47) | 483 / 166 / 21 |
+| AMI (IHM) | 2,086 | 12.27 | 12.03 | **9.25** | -3.02 (-4.80 to -1.26) | -2.78 (-4.62 to -1.01) | 373 / 142 / 27 |
+| Earnings-22 | 1,784 | 12.61 | 12.44 | **9.36** | -3.25 (-4.91 to -1.77) | -3.08 (-4.77 to -1.60) | 296 / 112 / 18 |
+| GigaSpeech | 1,874 | 10.25 | 10.14 | **9.02** | -1.23 (-2.78 to +0.12) | -1.12 (-2.66 to +0.30) | 291 / 91 / 17 |
+| SPGISpeech | 2,443 | 3.52 | 3.52 | **3.72** | +0.20 (-0.43 to +0.89) | +0.20 (-0.45 to +0.86) | 298 / 105 / 27 |
+| VoxPopuli en | 2,291 | 7.20 | 7.20 | **5.59** | -1.62 (-2.68 to -0.73) | -1.62 (-2.66 to -0.71) | 455 / 176 / 39 |
+| FLEURS en | 2,368 | 6.93 | 6.93 | **5.32** | -1.60 (-2.48 to -0.78) | -1.60 (-2.49 to -0.79) | 311 / 103 / 19 |
+| FLEURS de | 2,178 | 6.20 | 6.20 | **5.19** | -1.01 (-2.03 to -0.05) | -1.01 (-2.00 to -0.05) | 528 / 168 / 22 |
+| VoxPopuli de | 2,124 | 11.82 | 11.63 | **9.56** | -2.26 (-3.63 to -0.90) | -2.07 (-3.38 to -0.82) | 471 / 151 / 21 |
+| FLEURS es | 2,395 | 5.09 | 5.09 | **4.26** | -0.84 (-1.86 to +0.00) | -0.84 (-1.85 to +0.00) | 473 / 145 / 14 |
+| VoxPopuli es | 2,881 | 7.81 | 7.81 | **5.73** | -2.08 (-3.65 to -0.93) | -2.08 (-3.58 to -0.97) | 629 / 205 / 47 |
+| FLEURS fr | 2,671 | 8.57 | 8.31 | **5.84** | -2.73 (-4.02 to -1.55) | -2.47 (-3.69 to -1.43) | 406 / 117 / 17 |
+| VoxPopuli fr | 2,727 | 13.35 | 12.72 | **12.21** | -1.14 (-2.51 to -0.03) | -0.51 (-1.62 to +0.53) | 411 / 130 / 26 |
+| FLEURS it | 2,434 | 5.75 | 5.75 | **4.68** | -1.07 (-1.82 to -0.36) | -1.07 (-1.78 to -0.34) | 626 / 182 / 16 |
+| VoxPopuli it | 3,129 | 19.59 | 19.43 | **16.43** | -3.16 (-4.61 to -1.72) | -3.00 (-4.43 to -1.54) | 611 / 194 / 18 |
+| FLEURS pt | 2,148 | 5.73 | 5.73 | **5.40** | -0.33 (-1.11 to +0.45) | -0.33 (-1.13 to +0.45) | 371 / 140 / 14 |
+| FLEURS gl | 2,362 | 15.71 | 15.54 | **11.90** | -3.81 (-5.32 to -2.27) | -3.64 (-5.08 to -2.15) | 498 / 144 / 32 |
+| FLEURS ja (CER) | 4,864 | 6.29 | 6.27 | **5.49** | -0.80 (-1.76 to +0.06) | -0.78 (-1.76 to +0.06) | 586 / 160 / 15 |
+| FLEURS ko (CER) | 4,509 | 3.42 | 2.84 | **2.26** | -1.15 (-1.80 to -0.58) | -0.58 (-1.05 to -0.20) | 349 / 137 / 39 |
+| FLEURS zh (CER) | 3,452 | 6.05 | 6.05 | **4.95** | -1.10 (-2.02 to -0.30) | -1.10 (-1.97 to -0.29) | 277 / 111 / 36 |
+| FLEURS ka | 1,659 | 79.57 | 72.75 | **16.94** | -62.63 (-67.32 to -58.04) | -55.82 (-59.50 to -52.15) | 7206 / 779 / 11 |
+| FLEURS ta | 1,715 | 54.93 | 52.77 | **25.01** | -29.91 (-33.51 to -26.43) | -27.76 (-31.30 to -24.23) | 4318 / 397 / 16 |
+| All | 61,812 | 10.93 | 10.57 | 7.10 | | | 20,744 / 4,209 / 535 |
+| The eight English sets | 20,564 | 6.10 | 6.04 | 5.07 | | | 2,984 / 1,048 / 191 |
+
+Nineteen smaller European languages, FLEURS test, 100 utterances each (the suite's `extra`):
+
+| Set | Words | 2026-11-23 | Now | Now - 2026-11-23 | Seconds 2026-11-23 / now |
+|---|---|---|---|---|---|
+| bg | 2,052 | 12.77 | **9.84** | -2.92 (-4.44 to -1.45) | 144 / 23 |
+| cs | 1,794 | 25.42 | **10.31** | -15.11 (-18.02 to -12.25) | 227 / 32 |
+| da | 2,147 | 29.02 | **9.73** | -19.28 (-22.28 to -16.27) | 207 / 16 |
+| el | 2,361 | 14.36 | **13.17** | -1.19 (-2.99 to +0.47) | 232 / 21 |
+| et | 1,714 | 21.41 | **15.11** | -6.30 (-8.13 to -4.50) | 161 / 24 |
+| fi | 1,659 | 26.10 | **8.14** | -17.96 (-20.67 to -15.30) | 193 / 22 |
+| hr | 1,958 | 15.27 | **8.68** | -6.59 (-8.46 to -4.81) | 162 / 24 |
+| hu | 1,771 | 39.75 | **13.95** | -25.80 (-29.82 to -21.78) | 198 / 23 |
+| lt | 1,755 | 30.83 | **13.05** | -17.78 (-22.05 to -13.95) | 178 / 25 |
+| lv | 1,808 | 21.40 | **11.39** | -10.01 (-12.02 to -7.93) | 184 / 29 |
+| mt | 2,481 | 70.82 | **14.47** | -56.35 (-60.13 to -52.79) | 403 / 19 |
+| nl | 2,205 | 10.20 | **6.44** | -3.76 (-5.29 to -2.42) | 150 / 23 |
+| pl | 1,933 | 14.59 | **7.76** | -6.83 (-8.80 to -5.00) | 160 / 12 |
+| ro | 2,483 | 9.99 | **7.89** | -2.09 (-3.50 to -0.71) | 158 / 23 |
+| ru | 1,813 | 7.72 | **8.11** | +0.39 (-0.82 to +1.58) | 170 / 25 |
+| sk | 1,935 | 13.13 | **8.79** | -4.34 (-5.82 to -2.89) | 169 / 25 |
+| sl | 1,942 | 22.45 | **16.68** | -5.77 (-8.47 to -2.17) | 171 / 22 |
+| sv | 1,972 | 11.97 | **9.23** | -2.74 (-4.93 to -0.87) | 149 / 17 |
+| uk | 1,915 | 10.50 | **6.79** | -3.71 (-5.99 to -1.85) | 202 / 15 |
+| All | 37,698 | 21.73 | 10.49 | | 3,616 / 421 |
+
+The same on 400 utterances (370 of AMI, 364 of FLEURS nl), where the runs of 2026-11-15 to 2026-11-22
+exist (`ops/msi/tests/opt/pipe400.ps1`, `held400.ps1`): "default then" is the default of the day a
+language's fine-tune was tested, before most of the smaller languages had a model of their own;
+"Whisper large-v3" and "fine-tune" the same pipeline with that as the language's model ("Fine-tuned
+models", below). The last column is the utterances that are in none of the suites above (FLEURS has
+several readers of a sentence, so the sentence can be in both; a few languages' models were also read
+alone on these 400 before they were chosen):
+
+| Set | Words | Default then | Whisper large-v3 | Fine-tune | Now | Now - default then | Now - fine-tune | Utterances in no suite: then -> now |
+|---|---|---|---|---|---|---|---|---|
+| FLEURS en | 8,874 | 8.46 |  | 8.19 | **6.40** | -2.06 (-2.86 to -1.37) | -1.79 (-2.48 to -1.13) | 8.59 -> 6.66, -1.94 (-2.93 to -1.04) (n 300) |
+| VoxPopuli en | 9,668 | 7.13 |  | 7.71 | **5.63** | -1.50 (-2.23 to -0.93) | -2.08 (-2.54 to -1.63) | 6.84 -> 5.68, -1.16 (-1.60 to -0.70) (n 304) |
+| AMI (IHM) | 2,958 | 12.24 |  | 18.63 | **9.53** | -2.70 (-4.20 to -1.28) | -9.09 (-10.82 to -7.48) | 12.96 -> 8.37, -4.59 (-7.85 to -2.06) (n 92) |
+| FLEURS de | 8,654 | 6.78 |  | 7.13 | **6.17** | -0.61 (-1.18 to -0.05) | -0.96 (-1.51 to -0.44) | 7.00 -> 6.39, -0.60 (-1.28 to +0.03) (n 300) |
+| VoxPopuli de | 8,584 | 12.06 |  | 11.31 | **8.39** | -3.67 (-4.38 to -3.02) | -2.92 (-3.52 to -2.33) | 12.02 -> 8.07, -3.96 (-4.79 to -3.20) (n 301) |
+| FLEURS es | 9,862 | 4.61 |  | 4.90 | **4.58** | -0.03 (-0.33 to +0.26) | -0.31 (-0.71 to +0.05) | 4.55 -> 4.70, +0.15 (-0.18 to +0.48) (n 300) |
+| VoxPopuli es | 11,997 | 8.27 |  | 8.46 | **6.94** | -1.33 (-1.83 to -0.87) | -1.52 (-2.04 to -1.06) | 8.39 -> 7.21, -1.19 (-1.64 to -0.76) (n 303) |
+| FLEURS fr | 10,460 | 9.05 |  | 7.49 | **6.25** | -2.80 (-3.49 to -2.13) | -1.23 (-1.83 to -0.66) | 9.00 -> 6.33, -2.67 (-3.44 to -1.94) (n 300) |
+| VoxPopuli fr | 11,013 | 12.19 |  | 11.68 | **9.71** | -2.48 (-3.10 to -1.88) | -1.97 (-2.53 to -1.44) | 11.38 -> 8.90, -2.48 (-3.18 to -1.81) (n 304) |
+| FLEURS it | 9,734 | 5.59 |  | 5.48 | **4.23** | -1.36 (-1.87 to -0.90) | -1.24 (-1.63 to -0.86) | 5.34 -> 4.07, -1.27 (-1.86 to -0.72) (n 300) |
+| VoxPopuli it | 12,792 | 18.33 |  | 18.43 | **14.95** | -3.38 (-4.11 to -2.65) | -3.48 (-4.21 to -2.79) | 17.94 -> 14.49, -3.45 (-4.24 to -2.64) (n 306) |
+| FLEURS pt | 9,184 | 6.93 |  | 6.41 | **5.97** | -0.96 (-1.49 to -0.46) | -0.45 (-1.11 to +0.10) | 7.16 -> 6.10, -1.07 (-1.67 to -0.55) (n 300) |
+| FLEURS nl | 8,256 | 25.11 | 7.92 | 8.04 | **7.42** | -17.68 (-19.51 to -15.96) | -0.62 (-1.33 to +0.06) | 25.93 -> 7.77, -18.16 (-20.29 to -16.12) (n 264) |
+| FLEURS ro | 9,219 | 32.26 | 11.34 | 17.43 | **8.76** | -23.49 (-25.29 to -21.76) | -8.67 (-9.80 to -7.59) | 32.88 -> 9.23, -23.65 (-25.72 to -21.63) (n 300) |
+| FLEURS fi | 6,332 | 37.37 |  | 11.62 | **10.45** | -26.91 (-28.87 to -25.01) | -1.17 (-2.24 to -0.13) | 38.48 -> 11.32, -27.16 (-29.51 to -25.01) (n 300) |
+| FLEURS da | 8,494 | 40.33 |  | 18.99 | **14.86** | -25.48 (-27.25 to -23.71) | -4.13 (-5.13 to -3.12) | 41.22 -> 14.53, -26.69 (-28.77 to -24.66) (n 300) |
+| FLEURS sv | 7,871 | 35.54 | 10.80 | 10.48 | **7.75** | -27.79 (-29.72 to -25.78) | -2.73 (-3.68 to -1.81) | 35.02 -> 7.15, -27.87 (-30.18 to -25.62) (n 300) |
+| FLEURS el | 8,912 | 35.46 | 15.53 | 17.16 | **13.62** | -21.84 (-23.77 to -20.02) | -3.53 (-4.76 to -2.43) | 34.74 -> 13.72, -21.02 (-23.15 to -18.93) (n 300) |
+| FLEURS mk | 8,348 | 31.46 | 20.11 | 18.89 | **12.23** | -19.23 (-20.93 to -17.59) | -6.66 (-8.25 to -5.18) |  |
+| FLEURS gl | 9,516 |  |  | 9.20 | **11.38** |  | +2.19 (+1.35 to +3.00) |  |
+| FLEURS tr, Rumble (arm new99j) | 6,905 | 24.98 | 9.92 | 9.82 | 10.80 | -14.18 (-15.58 to -12.75) | +0.98 (+0.04 to +1.89) |  |
+| FLEURS tr, Bitig (the default since) | 6,905 | 24.98 | 9.92 | 9.82 | **8.37** | -16.61 (-18.02 to -15.24) | -1.45 (-2.25 to -0.67) |  |
+| FLEURS ja (CER) | 19,561 | 6.59 |  | 7.39 | **6.25** | -0.35 (-0.90 to +0.21) | -1.15 (-1.87 to -0.44) | 6.78 -> 6.32, -0.46 (-1.10 to +0.21) (n 300) |
+| FLEURS id | 7,777 | 16.15 | 8.35 | 7.60 | **6.52** | -9.63 (-10.79 to -8.58) | -1.08 (-1.90 to -0.31) |  |
+| FLEURS hi | 9,718 | 28.87 |  | 25.43 | **14.75** | -14.13 (-15.65 to -12.59) | -10.68 (-12.11 to -9.37) |  |
+| FLEURS vi | 11,970 | 25.96 |  | 17.60 | **8.94** | -17.03 (-18.65 to -15.37) | -8.66 (-10.02 to -7.35) |  |
+
+(The fine-tunes' outputs are those of then. Romanian's are from before `stt.standard_letters`, Turkish's
+from before its number rules: with them 10.97 and 9.15 %. Galician's were made again with today's code.)
+
+No set is worse than the default then. Level with it, or better inside the interval: FLEURS es (on the
+utterances in no suite +0.15) and ja; nl against Whisper. One fine-tune is still better than the
+default: Galician (9.20 against 11.38 %, at 686 s against 175).
+
+Turkish was given to Rumble on 100 utterances (9.04 against Whisper's 9.92); on 400 Rumble is 0.88
+behind Whisper large-v3 (-0.07 to +1.83). A Turkish file (half of it by language ID, as for
+every model of a file's own language) goes since to Bitig (`turkish-sa-asr/bitig-large-v1.0`, Apache-2.0, a Whisper large-v3
+trained further on 297 h of Voice of America's Turkish, Common Voice, ISSAI's corpus and FLEURS' train split):
+8.37 %, against Rumble -2.43 (-3.35 to -1.48), Whisper large-v3 -1.55 (-2.41 to -0.79), our Turkish
+fine-tune with its number rules (9.15) -0.78 (-1.49 to -0.03). It costs Whisper's time, 567 s for the
+400 against Rumble's 75. It was trained on FLEURS' train split, so FLEURS is a friendly test for it. On 345
+Common Voice test clips that are not in its published list of training clips (55 of the 400 are; numbers
+as digits in reference and texts): Bitig 8.72, Rumble 10.59 (-1.86, -3.51 to -0.16), Whisper large-v3
+told the language, clip by clip, 8.72, our fine-tune, trained on Common Voice, 6.38. So what it wins over
+Rumble holds where it was not trained; over Whisper large-v3 it is level there. Its card gives phone calls
+as its hardest audio and parliament speech as level with Whisper large-v3. The suites hold no Turkish, so
+nothing else on this page changes.
+
+The AMI meetings (Mix-Headset, `score_meeting.py`; DER on segments, collar 0.25 s):
+
+| Meeting | WER 2026-11-16 / 2026-11-23 / now | cpWER | DER | Seconds |
+|---|---|---|---|---|
+| EN2002a (35.7 min) | 29.20 / 29.05 / **23.62** | 23.36 / 23.28 / 23.43 | 20.78 / 20.75 / 20.98 | 1,552 / 445 / **56** |
+| EN2002b (29.8 min) | 28.39 / 28.38 / **21.52** | 23.07 / 23.04 / **20.94** | 17.88 / 17.88 / 17.72 | 1,244 / 343 / **46** |
+| EN2002b-5m (its busiest 4.9 min) | 36.10 / 36.01 / **29.63** | 31.73 / 31.64 / **28.93** | 32.56 / 32.56 / 32.70 | 265 / 66 / **16** |
+| ES2004a (17.5 min) | 17.28 / 17.51 / **13.50** | 13.98 / 14.06 / 14.32 | 16.92 / 16.92 / 16.95 | 531 / 152 / **32** |
+| IS1009a (14.0 min) | 22.27 / 22.38 / **18.20** | 20.64 / 20.69 / **19.27** | 13.90 / 13.90 / 13.86 | 364 / 100 / **25** |
+| TS3003a (25.1 min) | 18.93 / 18.74 / **13.69** | 19.72 / 19.45 / **15.82** | 18.15 / 18.15 / 18.14 | 670 / 260 / **38** |
+
+A longer meeting of another corpus, ICSI's Bns001 (99.7 min, the suite's `long`), 2026-11-16 -> now:
+WER 18.19 -> **14.93**, cpWER 20.90 -> **14.99**, DER 9.96 -> 9.94, 2,883 -> **122 s** (49 times
+faster than real time), resident memory 11,582 -> 6,757 MB, GPU memory 10,469 -> 3,208 MB (new99j: the same output, 129 s).
+
+Scribe v3 on EN2002b-5m (below): WER 33.39, cpWER 34.09. The excerpt has 1,144 words; nothing
+else of the meetings was sent to Scribe.
+
+All 33 items of the suite: 25,777 s on 2026-11-16, 5,690 s on 2026-11-23, 788 s now. Peak
+allocated GPU memory over them 10,314 (spilled over the card's 6 GB) -> 4,881 -> 4,604 MB
+(FLEURS ko, where Rumble-2-Flash drafts Qwen3-ASR's text), resident memory 11,398 -> 7,665 ->
+7,033 MB (VoxPopuli it, run in one process per set). EN2002b-5m, the suite's first item, took 22 s
+in the suite's run; timed again in turn with the default of the morning (arm new99j), both 16 s.
+
+Against the default of 2026-11-25 00:09 (arm new99j, this section's "now" until the evening): the
+23 sets 7.65 -> 7.10 %, 843 -> 535 s; FLEURS ta -12.77 (-15.87 to -9.76), ka -1.87, zh -1.16, ko
+-0.40, VoxPopuli it -0.48 and es -0.17, by their intervals; the six meetings the same words, cpWER
+and DER, and ICSI's Bns001 the same output. The four mixes the same words; in three a sentence or
+two is cut at another pause of 0.1-0.5 s (Whisper's detection, asked about the first chunk of the
+Spanish and French mixes before, is not: the chunks Parakeet reads are packed otherwise, and their
+STT 4.9 and 5.9 -> 1.9 s; route-mix-j/zm). Worse: VoxPopuli fr +0.18 (+0.00 to +0.48), two
+recordings' first words ("le micro est ouvert", which the reference does not hold, written longer;
+"Bonjour" for "Monsieur le Président"); FLEURS pt +0.05 (one word). The nineteen languages 11.44 -> 10.49 %, 889 -> 421 s; worse ru +0.28
+(+0.00 to +0.68: three words where Whisper's detection, asked about fewer chunks since new99v, sent
+other stray pieces to Whisper, "песка в пустыне", "прокопятить", "цивитас" for "civitas") and bg
++0.19 (-0.05 to +0.50, a word each in four). AMI IHM's and Earnings-22's resident memory (2,959 ->
+3,401 and 3,740 -> 4,175 MB in the suite's run) timed again, the two arms in turn: 3,490 / 3,512
+against 3,521 / 3,481 MB and 3,878 / 4,253 against 4,145 / 4,176, the same.
+
+What is worse than on 2026-11-23, none of it outside its interval: LibriSpeech test-clean
+(+0.20), SPGISpeech (+0.20), FLEURS ru (+0.39); cpWER of ES2004a (14.06 -> 14.32) and EN2002a
+(23.28 -> 23.43), whose words are 4 and 5.4 points better; the six meetings' DER, 20.03 -> 20.06
+on average.
+
+**These samples also chose the models.** Which model reads which language, and the rules for
+joining two readings, writing numbers and placing short pieces, were settled on these sets (the
+languages' models on FLEURS, 100 to 400 utterances each; the English join on the eight English
+sets; the meeting model on AMI and ICSI). So the gains are partly in-sample: the large ones
+(ka, ta, mt, hu, fi, AMI, the meetings) are far outside what choosing can give, differences of a
+point or less are not.
+
+What changed since 2026-11-23, with where it was measured (`ops/log/2026-11-24/results.md`,
+`ops/log/2026-11-25/results.md`):
+
+- English, German, French, Spanish, Italian, Portuguese and 19 more European languages are read by
+  Parakeet TDT 0.6B v3 (`moondream/parakeet-ultra`); in the first five languages IBM's TurboCTC
+  reads the same clips, in sixteen smaller ones NVIDIA's Canary 1B v2 (for which a Croatian piece's Bosnian
+  and Serbian count as Croatian, `stt._read_as`: FLEURS hr 10.67 % without it, 8.68 with it), and the two readings are
+  made one, word by word the surer one's.
+- Models of one language's own (the table above): NVIDIA's FastConformers for Georgian, Uzbek, Armenian,
+  Belarusian, Kazakh and Arabic, AI4Bharat's IndicConformer for thirteen languages of India, Haas for
+  Japanese, Pathumma for Thai; and in a file of the language KlangAI's pianissimo for Danish and Swedish,
+  norwegian-parakeet for Norwegian, Bitig for Turkish, ivrit.ai's Whisper for Hebrew, Meta's omniASR CTC 1B
+  for sixteen languages Whisper read before. A model that writes no sentence marks has them written by
+  `Horizon-Labs/punctuation-restoration-base` (`stt.marks_model`), and one that writes numbers as words
+  has them as digits (`stt.large_numbers`).
+- Rumble-2-Flash, told the language, reads Greek, Turkish in other files, Macedonian, Malay, Persian,
+  Filipino, Afrikaans, Icelandic, Serbian and a Maltese file, untold Galician, and drafts Qwen3-ASR's text
+  for Korean, Chinese and its other languages. What is written there is Qwen3-ASR's where the two agree; at
+  a token on which they do not, what the two together give the most (`stt.draft_weight`).
+- In a meeting Pandemonium (Parakeet's encoder conditioned on the diarization) writes each
+  speaker's words in place of DiCoW, and the first pass, which gives it marks and capitals, is
+  Parakeet's with TurboCTC. pyannote's community-1 diarization runs on its own weights without
+  pyannote.audio's package.
+- Language ID's doubtful pieces are read first and Whisper's detection is asked only what the
+  readings do not show; a piece of a sister language (Spanish heard as Galician) stays in the
+  file's language where Whisper hears it; in a file whose question is which of some sister languages it
+  is in, Whisper hears eight pieces of it and the others only where those are not alike. A stray run in
+  another language is decoded again by the main language's own model where it has one. A file of less
+  than 30 s of speech that language ID gives to a model of one language is heard by Whisper's detection
+  (so is a piece of it Whisper is asked about anyway: Belarusian, Danish, any of 2 s) and read as English
+  where Whisper hears English at 0.55 or more (`stt._HEARS_ENGLISH`). Each utterance a file of its own
+  (file-lid-zl), English speech on another language's model, without the guard -> now: LibriSpeech,
+  GigaSpeech, FLEURS en 13 / 13.1 / 9.1 -> 0 s, AMI 25.9 -> 2.2, Earnings-22 55.4 -> 1.3, VoxPopuli
+  128.6 -> 18.0 (Japanese and Luxembourgish pieces Whisper hears as English at 0.48 and 0.40), SPGISpeech
+  5.3 (Galician, on Rumble-2-Flash, which the guard does not cover); language ID is sure of
+  Luxembourgish, Maltese or Icelandic in such sentences, at 0.99. The languages' own files as before in
+  27 sets of 28 (Hausa: a file Whisper hears as English at 0.70 goes to English's route); of 800 Common
+  Voice clips of da sv nb ka ta th tr ja two move (file-lid-zk3/zl3): a Danish one Whisper hears as English
+  at 0.96 ("Den anden skal stænges", 1.4 s, from pianissimo to English's route) and a Swedish one language
+  ID calls Uzbek (from the Uzbek FastConformer to English's route; neither its language). Not mended: 19
+  of the 100 Thai clips language ID gives Lao, and omniASR's Lao reads them; Whisper's detection hears them
+  as Thai, but FLEURS Lao as Thai too (38 of 40 files), so it cannot tell the two apart.
+- What a run imports and loads: no torch._dynamo and no sympy (2 to 5 s a run); every model's
+  tensors are the same to the byte (loads99).
+
+## The models of one language through the pipeline (2026-11-25 evening)
+
+FLEURS test, 100 utterances each (Turkish 400) joined into ~10-minute sessions as above, the MSI; the same
+utterances before and now, paired bootstrap 95 % intervals. Now is arm new99zk (new99zm, the default since, differs only in files of a
+few seconds and in Canary's Croatian, neither of them here); before, the day's
+default before these changes (omniASR's languages new99zf, the others new99zi, Hebrew Whisper large-v3, Turkish new99k).
+
+omniASR CTC 1B. It reads the clips of a model of one language (`stt.own_pause_sec` 1.9, `stt.own_margin_sec` 2.0: the
+speech up to a pause of 1.9 s, and 2 s more of the recording at either end, at most halfway to the speech beside it). It
+had read Parakeet's (1 s, 0.5 s): heard so, it wrote most numbers as they are said, not in digits (Tajik 95 digits alone,
+0 so), and the words at a clip's ends worse. Language ID's pieces of Shona heard as Swahili and of Sindhi as Punjabi or
+Urdu (by Whisper's detection too) go to the file's own model in a file nearly all in its language (`stt._KIN`). "Alone":
+each utterance read alone, the whole of its recording (om-mask); it writes a sentence read twice in one recording once,
+as FLEURS's transcripts do, where the pipeline writes both (Hausa 1750, 1966, 1719; Javanese 1706).
+
+| Language | Words | Before | Now | Now - before | Better / worse | Seconds before / now | Alone |
+|---|---|---|---|---|---|---|---|
+| Amharic | 1,651 | 33.98 | **32.83** | -1.15 (-2.31 to -0.06) | 19 / 11 | 20 / 20 | 29.01 |
+| Hausa | 2,370 | 28.86 | **26.16** | -2.70 (-4.57 to -0.98) | 39 / 24 | 27 / 29 | 23.21 |
+| Javanese | 1,946 | 26.52 | **22.82** | -3.70 (-5.30 to -2.11) | 38 / 14 | 22 / 23 | 22.10 |
+| Khmer (CER) | 13,585 | 17.23 | **16.27** | -0.96 (-1.83 to -0.22) | 40 / 21 | 22 / 24 | 15.43 |
+| Luxembourgish | 2,186 | 39.75 | **39.48** | -0.27 (-1.38 to +0.86) | 22 / 19 | 22 / 23 | 39.02 |
+| Lingala | 2,219 | 22.94 | **19.65** | -3.29 (-4.67 to -1.96) | 40 / 14 | 52 / 53 | 18.34 |
+| Lao (CER) | 11,297 | 27.54 | **25.33** | -2.20 (-3.74 to -0.93) | 44 / 16 | 20 / 21 | 25.03 |
+| Maori | 3,072 | 34.99 | **32.45** | -2.54 (-3.98 to -1.30) | 46 / 18 | 36 / 37 | 30.11 |
+| Mongolian | 2,008 | 48.31 | **47.21** | -1.10 (-2.24 to +0.06) | 33 / 21 | 23 / 24 | 45.92 |
+| Burmese (CER) | 14,024 | 13.61 | **13.55** | -0.06 (-0.45 to +0.28) | 19 / 30 | 29 / 30 | 11.44 |
+| Pashto | 2,499 | 42.54 | **42.54** | +0.00 (-0.52 to +0.51) | 11 / 10 | 27 / 28 | 39.70 |
+| Sindhi | 2,450 | 44.90 | **27.47** | -17.43 (-21.89 to -13.12) | 67 / 15 | 39 / 22 | 27.55 |
+| Shona | 1,641 | 29.25 | **22.73** | -6.52 (-9.67 to -3.80) | 36 / 6 | 41 / 29 | 22.30 |
+| Somali | 2,428 | 42.63 | **39.09** | -3.54 (-5.34 to -1.89) | 37 / 13 | 22 / 23 | 38.43 |
+| Tajik | 2,329 | 17.09 | **16.40** | -0.69 (-1.50 to +0.08) | 19 / 12 | 24 / 25 | 14.56 |
+| Yoruba | 2,474 | 54.97 | **55.62** | +0.65 (-0.70 to +2.06) | 32 / 33 | 37 / 42 | 55.50 |
+| All | 68,179 | 26.37 | 24.40 | | | 462 / 452 | |
+
+The FastConformers and IndicConformer, the same clips (they had Parakeet's):
+
+| Language | Words | Before | Now | Now - before | Better / worse | Seconds before / now |
+|---|---|---|---|---|---|---|
+| Georgian | 1,659 | 18.08 | **16.94** | -1.15 (-1.96 to -0.36) | 23 / 6 | 12 / 14 |
+| Uzbek | 2,088 | 13.03 | **13.46** | +0.43 (-0.35 to +1.26) | 9 / 12 | 12 / 11 |
+| Arabic | 1,914 | 8.78 | **8.88** | +0.10 (-0.27 to +0.47) | 4 / 7 | 13 / 13 |
+| Armenian | 1,863 | 12.56 | **12.45** | -0.11 (-0.66 to +0.40) | 10 / 8 | 12 / 11 |
+| Belarusian | 2,083 | 14.45 | **13.54** | -0.91 (-1.69 to -0.23) | 19 / 9 | 22 / 22 |
+| Kazakh | 1,693 | 10.51 | **10.63** | +0.12 (-0.35 to +0.58) | 5 / 8 | 13 / 13 |
+| Hindi | 2,500 | 11.68 | **11.12** | -0.56 (-0.97 to -0.16) | 14 / 4 | 15 / 15 |
+| Bengali | 1,829 | 16.07 | **15.47** | -0.60 (-1.26 to +0.00) | 13 / 6 | 15 / 15 |
+| Tamil | 1,715 | 25.83 | **25.01** | -0.82 (-1.73 to +0.12) | 20 / 12 | 15 / 15 |
+| Telugu | 1,554 | 24.77 | **24.77** | +0.00 (-0.71 to +0.73) | 11 / 9 | 14 / 14 |
+| Marathi | 1,988 | 17.66 | **17.30** | -0.35 (-0.84 to +0.10) | 13 / 7 | 15 / 15 |
+| Gujarati | 2,088 | 16.28 | **15.95** | -0.34 (-0.73 to +0.00) | 7 / 2 | 15 / 16 |
+| Kannada | 1,535 | 19.41 | **19.48** | +0.07 (-0.54 to +0.77) | 7 / 6 | 15 / 15 |
+| Malayalam | 1,457 | 30.20 | **28.41** | -1.78 (-3.11 to -0.54) | 19 / 7 | 16 / 16 |
+| Punjabi | 2,410 | 16.85 | **15.81** | -1.04 (-1.90 to -0.17) | 23 / 13 | 14 / 14 |
+| Urdu | 2,827 | 14.33 | **14.57** | +0.25 (-0.19 to +0.71) | 11 / 14 | 12 / 12 |
+| Nepali | 1,827 | 24.41 | **24.25** | -0.16 (-0.89 to +0.53) | 15 / 11 | 14 / 14 |
+| Odia | 1,778 | 22.72 | **22.55** | -0.17 (-0.86 to +0.53) | 12 / 11 | 16 / 15 |
+| Assamese | 2,009 | 20.81 | **20.21** | -0.60 (-1.15 to -0.05) | 15 / 5 | 16 / 17 |
+| All | 36,817 | 17.32 | 16.93 | | | 276 / 276 |
+
+Hebrew: ivrit.ai's Whisper large-v3 (`ivrit-ai/whisper-large-v3`, Apache-2.0) in Whisper large-v3's place, and as the
+language's own model (a Whisper of one language is one since: Bitig and it take the pieces of their file language ID gives
+to another language, here Arabic, which the Arabic FastConformer wrote in Arabic letters). Turkish: Bitig as before, with
+the same change.
+
+| Language | Words | Before | Now | Now - before | Better / worse | Seconds before / now |
+|---|---|---|---|---|---|---|
+| Hebrew | 1,736 | 31.16 | **20.97** | -10.20 (-13.49 to -7.13) | 64 / 7 | 209 / 199 |
+| Turkish | 6,905 | 8.37 | **8.15** | -0.22 (-0.76 to +0.35) | 39 / 34 | 578 / 574 |
+
+## Every language (2026-11-26, arm new99zm)
+
+The README's "Every language: accuracy %" table: 85 of FLEURS's 102 languages, 100 test utterances each (Icelandic
+46), joined into ~10-minute sessions, the MSI. 65 of them are in the two sections above (new99zm's suite and its 19
+European languages; new99zk's 34 languages of their own model). The other 20 ran on new99zm on 2026-11-26
+(`ops/msi/tests/opt/held400.ps1 -Arm new99zm -Limit 100`, queue lines lang-six-zm, lang-rest-zm and lang-sw-zm;
+Swahili fetched first, `fl_fetch5.ps1`; scored by `lang_score.ps1` into `D:\aa-opt\runs\lang_zm100.{txt,json}`). Six
+had never been measured (Azerbaijani, Catalan, Cebuano, Welsh, Occitan, Cantonese), Swahili had no data, and 13 had
+been measured only on older arms or on 400 utterances (Turkish: 8.15 on 400 with new99zk, above; 6.22 on these 100).
+Bootstrap 95 % intervals; "Models": the pieces each model wrote (an utterance can be in several pieces).
+
+| Set | Unit | Error (95 % interval) | Reference words | Models (pieces) |
+|---|---|---|---|---|
+| af | WER | 22.97 (19.19 to 26.88) | 2,177 | Rumble-2-Flash 99, parakeet-ultra 3, whisper-large-v3 2, (none) 1 |
+| az | WER | 21.89 (19.21 to 24.80) | 1,987 | whisper-large-v3 100, Rumble-2-Flash 4 |
+| bs | WER | 12.79 (10.62 to 15.11) | 2,064 | parakeet-ultra 98, whisper-large-v3 3 |
+| ca | WER | 7.24 (5.10 to 9.75) | 2,638 | whisper-large-v3 100 |
+| ceb | WER | 24.98 (22.20 to 27.84) | 2,494 | Rumble-2-Flash 100, whisper-large-v3 2 |
+| cy | WER | 36.54 (32.01 to 41.76) | 2,389 | whisper-large-v3 100, parakeet-ultra 5 |
+| fa | WER | 17.62 (15.13 to 20.27) | 2,253 | Rumble-2-Flash 100 |
+| fil | WER | 13.05 (11.05 to 15.28) | 2,682 | Rumble-2-Flash 100 |
+| id | WER | 5.89 (4.34 to 7.68) | 1,850 | Qwen3-ASR-1.7B-hf 100 |
+| is (46 utterances) | WER | 22.92 (18.63 to 28.54) | 1,008 | Rumble-2-Flash 46 |
+| mk | WER | 12.91 (10.69 to 15.30) | 2,138 | Rumble-2-Flash 100 |
+| ms | WER | 9.94 (7.99 to 11.98) | 1,891 | Rumble-2-Flash 100, Qwen3-ASR-1.7B-hf 1 |
+| nb | WER | 10.22 (8.47 to 12.17) | 2,143 | norwegian-parakeet 100 |
+| oc | WER | 78.83 (75.74 to 81.91) | 2,725 | whisper-large-v3 82, parakeet-ultra 62, omniasr-ctc-1b-v2#ln 19, Rumble-2-Flash 11, Qwen3-ASR-1.7B-hf 8 |
+| sr | WER | 11.74 (9.25 to 14.48) | 2,010 | Rumble-2-Flash 100 |
+| sw | WER | 42.34 (38.00 to 46.96) | 2,161 | whisper-large-v3 99, (none) 1, parakeet-ultra 1 |
+| th | CER | 7.12 (4.76 to 10.29) | 12,498 | Pathumma-parakeet-rnnt-th-0.6b 100 |
+| tr | WER | 6.22 (4.63 to 7.98) | 1,769 | bitig-large-v1.0 100 |
+| vi | WER | 9.87 (7.73 to 12.46) | 3,119 | Qwen3-ASR-1.7B-hf 100 |
+| yue | CER | 19.35 (14.16 to 25.45) | 3,472 | Qwen3-ASR-1.7B-hf 100, Pathumma-parakeet-rnnt-th-0.6b 10, Rumble-2-Flash 1, whisper-large-v3 1 |
 
 ## English: the Open ASR Leaderboard sets
 
@@ -1296,8 +1619,12 @@ change speaker 2.8-7.0 times a minute, so the gate leaves them to the first pass
 worse (WER 9.71; 8.31 against 6.06 on the clean sessions), which is what the gate is for.
 On ICSI the gate leaves cpWER gains unused on Bro021 and Bns001; moving it would need
 meetings not used to judge it. DiCoW writes lower case without punctuation: each word takes
-the cased, punctuated form of the first-pass word it matches. It adds about 4-6 minutes per
-hour of meeting on the RTX 3060 (294-612 s on the ICSI meetings).
+the cased, punctuated form of the first-pass word it matches (or of the first-pass word after
+the one its previous word matched); a capital the first pass gave only for a sentence's or a
+Whisper segment's start is dropped inside a sentence, a word after a sentence end gets one, and
+"i" is "I" (2026-11-23; word errors unchanged; on the six AMI meetings 436 words changed case or
+punctuation, and on five of them lower-case words after a sentence end fell from 412 to 100). It adds about
+4-6 minutes per hour of meeting on the RTX 3060 (294-612 s on the ICSI meetings).
 
 ## Overlapped speech: separation by signal analysis, no learned separator
 
@@ -1389,6 +1716,43 @@ silent stretches adds no false speech in noise.
 
 ## Fine-tuned models (2026-11-14 to 2026-11-16)
 
+**Since 2026-11-25 `configs/finetuned.yaml` holds one language of the fifteen, Galician.** Against the
+default of then the other fourteen are worse or level out of domain (FLEURS and VoxPopuli, "The same on
+400 utterances" above). What this section says of which language is routed to its fine-tune is as it
+stood on the dates it gives; the folders are kept.
+
+On Common Voice, the fine-tunes' own kind of recording, the default of 2026-11-25 (arm new99j) was run
+through the whole pipeline on 400 of the 1,000 test clips each fine-tune was scored on (seed 0; speakers
+in no training set of ours; `ops/msi/tests/opt/cv400.ps1`). Base and fine-tune are Whisper alone on
+each clip, as in the tables below; the pipeline read the clips joined into sessions and writes numbers
+as digits, which Common Voice spells (few clips have one; on the clips without a digit in any of the
+four texts every row says the same, Turkish with smaller numbers: 8.41 / 6.87 / 10.74 on 358):
+
+| Language | Words | Whisper large-v3 | Fine-tune | Now | Now - fine-tune | Now - Whisper |
+|---|---|---|---|---|---|---|
+| Italian | 4,019 | 5.50 | 3.63 | 4.23 | +0.60 (-0.15 to +1.31) | -1.27 (-2.13 to -0.43) |
+| German | 3,802 | 6.08 | 5.00 | 5.52 | +0.53 (-0.32 to +1.38) | -0.55 (-1.41 to +0.38) |
+| Spanish | 3,927 | 3.97 | 3.03 | 3.87 | +0.84 (-0.13 to +2.22) | -0.10 (-1.10 to +1.24) |
+| French | 4,243 | 12.00 | 7.97 | 8.72 | +0.75 (-0.60 to +2.21) | -3.28 (-4.90 to -1.82) |
+| Dutch | 3,552 | 4.19 | 3.04 | 3.94 | +0.90 (+0.22 to +1.63) | -0.25 (-1.00 to +0.47) |
+| Romanian | 2,908 | 13.10 | 9.87 | 13.03 | +3.16 (+1.75 to +4.57) | -0.07 (-1.82 to +1.37) |
+| Finnish | 2,567 | 8.73 | 7.64 | 7.25 | -0.39 (-1.65 to +0.90) | -1.48 (-2.70 to -0.27) |
+| Danish | 3,466 | 13.36 | 11.63 | 14.66 | +3.03 (+1.48 to +4.65) | +1.30 (-0.17 to +2.79) |
+| Japanese (CER) | 7,691 | 19.24 | 14.98 | 9.47 | -5.51 (-6.92 to -4.07) | -9.78 (-11.73 to -8.08) |
+| Georgian | 3,014 | 69.38 | 12.14 | 5.28 | -6.87 (-8.48 to -5.23) | -64.10 (-66.72 to -61.57) |
+| Macedonian | 3,646 | 22.05 | 14.21 | 13.80 | -0.41 (-1.99 to +1.26) | -8.26 (-10.11 to -6.41) |
+| Galician | 3,364 | 13.64 | 2.82 | 10.82 | +8.00 (+6.42 to +9.66) | -2.82 (-4.62 to -0.96) |
+| Turkish, Rumble | 2,388 | 12.23 | 6.45 | 14.66 | +8.21 (+6.08 to +10.49) | +2.43 (+1.00 to +3.91) |
+| Turkish, Bitig (new99k; 55 clips in its training) | 2,388 | 12.23 | 6.45 | 8.54 | +2.09 (+0.69 to +3.52) | -3.69 (-5.76 to -1.76) |
+| Tamil | 2,661 | 51.22 | 34.05 | 37.24 | +3.19 (+1.00 to +5.48) | -13.98 (-16.56 to -11.31) |
+| Swedish | 3,050 | 7.70 | 6.66 | 5.11 | -1.54 (-2.71 to -0.38) | -2.59 (-3.76 to -1.47) |
+
+There the fine-tunes are ahead in Galician, Tamil, Romanian, Danish, Dutch and Turkish;
+level in Italian, German, Spanish, French, Finnish and Macedonian; the default is ahead in Japanese,
+Georgian and Swedish. Some of the models, NVIDIA's at least, were trained on Common Voice of earlier
+years, whose training split can hold clips of today's test split: "now" may flatter them. Rumble's Turkish is behind Whisper large-v3 here too (+2.43, +1.00 to +3.91),
+which is why a Turkish file does not go to it any more.
+
 Whisper large-v3 with a rank-32 LoRA per language (`scripts/finetune/whisper_lora.py`),
 300 h of Common Voice 27 each, one epoch on a Google Cloud A100, number words dropped from
 the training text (`--drop-number-words`); folded into a plain model folder by
@@ -1471,6 +1835,14 @@ to -28.56); without a digit in the reference 78.21 -> 45.22, with one 79.53 -> 5
 -33.68 to -20.01; base wrote a digit in 30 of 400 hypotheses, the fine-tune in none). text2num
 has no Georgian, so FLEURS is scored raw. Both conditions hold: `configs/finetuned.yaml` routes
 Georgian to its fine-tune.
+
+Whisper writes Georgian in about 36 tokens per second of speech, so a 30 s chunk needs about
+1,000 of the decoder's 444 and stops early; 12 of 100 FLEURS utterances kept the shortened text.
+Since 2026-11-23 Georgian chunks are held to 12 s (`stt.max_chunk_sec_by_language`). The full
+pipeline on the A/B suite's 100 FLEURS ka utterances: the fine-tune config 33.63 -> 26.94 %
+(-6.69, -10.67 to -3.20), 954 -> 876 s; the default (base Whisper) 74.80 -> 72.75 % (-2.05,
+-4.49 to +0.24), 969 -> 781 s. A 9 s limit cut more utterances and broke words at the cuts
+(default 2.77 worse than 12 s, -4.80 to -0.62).
 
 Galician (2026-11-17; Common Voice 27 gl) goes to Whisper in the default routing, with the same
 rule. Common Voice gl (1,000 test clips, unseen speakers): 13.19 -> 2.11 % (-11.07, -11.98 to
@@ -1612,6 +1984,35 @@ fine-tune both score 3.68 % (no difference), so the adapter was not exported.
 Indonesian (2026-11-20) is not routed to its fine-tune: through the pipeline -8.55 per utterance
 (-9.67 to -7.47) but -0.62 (-1.32 to +0.05) assignment-blind, an interval that does not stay below
 0.
+
+Finnish (2026-11-23; Common Voice 27 fi, Google Cloud run d04) goes to Qwen3-ASR by default, with
+Portuguese's rule. Common Voice fi (1,000 test clips, unseen speakers): 8.40 -> 7.60 % (-0.80, -1.30
+to -0.30). Through the pipeline against Qwen3-ASR (`bench_pipe.ps1`, 400 FLEURS fi_fi utterances in
+sessions): 37.37 -> 11.62 % per utterance (-25.74, -27.77 to -23.76), assignment-blind -16.91 (-18.46
+to -15.37). Whisper alone, the same 400: 9.73 -> 9.59 % (-0.14, -0.57 to +0.26; no digit in the
+reference 8.68 -> 8.68, with one 13.78 -> 13.09; hypotheses with a digit 78 and 76, references 73).
+text2num has no Finnish, so FLEURS is scored raw. Both conditions hold: `configs/finetuned.yaml`
+routes Finnish to its fine-tune.
+
+Danish (2026-11-24; Common Voice 27 da, Google Cloud run d04) goes to Qwen3-ASR by default, with
+Portuguese's rule. Common Voice da (1,000 test clips, unseen speakers): 12.94 -> 11.96 % (-0.98, -1.54
+to -0.42). Through the pipeline against Qwen3-ASR (`bench_pipe.ps1`, 400 FLEURS da_dk utterances in
+sessions): 40.33 -> 18.99 % per utterance (-21.34, -23.28 to -19.46), assignment-blind -7.17 (-8.53
+to -5.76). Whisper alone, the same 400: 14.59 -> 14.83 % (+0.25, -0.35 to +0.87; no digit in the
+reference 14.11 -> 13.93, with one 16.17 -> 17.84, +1.68, +0.19 to +3.12; hypotheses with a digit 103
+and 103, references 86), numbers as digits on both sides 14.35 -> 14.60 %. The second condition allows
+0.5 points and holds by 0.25, with an interval that reaches past it: `configs/finetuned.yaml` routes
+Danish to its fine-tune.
+
+Hindi (2026-11-23; Common Voice 27 hi, run d04) is not routed to its fine-tune. Common Voice hi:
+28.54 -> 21.74 % (-6.80, -7.58 to -5.97); through the pipeline against Qwen3-ASR 28.87 -> 25.43 % per
+utterance (-3.45, -4.68 to -2.28) but assignment-blind 20.36 -> 25.39 % (+5.02, +4.28 to +5.80):
+Qwen3-ASR writes no word timings for Hindi, so per utterance its words are charged to the
+neighbouring utterances, and once that is set aside it is the better of the two. The fine-tune's
+extra errors are substitutions (1,525 -> 2,045 of 9,718 reference words; deletions 130 -> 103), most
+of them Hindi spelt as it sounds: "है" for FLEURS's "हैं" (23 more), a long ī for a short i
+("अग्नी", "हानी", "द्वनी" for "ध्वनि"), स for श ("सामिल"), छ or श for क्ष ("छेत्र", "शेत्रों"),
+and no candrabindu or nukta ("हालाकि", "चीज", "ज्यादा"). The first condition fails.
 
 The English accent model (CommonAccent's ECAPA trained whole on Common Voice English
 accents, `ecapa_finetune.py`, run f3): on 4,206 test clips of 1,111 held-out speakers, clip

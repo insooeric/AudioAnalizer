@@ -147,6 +147,9 @@ class Context:
     speaker_language: dict[str, S.SpeakerLanguage] = field(default_factory=dict)
     language_support: list[S.LanguageSupport] = field(default_factory=list)
 
+    # word_delivery: stt idx -> each word's delivery (None: no speaker for the word)
+    word_delivery: dict[int, list[S.WordDelivery | None]] = field(default_factory=dict)
+
     # interaction
     turns: list[Turn] = field(default_factory=list)
     interaction_by_speaker: dict[str, S.Interaction] = field(default_factory=dict)
@@ -155,6 +158,12 @@ class Context:
 
     # audio_events (None: not computed)
     audio_events: S.AudioEvents | None = None
+
+    # emotion (trained models on the voice and the words)
+    segment_emotion: dict[int, S.Emotion] = field(default_factory=dict)  # stt idx -> emotion
+    word_emotion: dict[int, list[S.Emotion | None]] = field(default_factory=dict)  # stt idx -> per word
+    emotion_by_speaker: dict[str, S.SpeakerEmotion] = field(default_factory=dict)
+    emotion: S.EmotionOverview | None = None
 
     # main_speaker
     main_speaker_candidates: list[S.MainSpeakerCandidate] = field(default_factory=list)

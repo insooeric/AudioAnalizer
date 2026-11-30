@@ -5,12 +5,12 @@ device: auto
 offline: true
 
 stt:
-  backend: tiered                # es de it ja: Whisper, pt: Qwen3-ASR, en fr: Granite, rest: Qwen3-ASR -> Whisper
+  backend: tiered                # da sv no: a Parakeet of their own, tr: Bitig, he: ivrit.ai's Whisper, 25 European languages: Parakeet, ar be hy ka kk uz: FastConformer, 13 of India: IndicConformer, am ha jv km lb ln lo mi mn my ps sd sn so tg yo: omniASR, ja: Haas, th: Pathumma, af el fa gl is mk ms mt sr tl: Rumble, rest: Qwen3-ASR -> Whisper
   model: openai/whisper-large-v3 # the Whisper tier (transformers)
   keywords: []                   # names / jargon to bias recognition towards
   per_language_models: {}        # e.g. { "sw": "<a Whisper fine-tune repo or folder>" }
   target_speaker:
-    backend: dicow               # DiCoW per diarized speaker, English conversation (CC-BY-4.0)
+    backend: pandemonium         # each diarized speaker's words, English conversation (CC-BY-4.0); dicow; none
 
 diarization:
   backend: pyannote
@@ -30,3 +30,11 @@ text:
 audio_events:
   backend: ast                   # laughter, applause, music ...: AudioSet tagger (BSD-3-Clause)
   laughter_backend: none         # jrgillick: conversational laughter (MIT); off: false laughs on speeches
+
+emotion:                         # every label's probability per segment, word, speaker
+  voice_backend: transformers    # Aniemore/wav2vec2-xlsr-53-emotion-v1-crosslingual: 7 labels, any language (Apache-2.0)
+  text_backend: transformers     # Horizon-Labs/multilingual-emotions-base: 28 GoEmotions labels, 36 languages (Apache-2.0)
+  word_window_sec: 1.5           # a word's voice emotion: this window centred on it
+  text_context_words: 3          # a word's text emotion: it and this many words either side
+  speaker_norm: auto             # a model with a speaker head reads each speaker against their own mean voice (speaker decoupling)
+  combined_voice_weight: 0.35    # voice + text as one Ekman-7 distribution, where both models' labels map (not these two)

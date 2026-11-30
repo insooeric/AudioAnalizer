@@ -90,7 +90,7 @@
       "additionalProperties": false,
       "properties": {
         "method": {
-          "default": "speaker-relative prosodic arousal (no trained emotion model)",
+          "default": "speaker-relative prosodic arousal",
           "title": "Method",
           "type": "string"
         },
@@ -156,21 +156,6 @@
           },
           "title": "Arousal Timeline",
           "type": "array"
-        },
-        "model_emotion": {
-          "anyOf": [
-            {
-              "additionalProperties": {
-                "type": "number"
-              },
-              "type": "object"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Model Emotion"
         },
         "group_relative": {
           "anyOf": [
@@ -1255,6 +1240,403 @@
         "total_per_minute"
       ],
       "title": "Disfluencies",
+      "type": "object"
+    },
+    "Emotion": {
+      "additionalProperties": false,
+      "description": "One stretch's emotion probabilities, every label of each model; None: that model did\nnot run on it (no model, no words, too little audio).",
+      "properties": {
+        "voice": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text"
+        },
+        "combined": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Combined"
+        },
+        "fine": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fine"
+        },
+        "voice_confident_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Confident At"
+        }
+      },
+      "title": "Emotion",
+      "type": "object"
+    },
+    "EmotionOverview": {
+      "additionalProperties": false,
+      "description": "The whole recording: the models, their labels and the mixes over every speaker.",
+      "properties": {
+        "voice_method": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Method"
+        },
+        "voice_speaker_norm": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Speaker Norm"
+        },
+        "text_method": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Method"
+        },
+        "combined_method": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Combined Method"
+        },
+        "fine_method": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fine Method"
+        },
+        "voice_labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Voice Labels",
+          "type": "array"
+        },
+        "text_labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Text Labels",
+          "type": "array"
+        },
+        "combined_labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Combined Labels",
+          "type": "array"
+        },
+        "fine_labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Fine Labels",
+          "type": "array"
+        },
+        "fine_family": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fine Family"
+        },
+        "text_thresholds": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Thresholds"
+        },
+        "voice_selective": {
+          "items": {
+            "$ref": "#/$defs/SelectiveLanguage"
+          },
+          "title": "Voice Selective",
+          "type": "array"
+        },
+        "voice_selective_method": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Selective Method"
+        },
+        "word_window_sec": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Word Window Sec"
+        },
+        "text_context_words": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Context Words"
+        },
+        "voice_mix": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Mix"
+        },
+        "voice_top": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Top"
+        },
+        "voice_sec": {
+          "default": 0.0,
+          "title": "Voice Sec",
+          "type": "number"
+        },
+        "voice_top_share": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Top Share"
+        },
+        "text_mean": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Mean"
+        },
+        "text_mix": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Mix"
+        },
+        "text_top": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Top"
+        },
+        "text_words": {
+          "default": 0,
+          "title": "Text Words",
+          "type": "integer"
+        },
+        "combined_mix": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Combined Mix"
+        },
+        "combined_top": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Combined Top"
+        },
+        "fine_mix": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fine Mix"
+        },
+        "fine_top": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fine Top"
+        }
+      },
+      "title": "EmotionOverview",
       "type": "object"
     },
     "Fillers": {
@@ -2365,6 +2747,17 @@
           ],
           "default": null
         },
+        "text_emotion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "audio_events": {
           "anyOf": [
             {
@@ -2495,6 +2888,17 @@
           "title": "Overlaps With",
           "type": "array"
         },
+        "emotion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Emotion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "words": {
           "items": {
             "$ref": "#/$defs/Word"
@@ -2512,6 +2916,165 @@
         "text"
       ],
       "title": "Segment",
+      "type": "object"
+    },
+    "SelectiveLanguage": {
+      "additionalProperties": false,
+      "description": "How far the voice model's labels can be trusted in one language of the recording, from the\nmodel's own tests on human-labelled clips of that language (its selective_thresholds.json).",
+      "properties": {
+        "language": {
+          "title": "Language",
+          "type": "string"
+        },
+        "seconds": {
+          "default": 0.0,
+          "title": "Seconds",
+          "type": "number"
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "enum": [
+                "A",
+                "B"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tier"
+        },
+        "measured": {
+          "default": false,
+          "title": "Measured",
+          "type": "boolean"
+        },
+        "test_clips": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Test Clips"
+        },
+        "test_speakers": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Test Speakers"
+        },
+        "test_top1": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Test Top1"
+        },
+        "threshold_95": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Threshold 95"
+        },
+        "threshold_85": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Threshold 85"
+        },
+        "coverage_95": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Coverage 95"
+        },
+        "precision_95": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Precision 95"
+        },
+        "coverage_85": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Coverage 85"
+        },
+        "precision_85": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Precision 85"
+        }
+      },
+      "required": [
+        "language"
+      ],
+      "title": "SelectiveLanguage",
       "type": "object"
     },
     "Speaker": {
@@ -2625,6 +3188,17 @@
         },
         "affect": {
           "$ref": "#/$defs/Affect"
+        },
+        "emotion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpeakerEmotion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -2643,6 +3217,192 @@
         "affect"
       ],
       "title": "Speaker",
+      "type": "object"
+    },
+    "SpeakerEmotion": {
+      "additionalProperties": false,
+      "description": "A speaker's emotion over their segments.",
+      "properties": {
+        "voice_mix": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Mix"
+        },
+        "voice_top": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Top"
+        },
+        "voice_sec": {
+          "default": 0.0,
+          "title": "Voice Sec",
+          "type": "number"
+        },
+        "voice_top_share": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Top Share"
+        },
+        "text_mean": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Mean"
+        },
+        "text_mix": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Mix"
+        },
+        "text_top": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Top"
+        },
+        "text_words": {
+          "default": 0,
+          "title": "Text Words",
+          "type": "integer"
+        },
+        "combined_mix": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Combined Mix"
+        },
+        "combined_top": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Combined Top"
+        },
+        "fine_mix": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fine Mix"
+        },
+        "fine_top": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fine Top"
+        },
+        "voice_centre": {
+          "anyOf": [
+            {
+              "enum": [
+                "speaker",
+                "recording"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Centre"
+        },
+        "voice_centre_own": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Centre Own"
+        }
+      },
+      "title": "SpeakerEmotion",
       "type": "object"
     },
     "SpeakerLanguage": {
@@ -3082,6 +3842,28 @@
             }
           ],
           "title": "Confidence"
+        },
+        "emotion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Emotion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WordDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -3092,12 +3874,249 @@
       ],
       "title": "Word",
       "type": "object"
+    },
+    "WordDelivery": {
+      "additionalProperties": false,
+      "description": "How the word itself was said, from prosody alone (no trained model); see \"Word\ndelivery\". z-scores are robust z against the speaker's own words. None where the word has\ntoo little of the speaker's own (non-overlapped, voiced) audio or the speaker too few words.",
+      "properties": {
+        "intensity_peak_db": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Intensity Peak Db"
+        },
+        "intensity_rel_db": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Intensity Rel Db"
+        },
+        "f0_peak_rel_semitones": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "F0 Peak Rel Semitones"
+        },
+        "f0_movement_semitones": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "F0 Movement Semitones"
+        },
+        "spectral_tilt_db": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Spectral Tilt Db"
+        },
+        "duration_ratio": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Duration Ratio"
+        },
+        "intensity_contrast_db": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Intensity Contrast Db"
+        },
+        "f0_contrast_semitones": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "F0 Contrast Semitones"
+        },
+        "intensity_z": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Intensity Z"
+        },
+        "f0_z": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "F0 Z"
+        },
+        "tilt_z": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tilt Z"
+        },
+        "duration_z": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Duration Z"
+        },
+        "emphasis_index": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Emphasis Index"
+        },
+        "is_emphasized": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Is Emphasized"
+        },
+        "own_group": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WordGroupNorm"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "listener_group": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WordGroupNorm"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "WordDelivery",
+      "type": "object"
+    },
+    "WordGroupNorm": {
+      "additionalProperties": false,
+      "description": "A word's rise against one accent group's norm (data/norms/prosody_by_accent.json).",
+      "properties": {
+        "group": {
+          "title": "Group",
+          "type": "string"
+        },
+        "intensity_z": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Intensity Z"
+        },
+        "f0_z": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "F0 Z"
+        }
+      },
+      "required": [
+        "group"
+      ],
+      "title": "WordGroupNorm",
+      "type": "object"
     }
   },
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "default": "0.5.0",
+      "default": "0.9.0",
       "title": "Schema Version",
       "type": "string"
     },
@@ -3147,6 +4166,17 @@
       "anyOf": [
         {
           "$ref": "#/$defs/AudioEvents"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "emotion": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EmotionOverview"
         },
         {
           "type": "null"

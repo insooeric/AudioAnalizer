@@ -19,6 +19,7 @@ def MQ(monkeypatch):
     monkeypatch.setattr(mq.Qwen3ASRModel, "get_audio_features", mq.Qwen3ASRModel.get_audio_features)
     monkeypatch.setattr(Q, "_installed", None)
     monkeypatch.setattr(Q, "enabled", True)
+    monkeypatch.setattr(Q, "packed", True)
     monkeypatch.setattr(Q, "_CU", {})
     monkeypatch.delenv(Q.ENV, raising=False)
     return mq
@@ -75,6 +76,94 @@ def test_the_encoder_given_cpu_windows_gives_the_same_numbers(MQ):
         given, syncs_given = run(cu_seqlens=cu)
         assert torch.equal(own, given)
         assert syncs_given < syncs_own
+
+
+def test_clips_padded_together_are_given_to_the_encoder_some_at_a_time(MQ, monkeypatch):
+    import torch
+
+    assert Q.parts([300, 170, 900], 100) == [(0, 3, 900)]
+    monkeypatch.setattr(Q, "FRAMES", 600)
+    assert Q.parts([300, 170, 900, 30], 100) == [(0, 2, 300), (2, 3, 900), (3, 4, 100)]
+    assert Q.parts([0, 101], 100) == [(0, 2, 200)]
+    monkeypatch.setattr(Q, "packed", False)
+    Q.install()
+    enc = _encoder(MQ)
+    model = types.SimpleNamespace(audio_tower=enc, multi_modal_projector=lambda h: h * 2)
+    feats, mask = _inputs()
+    feats, mask = torch.cat([feats, feats.flip(-1)]), torch.cat([mask, mask])
+    dev = mask.clone()
+    Q.remember(types.SimpleNamespace(model=model), mask, dev)
+    calls, forward = [], enc.forward
+    enc.forward = lambda input_features, input_features_mask, **kw: calls.append(
+        (tuple(input_features.shape), kw["cu_seqlens"].tolist())) or forward(input_features, input_features_mask, **kw)
+    with torch.inference_mode():
+        out = MQ.Qwen3ASRModel.get_audio_features(model, feats, dev, return_dict=True)
+        alone = [forward(feats[k:k + 1], mask[k:k + 1]).last_hidden_state for k in range(4)]
+    assert [shape for shape, _ in calls] == [(2, 16, 300), (2, 16, 300)]  # 300 + 170 frames, twice
+    assert calls[0][1] == calls[1][1] and calls[0][1][-1] == len(alone[0]) + len(alone[1])
+    together = torch.cat(alone)
+    assert out.last_hidden_state.shape == together.shape
+    assert torch.allclose(out.last_hidden_state, together, atol=1e-5)
+    assert torch.equal(out.pooler_output, out.last_hidden_state * 2)
+    monkeypatch.setattr(Q, "FRAMES", 100)
+    calls.clear()
+    with torch.inference_mode():
+        out = MQ.Qwen3ASRModel.get_audio_features(model, feats, dev, return_dict=True)
+    assert [shape for shape, _ in calls] == [(1, 16, 300), (1, 16, 200), (1, 16, 300), (1, 16, 200)]
+    assert torch.allclose(out.last_hidden_state, together, atol=1e-5)
+
+
+def test_the_encoders_modules_run_over_all_the_clips_give_its_numbers(MQ, monkeypatch):
+    import torch
+
+    if not Q.install():
+        pytest.skip("another transformers file than the one _qwen_cu was read against")
+    enc = _encoder(MQ)
+    feats = torch.randn(4, 16, 900, generator=torch.manual_seed(2))
+    mask = torch.zeros(4, 900, dtype=torch.long)
+    for row, n in enumerate((900, 430, 30, 400)):  # windows of 400 frames: 2 + a rest, 1 + a rest, a rest, 1
+        mask[row, :n] = 1
+        feats[row, :, n:] = 0
+    cu = Q.cpu_cu_seqlens(enc, mask)
+    assert len({int(x) for x in cu.diff()}) > 2
+    with torch.inference_mode():
+        want = enc(feats, mask, cu_seqlens=cu).last_hidden_state
+        assert torch.allclose(Q.encode(enc, feats, mask, cu), want, atol=1e-5)
+        monkeypatch.setattr(Q, "FRAMES", 300)  # three chunks at a time through the convolutions
+        assert torch.allclose(Q.encode(enc, feats, mask, cu), want, atol=1e-5)
+        one = enc(feats[:1], mask[:1], cu_seqlens=Q.cpu_cu_seqlens(enc, mask[:1])).last_hidden_state
+        assert torch.allclose(Q.encode(enc, feats[:1], mask[:1], Q.cpu_cu_seqlens(enc, mask[:1])), one, atol=1e-5)
+        # through get_audio_features: the encoder's own forward is not run, its last norm (the CTC head's) once
+        model = types.SimpleNamespace(audio_tower=enc, multi_modal_projector=lambda h: h * 2)
+        dev = mask.clone()
+        assert Q.remember(types.SimpleNamespace(model=model), mask, dev)
+        heard, forward = [], enc.forward
+        enc.ln_post.register_forward_hook(lambda _m, _a, out: heard.append(out))
+        enc.forward = None
+        out = MQ.Qwen3ASRModel.get_audio_features(model, feats, dev, return_dict=True)
+        assert torch.allclose(out.last_hidden_state, want, atol=1e-5) and len(heard) == 1
+        assert torch.equal(out.pooler_output, out.last_hidden_state * 2)
+        enc.forward = forward
+        # asked for more than that, or under another attention, it runs
+        ran = []
+        monkeypatch.setattr(Q, "FRAMES", 10 ** 6)
+        enc.forward = lambda *a, **kw: ran.append(1) or forward(*a, **kw)
+        MQ.Qwen3ASRModel.get_audio_features(model, feats, dev, return_dict=True, output_hidden_states=True)
+        assert len(ran) == 1
+        enc.config._attn_implementation = "eager"
+        MQ.Qwen3ASRModel.get_audio_features(model, feats, dev, return_dict=True)
+        assert len(ran) == 2
+    if torch.cuda.is_available():
+        enc = _encoder(MQ).cuda().to(torch.bfloat16)
+        f = feats.cuda().to(torch.bfloat16)
+        with torch.inference_mode():
+            want = enc(f, mask.cuda(), cu_seqlens=cu).last_hidden_state
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                got = Q.encode(enc, f, mask, cu)
+            finally:
+                torch.cuda.set_sync_debug_mode("default")
+        assert torch.allclose(got.float(), want.float(), atol=0.05)
 
 
 def _fake_model(mq, attn="sdpa"):

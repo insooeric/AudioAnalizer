@@ -24,16 +24,22 @@ stream when ``from_pretrained`` hands it back, and closes the files (opt-fl2, 20
 Whisper large-v3, Granite, Qwen3-ASR, the aligner and DiCoW 8.26 -> 7.13 s, every load the
 same bit for bit; opening the file per tensor was most of the difference). A read made after
 its block has ended opens the file itself and waits for its own copies, as before.
-AUDIOANALIZER_FASTLOAD=0 turns it off.
+
+The patterns transformers compiles for every weight's name (a WeightRenaming each, which is asked for
+none of them: 550 to 1,259 a model, and re's cache keeps 512) are compiled when they are first used
+(2026-11-25). AUDIOANALIZER_FASTLOAD=0 turns all of it off.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
+import re
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Self
 
 ENV = "AUDIOANALIZER_FASTLOAD"
@@ -73,6 +79,40 @@ def engaged(device: Any) -> Iterator[None]:
         yield
     finally:
         _engaged.load = before
+        load.finish()
+
+
+def read_file(path: str, device: Any, made: Callable[[str, Any], Any], *, threads: int = 4,
+              ) -> dict[str, Any] | None:
+    """Every tensor of a safetensors file as ``made(key, tensor)`` of it on a CUDA device, read
+    as above by `threads` threads (``safe_open`` onto the device maps the file: all of it counts
+    as this process's memory while it is read); None when it cannot be: another device, a dtype
+    or a header this does not know, a read that failed."""
+    target = _cuda_device(device) if enabled() else None
+    if target is None:
+        return None
+    try:
+        base, entries = _header(path)
+        todo = {}
+        for key, e in entries.items():
+            dtype, shape = _torch_dtype(e["dtype"]), tuple(e["shape"])
+            begin, end = e["data_offsets"]
+            if dtype is None or end - begin != math.prod(shape) * dtype.itemsize:
+                return None
+            todo[key] = (base + begin, end - begin, dtype, shape)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    load = _Load(target)
+
+    def read(key: str):
+        return made(key, _read(path, *todo[key], load))
+
+    try:
+        with ThreadPoolExecutor(threads, thread_name_prefix="weights") as pool:
+            return dict(zip(todo, pool.map(read, todo), strict=True))
+    except Exception:  # noqa: BLE001 - the caller's own way, whatever went wrong here
+        return None
+    finally:
         load.finish()
 
 
@@ -141,12 +181,49 @@ def _cuda_device(device: Any):
         return None
 
 
+class _Later:
+    """A pattern compiled when it is first asked for anything."""
+
+    __slots__ = ("_args", "_made")
+
+    def __init__(self, *args: Any) -> None:
+        self._args, self._made = args, None
+
+    def __getattr__(self, name: str) -> Any:
+        made = self._made
+        if made is None:
+            made = self._made = re.compile(*self._args)
+        return getattr(made, name)
+
+    def __copy__(self) -> Self:  # as a pattern
+        return self
+
+    def __deepcopy__(self, _memo: Any) -> Self:
+        return self
+
+
+class _Re:
+    """A module's `re`: every name is re's own, but that its patterns are compiled later."""
+
+    compile = staticmethod(_Later)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(re, name)
+
+
 def _install() -> bool:
     """Wrap ``transformers.modeling_utils.safe_open`` once; False when it cannot be."""
     try:
         import transformers.modeling_utils as mu
     except ImportError:
         return False
+    try:
+        import transformers.core_model_loading as cml
+
+        if getattr(cml, "re", None) is re:
+            cml.re = _Re()
+    except ImportError:
+        pass
     current = getattr(mu, "safe_open", None)
     if current is None:
         return False

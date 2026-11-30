@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.5.0",
+  "schema_version": "0.9.0",
   "analysis": {
     "analyzer_version": "0.1.0",
     "created_at": "2026-11-07T16:30:00Z",
@@ -7,7 +7,7 @@
     "stage_times_sec": {
       "ingest": 6.1, "vad": 2.4, "audio_quality": 3.9, "diarization": 21.7,
       "language_id": 4.2, "stt": 88.5, "align": 0.1, "prosody": 11.8, "interaction": 0.2,
-      "audio_events": 9.6, "text_metrics": 3.3, "main_speaker": 0.0
+      "audio_events": 9.6, "emotion": 6.2, "text_metrics": 3.3, "main_speaker": 0.0
     },
     "device": "cuda",
     "pipeline": {
@@ -40,7 +40,8 @@
         "languages": ["en"]
       },
       "prosody": {"name": "audioanalizer.dsp"},
-      "emotion": null,
+      "emotion": {"name": "voice-emotion", "model": "Aniemore/wav2vec2-xlsr-53-emotion-v1-crosslingual", "dtype": "float16"},
+      "text_emotion": {"name": "text-emotion", "model": "Horizon-Labs/multilingual-emotions-base", "dtype": "float16"},
       "audio_events": {"name": "ast", "model": "MIT/ast-finetuned-audioset-10-10-0.4593", "dtype": "float16"},
       "laughter": null
     },
@@ -313,7 +314,7 @@
         "sentiment": {"positive": 0.52, "neutral": 0.41, "negative": 0.07}
       },
       "affect": {
-        "method": "speaker-relative prosodic arousal (no trained emotion model)",
+        "method": "speaker-relative prosodic arousal",
         "baseline": {
           "f0_median_semitones": 26.23,
           "f0_mad_semitones": 1.8,
@@ -354,8 +355,17 @@
             "rate_z_global": 0.4,
             "arousal_index": 0.1
           }
-        ],
-        "model_emotion": null
+        ]
+      },
+      "emotion": {
+        "voice_mix": {"anger": 0.009, "disgust": 0.0096, "enthusiasm": 0.0752, "fear": 0.0344, "happiness": 0.0261, "neutral": 0.7334, "sadness": 0.1123},
+        "voice_top": "neutral",
+        "voice_sec": 40.977,
+        "voice_top_share": {"anger": 0.0, "disgust": 0.0, "enthusiasm": 0.0, "fear": 0.0, "happiness": 0.0, "neutral": 1.0, "sadness": 0.0},
+        "text_mean": {"admiration": 0.0327, "amusement": 0.0004, "anger": 0.0019, "annoyance": 0.0055, "approval": 0.0551, "caring": 0.0043, "confusion": 0.0017, "curiosity": 0.0031, "desire": 0.0048, "disappointment": 0.0063, "disapproval": 0.0119, "disgust": 0.0032, "embarrassment": 0.001, "excitement": 0.0007, "fear": 0.002, "gratitude": 0.0004, "grief": 0.065, "joy": 0.0006, "love": 0.0003, "nervousness": 0.0018, "optimism": 0.0035, "pride": 0.0005, "realization": 0.0356, "relief": 0.0002, "remorse": 0.0011, "sadness": 0.0557, "surprise": 0.001, "neutral": 0.8137},
+        "text_mix": {"admiration": 0.0294, "amusement": 0.0004, "anger": 0.0017, "annoyance": 0.0049, "approval": 0.0495, "caring": 0.0039, "confusion": 0.0015, "curiosity": 0.0027, "desire": 0.0043, "disappointment": 0.0056, "disapproval": 0.0107, "disgust": 0.0029, "embarrassment": 0.0009, "excitement": 0.0006, "fear": 0.0018, "gratitude": 0.0004, "grief": 0.0584, "joy": 0.0005, "love": 0.0003, "nervousness": 0.0016, "optimism": 0.0032, "pride": 0.0005, "realization": 0.032, "relief": 0.0002, "remorse": 0.001, "sadness": 0.05, "surprise": 0.0009, "neutral": 0.7303},
+        "text_top": "neutral",
+        "text_words": 84
       }
     }
   ],
@@ -375,9 +385,18 @@
         "is_backchannel": false,
         "is_question": false,
         "overlaps_with": [],
+        "emotion": {
+          "voice": {"anger": 0.0108, "disgust": 0.0051, "enthusiasm": 0.1453, "fear": 0.0286, "happiness": 0.028, "neutral": 0.7213, "sadness": 0.0609},
+          "voice_confident_at": 0.85,
+          "text": {"admiration": 0.0017, "amusement": 0.0001, "anger": 0.0007, "annoyance": 0.0026, "approval": 0.0605, "caring": 0.0001, "confusion": 0.0012, "curiosity": 0.0003, "desire": 0.0015, "disappointment": 0.001, "disapproval": 0.0085, "disgust": 0.0005, "embarrassment": 0.0002, "excitement": 0.0001, "fear": 0.0002, "gratitude": 0.0001, "grief": 0.0001, "joy": 0.0003, "love": 0.0, "nervousness": 0.0001, "optimism": 0.0005, "pride": 0.0003, "realization": 0.0181, "relief": 0.0, "remorse": 0.0003, "sadness": 0.0004, "surprise": 0.0, "neutral": 0.9216}
+        },
         "words": [
-          {"text": "네,", "start_sec": 2.1, "end_sec": 2.4, "confidence": null},
-          {"text": "그럼", "start_sec": 2.6, "end_sec": 2.9, "confidence": null}
+          {"text": "네,", "start_sec": 2.1, "end_sec": 2.4, "confidence": null,
+           "emotion": {"voice": {"anger": 0.0119, "disgust": 0.0058, "enthusiasm": 0.1268, "fear": 0.0471, "happiness": 0.038, "neutral": 0.6441, "sadness": 0.1262},
+                       "text": {"admiration": 0.0012, "amusement": 0.0007, "anger": 0.0013, "annoyance": 0.0028, "approval": 0.0357, "caring": 0.0007, "confusion": 0.0005, "curiosity": 0.0004, "desire": 0.0008, "disappointment": 0.0012, "disapproval": 0.001, "disgust": 0.0002, "embarrassment": 0.0001, "excitement": 0.0002, "fear": 0.0001, "gratitude": 0.0003, "grief": 0.0003, "joy": 0.0009, "love": 0.0004, "nervousness": 0.0, "optimism": 0.0037, "pride": 0.0001, "realization": 0.0054, "relief": 0.0001, "remorse": 0.0, "sadness": 0.0008, "surprise": 0.0002, "neutral": 0.9536}}},
+          {"text": "그럼", "start_sec": 2.6, "end_sec": 2.9, "confidence": null,
+           "emotion": {"voice": {"anger": 0.0132, "disgust": 0.0055, "enthusiasm": 0.1618, "fear": 0.0435, "happiness": 0.0375, "neutral": 0.6341, "sadness": 0.1045},
+                       "text": {"admiration": 0.0012, "amusement": 0.0007, "anger": 0.0013, "annoyance": 0.0028, "approval": 0.0357, "caring": 0.0007, "confusion": 0.0005, "curiosity": 0.0004, "desire": 0.0008, "disappointment": 0.0012, "disapproval": 0.001, "disgust": 0.0002, "embarrassment": 0.0001, "excitement": 0.0002, "fear": 0.0001, "gratitude": 0.0003, "grief": 0.0003, "joy": 0.0009, "love": 0.0004, "nervousness": 0.0, "optimism": 0.0037, "pride": 0.0001, "realization": 0.0054, "relief": 0.0001, "remorse": 0.0, "sadness": 0.0008, "surprise": 0.0002, "neutral": 0.9536}}}
         ]
       }
     ]
@@ -426,5 +445,31 @@
     ],
     "count_by_type": {"laughter": 6, "applause": 1, "cheering": 0, "music": 0, "cough": 2, "crying": 0, "phone": 0},
     "total_sec_by_type": {"laughter": 14.0, "applause": 8.6, "cheering": 0.0, "music": 0.0, "cough": 4.0, "crying": 0.0, "phone": 0.0}
+  },
+  "emotion": {
+    "voice_method": "speech emotion classifier on the voice: softmax over its labels; a word's in a 1.5 s window centred on it",
+    "text_method": "an independent sigmoid per label (multi-label) of a text emotion classifier on the transcript; a word's with 3 words either side",
+    "voice_labels": ["anger", "disgust", "enthusiasm", "fear", "happiness", "neutral", "sadness"],
+    "text_labels": ["admiration", "amusement", "anger", "annoyance", "approval", "caring", "confusion", "curiosity", "desire", "disappointment", "disapproval", "disgust", "embarrassment", "excitement", "fear", "gratitude", "grief", "joy", "love", "nervousness", "optimism", "pride", "realization", "relief", "remorse", "sadness", "surprise", "neutral"],
+    "text_thresholds": {"admiration": 0.34, "amusement": 0.32, "anger": 0.32, "annoyance": 0.14, "approval": 0.22, "caring": 0.2, "confusion": 0.2, "curiosity": 0.34, "desire": 0.32, "disappointment": 0.18, "disapproval": 0.26, "disgust": 0.38, "embarrassment": 0.38, "excitement": 0.3, "fear": 0.26, "gratitude": 0.5, "grief": 0.54, "joy": 0.28, "love": 0.3, "nervousness": 0.08, "optimism": 0.44, "pride": 0.16, "realization": 0.14, "relief": 0.06, "remorse": 0.28, "sadness": 0.3, "surprise": 0.4, "neutral": 0.32},
+    "word_window_sec": 1.5,
+    "text_context_words": 3,
+    "voice_mix": {"anger": 0.0173, "disgust": 0.0106, "enthusiasm": 0.1019, "fear": 0.0535, "happiness": 0.0299, "neutral": 0.6546, "sadness": 0.1322},
+    "voice_top": "neutral",
+    "voice_sec": 114.229,
+    "voice_top_share": {"anger": 0.0, "disgust": 0.0, "enthusiasm": 0.0802, "fear": 0.0, "happiness": 0.0, "neutral": 0.9198, "sadness": 0.0},
+    "text_mean": {"admiration": 0.0155, "amusement": 0.0002, "anger": 0.0022, "annoyance": 0.0077, "approval": 0.0905, "caring": 0.0706, "confusion": 0.0015, "curiosity": 0.0018, "desire": 0.0022, "disappointment": 0.0034, "disapproval": 0.0096, "disgust": 0.0027, "embarrassment": 0.0023, "excitement": 0.0012, "fear": 0.0203, "gratitude": 0.0005, "grief": 0.0257, "joy": 0.0008, "love": 0.0002, "nervousness": 0.001, "optimism": 0.0046, "pride": 0.0005, "realization": 0.0395, "relief": 0.0003, "remorse": 0.0006, "sadness": 0.0223, "surprise": 0.0007, "neutral": 0.78},
+    "text_mix": {"admiration": 0.014, "amusement": 0.0002, "anger": 0.002, "annoyance": 0.0069, "approval": 0.0816, "caring": 0.0637, "confusion": 0.0014, "curiosity": 0.0016, "desire": 0.002, "disappointment": 0.0031, "disapproval": 0.0086, "disgust": 0.0024, "embarrassment": 0.0021, "excitement": 0.0011, "fear": 0.0183, "gratitude": 0.0005, "grief": 0.0232, "joy": 0.0007, "love": 0.0002, "nervousness": 0.0009, "optimism": 0.0042, "pride": 0.0004, "realization": 0.0356, "relief": 0.0002, "remorse": 0.0005, "sadness": 0.0201, "surprise": 0.0006, "neutral": 0.7038},
+    "text_top": "neutral",
+    "text_words": 213,
+    "voice_selective_method": "on the voice model's own tests, human-labelled clips per language (mostly acted or elicited speech): the top probability at which its labels were 95 % (85 %) right; a stretch whose top probability reaches its language's threshold has voice_confident_at 0.95 (0.85). coverage / precision: the threshold fitted on half the test speakers, applied to the other half. Conversation is harder than those tests, so read them as upper bounds",
+    "voice_selective": [
+      {"language": "ko", "seconds": 101.3, "tier": "A", "measured": true, "test_clips": 200, "test_speakers": 10, "test_top1": 0.825,
+       "threshold_95": 0.785, "threshold_85": 0.3791, "coverage_95": 0.47, "precision_95": 0.9574, "coverage_85": 0.925, "precision_85": 0.8378},
+      {"language": "en", "seconds": 12.9, "tier": "A", "measured": true, "test_clips": 2620, "test_speakers": 76, "test_top1": 0.5229,
+       "threshold_95": 0.9922, "threshold_85": 0.8486, "coverage_95": 0.0733, "precision_95": 0.8542, "coverage_85": 0.1321, "precision_85": 0.8468},
+      {"language": "vi", "seconds": 4.2, "tier": "A", "measured": false, "test_clips": null, "test_speakers": null, "test_top1": null,
+       "threshold_95": null, "threshold_85": null, "coverage_95": null, "precision_95": null, "coverage_85": null, "precision_85": null}
+    ]
   }
 }

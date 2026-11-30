@@ -487,6 +487,55 @@ def test_m4a_audio_only_is_decoded_through_media_foundation(tmp_path):
     assert np.corrcoef(y[:, 0], y[:, 1])[0, 1] > 0.99
 
 
+def test_the_aac_channel_configuration_is_read_from_the_media_type_s_user_data():
+    head = bytes(12)  # HEAACWAVEINFO past WAVEFORMATEX, payload type 0: raw AAC
+    # a MELD clip's (FFmpeg's 6.0 layout, in a program config element), 5.1, stereo
+    assert winmf.aac_channel_config(head + bytes.fromhex("1180 04c8 4400 2000 c40d")) == 0
+    assert winmf.aac_channel_config(head + bytes.fromhex("11b0 56e5 00")) == 6
+    assert winmf.aac_channel_config(head + bytes.fromhex("1210")) == 2
+    explicit = ((2 << 32) | (15 << 28) | (48000 << 4) | 1) << 3  # a 24-bit rate, mono
+    assert winmf.aac_channel_config(head + explicit.to_bytes(5, "big")) == 1
+    adts = (1).to_bytes(2, "little") + bytes(10) + bytes.fromhex("1210")
+    assert winmf.aac_channel_config(adts) is None
+    assert winmf.aac_channel_config(head) is None
+
+
+class _EndsAtOnce:
+    """A source reader whose ReadSample reports the end of the stream at once."""
+
+    def __init__(self, real):
+        self.real, self.p = real, real.p
+
+    def call(self, index, argtypes, *args, what="COM call"):
+        if index != 9:
+            return self.real.call(index, argtypes, *args, what=what)
+        args[3]._obj.value = winmf.READERF_ENDOFSTREAM  # dwStreamFlags
+        return 0
+
+
+@needs_mf
+@pytest.mark.parametrize("pce", [False, True])
+def test_a_stream_that_ends_before_any_audio_is_an_error_not_silence(tmp_path, pce):
+    """1,249 of MELD's 2,610 test clips (6-channel AAC, the layout in a program config element)
+    decoded as 0 s without an error: Windows' AAC decoder reports the end of such a stream at
+    once."""
+    x = _noise(48000 * 2, 12) * 3
+    p = tmp_path / "voice.m4a"
+    winmf.write_audio(str(p), _blocks(_pcm16(x.reshape(-1, 1))), 48000, 1, codec="aac",
+                      bit_rate=96_000)
+    with winmf.AudioReader(str(p), 0, channels=1) as r:
+        assert r.aac_config == 1  # read from the encoder's own AudioSpecificConfig
+        real, r._reader = r._reader, _EndsAtOnce(r._reader)
+        if pce:
+            r.aac_config = 0
+        try:
+            with pytest.raises(winmf.MfError,
+                               match="program config element" if pce else "decoded no audio"):
+                list(r.blocks())
+        finally:
+            r._reader = real
+
+
 @pytest.mark.parametrize("n", [3, 4])
 def test_dialogue_in_the_centre_channel_survives_the_downmix(tmp_path, n):
     """Review A9: a 3.0 / 3.1 file with the dialogue in FC decoded as digital silence."""

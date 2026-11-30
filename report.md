@@ -254,13 +254,13 @@
 
 ## 4. 이미 한 것과 버린 것 (2026-11-16/17 캠페인)
 
-출처는 `ops/log/2026-11-16/`과 `ops/log/2026-11-17/`의 `journal.md`, `results.md`다. 아래 태그(`opt-...`)로 원문을 찾을 수 있다. **4.3의 목록은 "새 각도 없이는 다시 제안하지 말 것" 목록**이고, 이번 분석의 후보는 이 목록을 통과한 것만 남겼다(부록 B에 분석가들이 이 목록 때문에 스스로 뺀 아이디어가 있다).
+출처는 `journey.md`의 2026-11-16, 2026-11-17 부분과 `ops/log/2026-11-16/`, `ops/log/2026-11-17/`의 `results.md`다. 아래 태그(`opt-...`)로 원문을 찾을 수 있다. **4.3의 목록은 "새 각도 없이는 다시 제안하지 말 것" 목록**이고, 이번 분석의 후보는 이 목록을 통과한 것만 남겼다(부록 B에 분석가들이 이 목록 때문에 스스로 뺀 아이디어가 있다).
 
 ### 4.1 측정 방법과 합격 규칙
 
 - 하니스(`ops/msi/tests/opt/`): `ab_run.py`가 한 항목을 한 arm의 코드로 실행한다(arm은 `D:\aa-opt\<arm>`의 전체 복사본; import된 패키지가 그 arm 것이 아니면 실행 거부; random / numpy / torch seed 0; 벽시계, peak RAM(working set), peak CUDA 기록). `ab_suite.ps1`이 quick(약 25분: EN2002b-5m, mix_de, FLEURS en / ja / ko 각 30, LibriSpeech other 50) 또는 full(약 4시간: AMI 회의 6개, mix 4개, 영어 리더보드 7세트, FLEURS 12개 언어, VoxPopuli 4개 언어)을 돌리고, `ab_compare.py`가 base arm의 채점기로 양쪽을 채점해 규칙을 검사하고 바뀐 출력 필드 그룹을 나열한다.
 - 합격 규칙(최적화 실행 전에 고정): 2.3절 표의 2번·4번 기준 + "바뀐 전사·화자 분리의 하류가 아닌 출력은 rel 1e-6까지 동일".
-- 확인된 함정: (1) Python 3.12 cProfile은 torch decorator와 로더 스레드가 만나는 곳에서 트리가 깨지고 GPU 대기를 보지 못한다(text_metrics 61.5 s, "run 안의 load가 2-3배 느리다"는 둘 다 프로파일러의 산물이었다). (2) `ab_run.py`는 타이머 전에 torch를 import하므로 import 관련 변경은 새 프로세스 CLI(`cli_wall.ps1`)로만 잴 수 있다. (3) 연속 실행의 첫 회의 실행은 화자 분리가 약 3 s 느리다. (4) MSI에서 GPU 작업 2개를 동시에 돌리면 Windows가 GPU 메모리를 페이징해 둘 다 거의 멈춘다. (5) full suite A/B의 결과는 아직 없다: 지금까지의 모든 판정이 quick 6항목에 기대고, 5분보다 긴 회의에서 최적화 arm을 잰 결과가 없다. `ops/log/2026-11-18/journal.md`에 따르면 기준선 `opt-base-full`(33항목)은 2026-11-17 23:51에 7시간 12분 만에 끝났고, new20 쪽 `opt-new20-full`과 비교 작업 `opt-cmp-full-n20`은 2026-11-18 02:19에 큐에 들어갔다(그 전에 돌던 `opt-new-full`은 new20이 아닌 첫 arm의 코드였어서 중단됐다).
+- 확인된 함정: (1) Python 3.12 cProfile은 torch decorator와 로더 스레드가 만나는 곳에서 트리가 깨지고 GPU 대기를 보지 못한다(text_metrics 61.5 s, "run 안의 load가 2-3배 느리다"는 둘 다 프로파일러의 산물이었다). (2) `ab_run.py`는 타이머 전에 torch를 import하므로 import 관련 변경은 새 프로세스 CLI(`cli_wall.ps1`)로만 잴 수 있다. (3) 연속 실행의 첫 회의 실행은 화자 분리가 약 3 s 느리다. (4) MSI에서 GPU 작업 2개를 동시에 돌리면 Windows가 GPU 메모리를 페이징해 둘 다 거의 멈춘다. (5) full suite A/B의 결과는 아직 없다: 지금까지의 모든 판정이 quick 6항목에 기대고, 5분보다 긴 회의에서 최적화 arm을 잰 결과가 없다. `journey.md`의 2026-11-18 부분에 따르면 기준선 `opt-base-full`(33항목)은 2026-11-17 23:51에 7시간 12분 만에 끝났고, new20 쪽 `opt-new20-full`과 비교 작업 `opt-cmp-full-n20`은 2026-11-18 02:19에 큐에 들어갔다(그 전에 돌던 `opt-new-full`은 new20이 아닌 첫 arm의 코드였어서 중단됐다).
 
 ### 4.2 채택되어 지금 코드에 있는 것
 
@@ -4600,7 +4600,7 @@ GPU 모드에서는 import chain과 load 대기(약 3.8 s)와 ResNet(3.1 s)에 �
 - 하니스에 긴 파일(30 / 60 / 100분), model-free, CPU 전용, cold start, 한 프로세스 다중 파일, 비영어 긴 파일, 동영상 입력 항목을 추가한다(8.3절). 이것이 없으면 W1-W4, W9-W12의 이득과 회귀를 판정할 수 없다.
 - 스테이지 내부 타이머를 표준 목록으로 고정하고, STT는 chunk별 시간을 남긴다(로그 실마리 24번).
 - 하니스의 신뢰도: GPU 클럭·온도 기록(LOS-03), 공유 메모리 spill 감지(LOS-04), 재시작 시 wall 기록 오류(DEV-03), 프로세스 시작 기준 wall(DEV-05), arm 교대 실행(DEV-13). 모두 검증 미완이므로 사실 확인부터 한다.
-- full suite A/B를 끝낸다: 기준선 `opt-base-full`은 2026-11-17 23:51에 끝났고, new20 쪽 `opt-new20-full`과 `opt-cmp-full-n20`은 2026-11-18 02:19에 큐에 들어갔다(`ops/log/2026-11-18/journal.md`). 이 결과가 new20 자체의 합격 확인이자 이후 모든 arm의 기준이다.
+- full suite A/B를 끝낸다: 기준선 `opt-base-full`은 2026-11-17 23:51에 끝났고, new20 쪽 `opt-new20-full`과 `opt-cmp-full-n20`은 2026-11-18 02:19에 큐에 들어갔다(`journey.md`의 2026-11-18 부분). 이 결과가 new20 자체의 합격 확인이자 이후 모든 arm의 기준이다.
 
 **단계 1: 구성상 무손실이고 작은 것 (E0-E1, 공수 XS-S)**
 

@@ -28,12 +28,17 @@ def analyze(
     ),
 ):
     _quiet_libraries()
+    if config is not None and not config.is_file():
+        _fail(f"config file not found: {config}")
+    if output is not None and output.is_dir():  # checked before the analysis, not after it
+        _fail(f"-o {output} is a folder; give a file name such as {output / 'out.json'}")
+    from audioanalizer import _torchahead
+
+    _torchahead.start()  # beside the imports below and the reading of the audio
     from audioanalizer.config import Config
     from audioanalizer.media import MediaError
     from audioanalizer.pipeline import run
 
-    if config is not None and not config.is_file():
-        _fail(f"config file not found: {config}")
     try:
         cfg = Config.load(config)
     except Exception as exc:  # noqa: BLE001 - YAML syntax, pydantic validation, unreadable file
@@ -44,9 +49,7 @@ def analyze(
         cfg.include_words = False
     if keep_mp3 is not None:
         cfg.keep_mp3 = keep_mp3
-    if output is not None:  # checked before the analysis, not after it
-        if output.is_dir():
-            _fail(f"-o {output} is a folder; give a file name such as {output / 'out.json'}")
+    if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -145,6 +148,21 @@ def schema(output: Path = typer.Option(None, "-o", "--output")):
         typer.echo(f"wrote {output}")
     else:
         typer.echo(text)
+
+
+@app.command()
+def view(
+    json_path: Path = typer.Argument(..., help="An analysis JSON (analyze -o)"),
+    output: Path = typer.Option(None, "-o", "--output", help="HTML file (default: the JSON's name, .html)"),
+    audio: Path = typer.Option(None, "--audio", help="Audio the page plays (default: the analysed file beside the JSON; it can also be opened from the page)"),
+):
+    """Write an offline HTML view of an analysis: every speaker's, segment's and word's emotion."""
+    from audioanalizer import viewer
+
+    if not json_path.is_file():
+        _fail(f"no such file: {json_path}")
+    out = viewer.write(json_path, output, audio)
+    typer.echo(f"wrote {out}")
 
 
 if __name__ == "__main__":

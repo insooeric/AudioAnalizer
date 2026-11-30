@@ -77,8 +77,11 @@ class OptimizedModule(metaclass=_Meta):
     """Stands in for torch._dynamo.OptimizedModule in isinstance and issubclass (see the module's docstring)."""
 
 
-def disable(fn):
-    """``torch.compiler.disable(fn)``, made at the first call of what this returns (see the module's docstring)."""
+def disable(fn=None, **how):
+    """``torch.compiler.disable(fn, **how)``, made at the first call of what this returns (see the module's
+    docstring); without `fn`, the decorator."""
+    if fn is None:
+        return functools.partial(disable, **how)
     made = []
 
     @functools.wraps(fn)
@@ -86,7 +89,7 @@ def disable(fn):
         if not made:
             import torch
 
-            made.append(torch.compiler.disable(fn))
+            made.append(torch.compiler.disable(fn, **how))
         return made[0](*args, **kwargs)
 
     return call

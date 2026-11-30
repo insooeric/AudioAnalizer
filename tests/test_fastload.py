@@ -6,7 +6,9 @@ from_pretrained round trip transformers and accelerate too (the MSI's suite).
 
 from __future__ import annotations
 
+import copy
 import json
+import re
 import struct
 from pathlib import Path
 
@@ -18,6 +20,23 @@ from audioanalizer import _fastload
 def _write_raw(path: Path, header: dict, data: bytes) -> None:
     raw = json.dumps(header).encode("utf-8")
     path.write_bytes(struct.pack("<Q", len(raw)) + raw + data)
+
+
+def test_a_pattern_is_compiled_when_it_is_first_used(monkeypatch):
+    asked = []
+    shim = _fastload._Re()
+    assert shim.sub is re.sub and shim.Pattern is re.Pattern
+    made = shim.compile("(?P<g0>a+)(?!b)")
+    monkeypatch.setattr(_fastload.re, "compile", lambda *a: asked.append(a) or _REAL(*a))
+    assert not asked
+    assert made.search("xaab").group(0) == "a" and made.groupindex == {"g0": 1}
+    assert asked == [("(?P<g0>a+)(?!b)",)]  # once
+    assert copy.deepcopy(made) is made and copy.copy(made) is made
+    with pytest.raises(AttributeError):
+        _ = made.nothing_of_the_kind
+
+
+_REAL = re.compile
 
 
 def test_header_gives_the_data_start_and_the_entries_without_metadata(tmp_path):
@@ -180,6 +199,39 @@ def test_every_slice_reads_the_same_bytes_onto_the_device(tmp_path, tensors, mon
         assert torch.equal(late.cpu(), tensors["bf16"]) and not load._files
         assert h.get_slice("f16")[0:2].equal(tensors["f16"][0:2])  # anything but [...]: safetensors'
         assert sorted(h.keys()) == sorted(tensors)
+
+
+def test_a_whole_file_is_read_by_several_threads(tmp_path, tensors, monkeypatch):
+    torch = _cuda()
+    from safetensors.torch import save_file
+
+    monkeypatch.setattr(_fastload, "CHUNK_BYTES", 1000)
+    monkeypatch.setattr(_fastload, "_buffers", type(_fastload._buffers)())
+    f = tmp_path / "w.safetensors"
+    save_file(tensors, str(f), metadata={"pieces": "[]"})
+    got = _fastload.read_file(str(f), "cuda", lambda k, v: v.half() if k == "f32" else v)
+    assert sorted(got) == sorted(tensors)
+    for k, want in tensors.items():
+        assert got[k].device.type == "cuda" and torch.equal(got[k].cpu(), want.half() if k == "f32" else want), k
+
+    def broken(*a, **k):
+        raise RuntimeError("pinned memory refused")
+
+    monkeypatch.setattr(_fastload, "_read", broken)
+    assert _fastload.read_file(str(f), "cuda", lambda k, v: v) is None
+
+
+def test_a_whole_file_is_left_to_safetensors_where_it_cannot_be_read(tmp_path, monkeypatch):
+    f = tmp_path / "w.safetensors"
+    head = json.dumps({"a": {"dtype": "F8_E4M3", "shape": [2], "data_offsets": [0, 2]}}).encode()
+    f.write_bytes(len(head).to_bytes(8, "little") + head + bytes(2))
+    assert _fastload.read_file(str(f), "cpu", lambda k, v: v) is None  # not a CUDA device
+    monkeypatch.setattr(_fastload, "_cuda_device", lambda device: "dev")
+    monkeypatch.setattr(_fastload, "_torch_dtype", lambda name: None)
+    assert _fastload.read_file(str(f), "cuda", lambda k, v: v) is None  # a dtype unknown here
+    assert _fastload.read_file(str(tmp_path / "none"), "cuda", lambda k, v: v) is None
+    monkeypatch.setenv(_fastload.ENV, "0")
+    assert _fastload.read_file(str(f), "cuda", lambda k, v: v) is None
 
 
 def test_a_failed_read_falls_back_to_safetensors(tmp_path, tensors, monkeypatch):

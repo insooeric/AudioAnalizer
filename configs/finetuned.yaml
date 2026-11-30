@@ -13,79 +13,32 @@ stt:
   backend: tiered
   model: openai/whisper-large-v3
   keywords: []
-  # Whisper large-v3 + LoRA, 300 h of Common Voice 27 each (Google Cloud A100, 2026-11-14).
-  # Common Voice word error rate, base -> fine-tune (1,000 test clips, unseen speakers):
-  # it 5.62 -> 3.81 %, de 5.77 -> 4.67 %, es 4.31 -> 3.19 %; Japanese (2026-11-15) CER 20.93 ->
-  # 17.21 %. These languages already went to Whisper; the fine-tune takes its place. Their
-  # numbers come out as words (Japanese: kanji numerals) and are turned into digits
-  # (stt.spelled_numbers; Japanese by text.numbers' own rules, FLEURS ja CER 6.54 -> 6.95 %,
-  # +0.40, CI -0.17 to +0.95, i.e. no worse out of domain).
-  # French went to Granite in the default; its fine-tune (CV 11.29 -> 7.53 %) replaces Granite
-  # there: the whole pipeline on 400 utterances each (bench_pipe.ps1, 2026-11-15), FLEURS fr
-  # 9.05 -> 7.49 % (-1.57, CI -2.25 to -0.92), VoxPopuli fr 12.19 -> 11.68 % (-0.51, CI -1.09
-  # to +0.04).
-  # Tamil (Common Voice 27 ta, 135 h, Google Cloud 2026-11-16) went to Whisper already: CV WER
-  # 51.40 -> 32.89 % (-18.51, CI -20.03 to -17.03); FLEURS ta 400 utterances, Whisper alone,
-  # 58.02 -> 45.27 % (-12.75, CI -15.74 to -9.77; with a digit in the reference 59.31 -> 52.52).
-  # text2num has no Tamil, so its numbers stay as the model writes them.
-  # Georgian (Common Voice 27 ka, 170 h, Google Cloud 2026-11-16) went to Whisper already: CV
-  # WER 70.13 -> 13.02 % (-57.12, CI -58.77 to -55.51); FLEURS ka 400 utterances, Whisper
-  # alone, 78.48 -> 46.75 % (-31.73, CI -34.85 to -28.56; with a digit in the reference 79.53
-  # -> 52.74). text2num has no Georgian either.
-  # Galician (Common Voice 27 gl, Google Cloud 2026-11-16) went to Whisper already: CV WER 13.19
-  # -> 2.11 % (-11.07, CI -11.98 to -10.18); FLEURS gl 400 utterances, Whisper alone, 15.58 ->
-  # 9.50 % (-6.08, CI -7.22 to -4.94). Its numbers come out as words and text2num has no
-  # Galician, so text.numbers has rules of its own (2026-11-18): rescored, FLEURS gl 7.94 %
-  # (-7.64 against base, CI -8.64 to -6.64); the 72 sentences with a digit in the reference
-  # 16.38 -> 10.94 % (-5.44, CI -7.66 to -3.39; 19.38 % before the rules).
-  # Dutch (Common Voice 27 nl, Google Cloud 2026-11-19) went to Qwen3-ASR in the default, so its
-  # fine-tune replaces Qwen3-ASR and is held to Portuguese's rule (bench/RESULTS.md). CV WER 4.67
-  # -> 3.61 % (-1.06, CI -1.48 to -0.66). The whole STT path on FLEURS nl (bench_pipe.ps1, 364
-  # utterances in ~10-minute sessions, 2026-11-20): 25.11 -> 8.04 % per utterance (-17.07, CI
-  # -18.95 to -15.31) and, each edit charged where it falls in the session's reference (Qwen3-ASR
-  # writes no word timings for Dutch, so its words land in neighbouring utterances), 10.13 ->
-  # 7.58 % (-2.54, CI -3.71 to -1.52). Whisper alone on FLEURS nl: 6.56 -> 6.53 % (-0.04, CI
-  # -0.53 to +0.43); numbers as digits both sides 6.47 -> 6.31 % (-0.16, CI -0.63 to +0.29).
-  # Swedish (Common Voice 27 sv-SE, Google Cloud 2026-11-18) went to Qwen3-ASR in the default too,
-  # with the same rule. CV WER 7.66 -> 6.33 % (-1.33, CI -1.83 to -0.85). The whole STT path on
-  # FLEURS sv (400 utterances in sessions, 2026-11-20): 35.54 -> 10.48 % per utterance (-25.05, CI
-  # -26.97 to -23.01), each edit charged where it falls in the session's reference -11.57 (CI
-  # -13.07 to -10.20). Whisper alone on FLEURS sv: 8.68 -> 8.44 % (-0.24, CI -0.69 to +0.17);
-  # text2num has no Swedish, so its numbers stay as the model writes them.
-  # Romanian (Common Voice 27 ro, Google Cloud 2026-11-19) went to Qwen3-ASR in the default, with
-  # the same rule. CV WER 12.08 -> 9.95 % (-2.13, CI -3.07 to -1.15). The fine-tune writes s and t
-  # with the cedilla in most places (ş ţ, legacy forms; FLEURS and base Whisper write ș ț), which
-  # stt.standard_letters (on by default) turns into the comma-below letters; scored so (2026-11-20):
-  # the whole STT path on FLEURS ro (400 utterances in sessions) 32.19 -> 10.97 % per utterance
-  # (-21.23, CI -23.10 to -19.53), assignment-blind -10.98 (CI -12.51 to -9.60); Whisper alone on
-  # FLEURS ro 9.42 -> 9.23 % (-0.18, CI -0.66 to +0.28; with the cedillas +6.67). text2num has no
-  # Romanian, so its numbers stay as the model writes them.
-  # Turkish (Common Voice 27 tr, Google Cloud 2026-11-18) went to Qwen3-ASR in the default, with
-  # the same rule. CV WER 12.15 -> 7.39 % (-4.76, CI -5.81 to -3.80). The fine-tune spells numbers
-  # out ("bin dokuz yüz doksanda"), which the Turkish number rules (text.numbers.tr_digit_groups,
-  # 2026-11-20) write as digits ("1990'da"); scored so: the whole STT path on FLEURS tr (400
-  # utterances in sessions) 24.98 -> 9.15 % per utterance (-15.83, CI -17.24 to -14.48),
-  # assignment-blind -3.45 (CI -4.33 to -2.57); Whisper alone on FLEURS tr 9.23 -> 8.96 % (-0.26,
-  # CI -0.93 to +0.38; without the rules +0.58).
-  # Macedonian (Common Voice 27 mk, Google Cloud 2026-11-20) went to Qwen3-ASR in the default, with
-  # the same rule. CV WER 21.69 -> 13.91 % (-7.78, CI -8.66 to -6.96). The whole STT path on FLEURS
-  # mk (400 utterances in sessions, 2026-11-21): 31.46 -> 18.89 % per utterance (-12.57, CI -14.36
-  # to -10.78), assignment-blind -5.08 (CI -6.37 to -3.73). Whisper alone on FLEURS mk: 18.21 ->
-  # 15.72 % (-2.49, CI -3.95 to -0.84); text2num has no Macedonian, so FLEURS is scored raw.
+  # Whisper large-v3 + LoRA on Common Voice 27, trained on Google Cloud A100s (2026-11-14 to
+  # 2026-11-22). Fifteen languages were here until 2026-11-25. The default of then (Parakeet with
+  # its second readers, the models of one language's own, Rumble) reads fourteen of them better or
+  # level out of domain, so only Galician is left. Through the whole pipeline, the fine-tune -> the
+  # default (arm new99j; pipe400, held400), 400 utterances each, points and 95 % CI:
+  #   it  FLEURS  5.48 ->  4.23 % (-1.24, -1.63 to -0.86), VoxPopuli 18.43 -> 14.95 (-3.48)
+  #   de  FLEURS  7.13 ->  6.17 % (-0.96, -1.51 to -0.44), VoxPopuli 11.31 ->  8.39 (-2.92)
+  #   es  FLEURS  4.90 ->  4.58 % (-0.31, -0.71 to +0.05), VoxPopuli  8.46 ->  6.94 (-1.52)
+  #   fr  FLEURS  7.49 ->  6.25 % (-1.23, -1.83 to -0.66), VoxPopuli 11.68 ->  9.71 (-1.97)
+  #   nl  FLEURS  8.04 ->  7.42 % (-0.62, -1.33 to +0.06)
+  #   da  FLEURS 18.99 ->  9.98 % (-9.01, -10.15 to -7.89; pianissimo-da)
+  #   sv  FLEURS 10.48 ->  7.67 % (-2.81, -3.78 to -1.87; pianissimo-sv)
+  #   ro  FLEURS 10.97 ->  8.76 %
+  #   fi  FLEURS 11.62 -> 10.45 % (-1.17, -2.24 to -0.13)
+  #   mk  FLEURS 18.89 -> 12.23 % (-6.66, -8.25 to -5.18)
+  #   ja  FLEURS  7.39 ->  6.25 % (CER; -1.15, -1.87 to -0.44)
+  #   tr  FLEURS  9.15 ->  8.37 % (-0.78, -1.49 to -0.03; Bitig, the default since)
+  # and on the same 100 utterances ka 26.94 -> 18.81; ta, Whisper alone on 400 45.27, the default on
+  # 100 37.78. On Common Voice itself, what they were trained on: bench/RESULTS.md ("Fine-tuned
+  # models"). The folders stay (D:/aa-models/finetuned/whisper-large-v3-full-<lang>-r32): a line
+  # below puts one back, for recordings like Common Voice's (one sentence read into a microphone).
+  # Galician (Common Voice 27 gl): CV WER 13.19 -> 2.11 % (-11.07, CI -11.98 to -10.18). Through the
+  # pipeline on FLEURS gl 400: 9.20 % against the default's 11.38 (Rumble; -2.19, CI -3.00 to
+  # -1.35), in 686 s against 175. Its numbers come out as words; text.numbers has rules for Galician.
   per_language_models:
-    it: D:/aa-models/finetuned/whisper-large-v3-full-it-r32
-    de: D:/aa-models/finetuned/whisper-large-v3-full-de-r32
-    es: D:/aa-models/finetuned/whisper-large-v3-full-es-r32
-    fr: D:/aa-models/finetuned/whisper-large-v3-full-fr-r32
-    ja: D:/aa-models/finetuned/whisper-large-v3-full-ja-r32
-    ta: D:/aa-models/finetuned/whisper-large-v3-full-ta-r32
-    ka: D:/aa-models/finetuned/whisper-large-v3-full-ka-r32
     gl: D:/aa-models/finetuned/whisper-large-v3-full-gl-r32
-    nl: D:/aa-models/finetuned/whisper-large-v3-full-nl-r32
-    sv: D:/aa-models/finetuned/whisper-large-v3-full-sv-SE-r32
-    ro: D:/aa-models/finetuned/whisper-large-v3-full-ro-r32
-    tr: D:/aa-models/finetuned/whisper-large-v3-full-tr-r32
-    mk: D:/aa-models/finetuned/whisper-large-v3-full-mk-r32
   spelled_numbers: per_language_models
   per_language_script_check: true
 
@@ -122,3 +75,37 @@ text:
     fr: D:/aa-models/finetuned/accent-fr-n1
     de: D:/aa-models/finetuned/accent-de-n1
     es: D:/aa-models/finetuned/accent-es-n1
+
+emotion:
+  # Emotion models made by this project (2026-11-26; ops/msi/tests/opt/emo_*.py, ops/gcp/emo; LICENSES.md "Fine-tuned
+  # here"), on the second PC's E: drive. A folder that is missing leaves that half of the emotion out, with a
+  # BACKEND_FALLBACK warning. Only sets that allow commercial use were trained on; the benchmarks never were.
+  # voice: Whisper large-v3 and w2v-BERT 2.0, frozen, each with a head on all its layers (Ekman's six + neutral) and a
+  # speaker-normalised head trained on ten acted / elicited sets in nine languages, and a second speaker head trained
+  # also on 6,253 AMI meeting utterances (CC BY 4.0) labelled by the text model; the two heads' log-probabilities are
+  # averaged. Held-out speakers, weighted accuracy, mean of the ten sets 86.2 % (v1, without the AMI head: 86.0 %;
+  # Aniemore xlsr, the default: 7 labels of its own, not comparable label for label). Speaker decoupling: each
+  # speaker is read against their own mean voice pulled toward the recording's, (s * own + 10 * recording) / (s + 10)
+  # for s seconds of their speech.
+  # Conversation is harder: MELD test (TV dialogue, a benchmark) 37.0 % weighted accuracy, macro-F1 0.254 (v1 29.2 %,
+  # 0.221), chance 14 %, always neutral 49 %.
+  # emo-voice-v3 (2026-11-29): v2 plus three speaker heads retrained on the whole data-ready pool (E:\aa-emo\pcmtrain:
+  # commercial-use sets and teacher-labelled conversation, without the synthetic speech, which lowered accuracy on the
+  # human tests; ops/msi/tests/opt/emo_grid.ps1 runs s1n, s3n, b3n, built by emo_build_v3.ps1), v2's heads one third
+  # of the mean log-probability. On human-labelled test clips of 39 languages (emo_sel_lang.py): tier A mean top-1
+  # 74.6 % (v2 70.9 %), tier B 76.1 % (v2 62.9 %); per-language thresholds for 95 % / 85 % precision in the model's
+  # selective_thresholds.json.
+  # emo-voice-v5 (2026-11-29 19:54, in use): v2 plus three speaker heads trained after five English sets with
+  # commercial-use licences were added (CREMA-D, eNTERFACE, JL-Corpus, EMNS, MESS) and with the demo's seven languages
+  # (en zh es ja ko de fr) weighing three times in training (emo_heads.py --lang-focus; runs s1f5, s3f5, b3f5,
+  # emo_build_v3.ps1 -Runs D:\aa-opt\runs\emo_v5build). Every clip labelled, top-1 on the test clips v3 was also scored
+  # on (emo_cmp_v5.py): the seven's lowest, English, 52.3 -> 52.8 %, their mean 76.9 -> 78.0 %; with the new English
+  # test clips the seven's lowest is Chinese 64.7 % (English 65.4 %), mean 79.8 %. emo-voice-v3 stays on the E: drive.
+  voice_model: E:/aa-emo/models/emo-voice-v5
+  speaker_norm: auto
+  # Voice only (the user, 2026-11-26 23:58: drop the text emotion model; the voice model, "EMO", replaces it).
+  # So there is no combined distribution and no fifteen fine labels (both split the voice's seven by the text
+  # model's labels); every segment and word has the voice's seven with their probabilities. emo-text-v1 (Horizon
+  # fine-tuned, E:/aa-emo/models/emo-text-v1) only labelled training data. On MELD test, voice alone has macro-F1
+  # 0.25 against 0.31 for voice + text at 0.55.
+  text_backend: none

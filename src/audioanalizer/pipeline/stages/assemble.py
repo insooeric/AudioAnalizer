@@ -57,6 +57,7 @@ def build_output(ctx: Context, analysis: S.AnalysisInfo) -> S.AnalysisOutput:
         transcript=transcript,
         timeline=timeline,
         audio_events=ctx.audio_events,
+        emotion=ctx.emotion,
     )
 
 
@@ -86,6 +87,7 @@ def _speaker(ctx: Context, spk: str) -> S.Speaker:
         interaction=ctx.interaction_by_speaker.get(spk) or _empty_interaction(),
         content=ctx.content_by_speaker.get(spk),
         affect=ctx.affect_by_speaker.get(spk) or S.Affect(),
+        emotion=ctx.emotion_by_speaker.get(spk),
     )
 
 
@@ -93,6 +95,8 @@ def _transcript(ctx: Context) -> S.Transcript:
     segments = []
     for i, s in enumerate(ctx.stt_segments):
         flags = ctx.segment_flags.get(i, {})
+        word_emotion = ctx.word_emotion.get(i) or []
+        word_delivery = ctx.word_delivery.get(i) or []
         segments.append(
             S.Segment(
                 id=i,
@@ -107,12 +111,15 @@ def _transcript(ctx: Context) -> S.Transcript:
                 is_backchannel=bool(flags.get("is_backchannel", False)),
                 is_question=bool(flags.get("is_question", False)),
                 overlaps_with=list(flags.get("overlaps_with", [])),
+                emotion=ctx.segment_emotion.get(i),
                 words=[
                     S.Word(
                         text=w.text, start_sec=w.start_sec, end_sec=w.end_sec,
                         confidence=w.confidence,
+                        emotion=word_emotion[j] if j < len(word_emotion) else None,
+                        delivery=word_delivery[j] if j < len(word_delivery) else None,
                     )
-                    for w in s.words
+                    for j, w in enumerate(s.words)
                 ]
                 if ctx.config.include_words
                 else [],

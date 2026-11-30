@@ -365,7 +365,10 @@ def test_real_silero_one_call_gives_the_loop_s_probabilities_and_spans(rate):
                 chunk = torch.nn.functional.pad(chunk, (0, int(window - len(chunk))))
             loop.append(model(chunk, rate).item())
         one = V._one_call_probs(model, wav, rate)
-        assert one == loop  # bit for bit
+        if rate == 16000:  # many windows at once (audioanalizer._silero_batch)
+            assert len(one) == len(loop) and np.abs(np.subtract(one, loop)).max() < 2e-5
+        else:
+            assert one == loop  # bit for bit
         lib = [(s["start"], s["end"]) for s in silero_vad.get_speech_timestamps(wav, model, **options)]
         assert V._silero_spans(wav, model, options) == lib
         assert V._one_call_probs(model, wav[:0], rate) == []
@@ -388,7 +391,10 @@ def _speech_and_hiss():
     return np.concatenate([audio, 0.003 * rng.standard_normal(3 * SR)]).astype(np.float32)
 
 
-def test_batched_silero_gives_audio_forward_s_probabilities_bit_for_bit():
+_SAME = 2e-5  # the largest difference of a probability the batched form may make here
+
+
+def test_batched_silero_gives_audio_forward_s_probabilities():
     torch, _, model = _real_silero()
     from audioanalizer._silero_batch import batched
 
@@ -399,9 +405,34 @@ def test_batched_silero_gives_audio_forward_s_probabilities_bit_for_bit():
         for a, b in [(0, len(wav)), (0, 512), (100, 613), (3000, 4023), (7, len(wav) - 77),
                      (SR, 9 * SR + 1)]:
             x = wav[a:b]
-            assert torch.equal(fast.probs(x), model.audio_forward(x, 16000).squeeze(0)), (a, b)
+            got, want = fast.probs(x), model.audio_forward(x, 16000).squeeze(0)
+            assert got.shape == want.shape and (got - want).abs().max() < _SAME, (a, b)
         x = wav[: 3 * SR]
-        assert torch.equal(fast.probs(x, block=7), fast.probs(x))  # blocks of any size
+        assert (fast.probs(x, block=7) - fast.probs(x)).abs().max() < _SAME  # blocks of any size
+        assert fast.probs(wav[:0]).shape == (0,)
+
+
+def test_batched_silero_s_front_is_the_network_s_convolutions():
+    """Each layer's matrix product is the strided, padded convolution it stands for."""
+    torch, _, model = _real_silero()
+    from audioanalizer import _silero_batch as SB
+
+    fast = SB.batched(model)
+    assert fast is not None
+    rng = np.random.default_rng(1)
+    frames = torch.from_numpy((0.1 * rng.standard_normal((9, 576))).astype(np.float32))
+    net = dict(model._model.named_parameters()) | dict(model._model.named_buffers())
+    with torch.inference_mode():
+        x = torch.nn.functional.pad(frames, (0, 64), mode="reflect")
+        ft = torch.nn.functional.conv1d(x[:, None], net["stft.forward_basis_buffer"], stride=128)
+        y = torch.sqrt(ft[:, :129] ** 2 + ft[:, 129:] ** 2)
+        for i, s in enumerate((1, 2, 2, 1)):
+            y = torch.relu(torch.nn.functional.conv1d(
+                y, net[f"encoder.{i}.reparam_conv.weight"], net[f"encoder.{i}.reparam_conv.bias"],
+                stride=s, padding=1))
+        assert y.shape == (9, 128, 1)
+        got = fast._front(frames)
+        assert (got - y[:, :, 0]).abs().max() < 1e-4 * y.abs().max()
 
 
 @pytest.mark.parametrize("threads", ["1", "2", "3", "4"])
@@ -421,7 +452,7 @@ def test_batched_silero_gives_the_same_values_on_any_number_of_worker_threads(th
     # blocks queued one ahead, a block shorter than a slice, and outside inference mode (the
     # workers enter it themselves, so the LSTM takes their tensors)
     for block in (SB.BLOCK, 200, 130, 7):
-        assert torch.equal(fast.probs(wav, block=block), want), block
+        assert (fast.probs(wav, block=block) - want).abs().max() < _SAME, block
     assert not torch.is_inference_mode_enabled()
 
 
@@ -467,5 +498,5 @@ def test_a_batched_form_whose_values_differ_is_not_used(monkeypatch):
 
     real = SB.SileroBatch.probs
     monkeypatch.setattr(SB.SileroBatch, "probs",
-                        lambda self, wav, block=SB.BLOCK: real(self, wav, block) + 1e-7)
+                        lambda self, wav, block=SB.BLOCK: real(self, wav, block) + 2 * SB.CLOSE)
     assert SB.batched(silero_vad.load_silero_vad()) is None  # a model not checked yet

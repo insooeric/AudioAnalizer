@@ -9,6 +9,7 @@ detect_language); torch and transformers are never imported. No weights, no netw
 from __future__ import annotations
 
 import contextlib
+import functools
 import random
 import string
 import sys
@@ -20,14 +21,15 @@ from typing import ClassVar
 import numpy as np
 import pytest
 
-from audioanalizer.config import Config, SttTier
-from audioanalizer.pipeline.base import Context, SpeechRegion, SttSegment, SttWord
+from audioanalizer.config import Config, SttConfig, SttTier
+from audioanalizer.pipeline.base import Context, LanguageWindow, SpeechRegion, SttSegment, SttWord
 from audioanalizer.pipeline.stages import stt as stt_mod
 from audioanalizer.pipeline.stages import stt_models as M
 from audioanalizer.pipeline.stages.language_id import build_language_info, undetermined_language
 from audioanalizer.pipeline.stages.stt import (
     Stt,
     carry_confidence,
+    chunk_limit,
     plan_chunks,
     snap_to_speech,
     span_language,
@@ -239,6 +241,250 @@ def test_long_region_cut_at_quietest_points():
     assert all(e - s <= 30.0 for s, e in pieces)
 
 
+def test_qwen_s_chunks_are_cut_at_the_pauses():
+    qwen, whisper = stt_mod.Route("qwen", "q"), stt_mod.Route("whisper", "w")
+    audio = np.zeros(200 * SR, dtype=np.float32)
+
+    def spans(chunks):
+        return [(c.start_sec, c.end_sec) for c in chunks]
+
+    # utterances of two pieces 0.4 s apart, 2 s between them
+    regions = [SpeechRegion(t + a, t + b) for t in (0.0, 14.0, 28.0, 42.0) for a, b in ((0.0, 5.0), (5.4, 12.0))]
+    greedy = plan_chunks(regions, [], audio, SR, 30.0, routes=[qwen])
+    assert spans(greedy) == [(0.0, 26.0), (28.0, 54.0)]
+    recut = functools.partial(stt_mod.recut_chunks, max_chunk_sec=30.0, pause_sec=1.0, speech_sec=4.0)
+    cut = recut(greedy)
+    assert spans(cut) == [(0.0, 12.0), (14.0, 26.0), (28.0, 40.0), (42.0, 54.0)]
+    assert [len(c.pieces) for c in cut] == [2] * 4 and recut(cut) == cut
+    # two kept apart (languages Whisper detected) are cut apart; another model's stay
+    assert spans(recut(greedy, detected={id(greedy[0])})) == spans(cut)
+    for c in greedy:
+        c.route = whisper
+    assert recut(greedy) == greedy and all(a is b for a, b in zip(recut(greedy), greedy, strict=True))
+    # too little speech on a side: no cut there; the limit: at the longest pause
+    regions = [SpeechRegion(0.0, 10.0), SpeechRegion(12.0, 13.0), SpeechRegion(15.0, 24.0), SpeechRegion(24.3, 34.0)]
+    chunks = plan_chunks(regions, [], audio, SR, 30.0, routes=[qwen])
+    assert spans(recut(chunks)) == [(0.0, 10.0), (12.0, 34.0)]
+    assert spans(recut(chunks, pause_sec=5.0)) == [(0.0, 10.0), (12.0, 34.0)]  # 34 s: cut all the same
+    chunks = plan_chunks(regions[:3], [], audio, SR, 30.0, routes=[qwen])
+    assert spans(recut(chunks, pause_sec=5.0)) == [(0.0, 24.0)]
+    assert SttConfig().llm_cut_pause_sec == 1.0 and SttConfig().llm_cut_speech_sec == 2.0
+
+
+def test_a_chunk_cut_anew_takes_its_pieces_evidence():
+    qwen = stt_mod.Route("qwen", "q", force_language=False)
+    a = stt_mod.Chunk(0.0, 26.0, "ko", [(0.0, 12.0), (14.0, 26.0)], qwen, borrowed=[(14.0, 26.0)], span_trusted=True)
+    a.add_evidence({"ko": 1.0}, 24.0)
+    b = stt_mod.Chunk(26.5, 40.0, None, [(26.5, 32.5), (35.0, 40.0)], qwen, heard={"ko": 0.9, "en": 0.1})
+    b.add_evidence({"ko": 0.6, "en": 0.4}, 11.0)
+    one, two, three = stt_mod.recut_chunks([a, b], 30.0, 1.0, 4.0)
+    assert [c.pieces for c in (one, two, three)] == [[(0.0, 12.0)], [(14.0, 26.0), (26.5, 32.5)], [(35.0, 40.0)]]
+    assert [c.language for c in (one, two, three)] == ["ko"] * 3
+    assert one.posterior == {"ko": 1.0} and three.posterior == {"ko": 0.6, "en": 0.4}
+    assert two.posterior == pytest.approx({"ko": (12 + 0.6 * 6) / 18, "en": 0.4 * 6 / 18})
+    assert one.heard is None and two.heard == pytest.approx(b.heard) and three.heard == b.heard
+    assert (one.borrowed, two.borrowed, three.borrowed) == ([], [(14.0, 26.0)], [])
+    assert [c.span_trusted for c in (one, two, three)] == [True, False, False]
+    # a language between them keeps them apart
+    b.language = "en"
+    assert [c.pieces for c in stt_mod.recut_chunks([a, b], 30.0, 1.0, 4.0)] == [
+        [(0.0, 12.0)], [(14.0, 26.0)], [(26.5, 32.5)], [(35.0, 40.0)]]
+
+
+def test_a_chunk_is_widened_into_the_recording_beside_it():
+    audio = np.full(60 * SR, 0.1, dtype=np.float32)
+    audio[40 * SR:] = 0.0  # digital silence
+    qwen, whisper = stt_mod.Route("qwen", "q"), stt_mod.Route("whisper", "w")
+
+    def chunk(a, b, route=qwen):
+        return stt_mod.Chunk(a, b, None, [(a, b)], route)
+
+    every = [chunk(0.1, 5.0), chunk(5.4, 10.0, whisper), chunk(12.0, 20.0), chunk(30.0, 39.9)]
+    mine = [c for c in every if c.route == qwen]
+    stt_mod.widen(mine, every, audio, 0.3, 30.0)
+    assert [(round(c.start_sec, 3), round(c.end_sec, 3)) for c in every] == [
+        (0.0, 5.2), (5.4, 10.0), (11.7, 20.3), (29.7, 40.0)]
+    assert [c.pieces for c in every] == [[(0.1, 5.0)], [(5.4, 10.0)], [(12.0, 20.0)], [(30.0, 39.9)]]
+    one = chunk(2.0, 31.8)  # the longest clip
+    stt_mod.widen([one], [one], audio, 0.3, 30.0)
+    assert (round(one.start_sec, 3), round(one.end_sec, 3)) == (1.9, 31.9)
+    parts = [chunk(2.0, 6.0), chunk(6.2, 9.0)]
+    stt_mod.widen(parts, parts, audio, 0.3, 30.0, (1.9, 9.3))
+    assert [(round(c.start_sec, 3), round(c.end_sec, 3)) for c in parts] == [(1.9, 6.1), (6.1, 9.3)]
+    long = chunk(2.0, 35.0)  # longer than the limit: as it is
+    stt_mod.widen([long], [long], audio, 0.3, 30.0)
+    assert (long.start_sec, long.end_sec) == (2.0, 35.0) and SttConfig().llm_margin_sec == 1.0
+
+
+def test_a_short_chunk_goes_to_the_main_language_s_model():
+    cfg = SttConfig()
+    rumble = stt_mod.Route("qwen", "r", frozenset({"bn"}), force_language=False)
+    told = stt_mod.Route("qwen", "r", frozenset({"el", "tr"}), force_language=True)
+    uzbek = stt_mod.Route("parakeet", "nvidia/stt_uz_fastconformer_hybrid_large_pc", frozenset({"uz"}), force_language=False)
+    qwen = stt_mod.Route("qwen", "q", frozenset({"ko", "hi"}), force_language=False)
+    parakeet, whisper = stt_mod.Route("parakeet", "p", frozenset({"es", "pt"})), stt_mod.Route("whisper", "w")
+    routes = [parakeet, uzbek, rumble, told, qwen, whisper]
+
+    def main(primary, share):
+        info = S.LanguageInfo(primary=primary, primary_confidence=0.9, distribution={primary: share, "xx": 1 - share},
+                              code_switching_detected=False, segments=[])
+        return stt_mod._sure_main(types.SimpleNamespace(language=info), routes, cfg)
+
+    assert main("bn", 0.85) == ("bn", rumble) and main("ko", 0.8) == ("ko", qwen) and main("uz", 0.8) == ("uz", uzbek)
+    assert main("bn", 0.75) is None and main("es", 1.0) == ("es", parakeet) and main("sw", 1.0) is None
+    assert stt_mod._sure_main(types.SimpleNamespace(language=None), routes, cfg) is None
+
+    def moves(guess, heard, lang, route, sec=3.0, on=whisper):
+        chunk = stt_mod.Chunk(0.0, sec, lang, [(0.0, sec)], on, heard=heard)
+        return stt_mod._in_main(chunk, {guess: 0.8, "eo": 0.2}, lang, route, cfg)
+
+    # the language's own model, or told it: whatever Whisper hears, but not what both hear
+    assert moves("cy", {"es": 0.93, "bn": 0.002}, "bn", rumble)
+    assert moves("cy", {"es": 0.93}, "tr", told) and not moves("es", {"es": 0.93}, "tr", told)
+    assert moves("kk", {"kk": 0.6, "az": 0.3}, "uz", uzbek) and not moves("fa", {"fa": 0.6}, "uz", uzbek)
+    assert not moves("es", {"es": 0.93, "bn": 0.002}, "bn", rumble)
+    assert not moves("en", {"cy": 0.5, "en": 0.4}, "bn", rumble) and moves("en", {"cy": 0.8, "en": 0.15}, "bn", rumble)
+    assert moves("hi", {"hi": 0.9}, "bn", rumble)  # taken for one another
+    assert not moves("cy", {"es": 0.93}, "bn", rumble, sec=11.0)
+    assert not moves("cy", {"es": 0.93}, "bn", rumble, on=parakeet) and not moves("cy", None, "bn", rumble)
+    assert not moves("cy", {"es": 0.4}, "bn", rumble, on=rumble)  # its own already
+    # another model's, of which Whisper is sure of nothing
+    assert moves("id", {"id": 0.25, "ms": 0.12, "bn": 0.11}, "bn", rumble, on=qwen)
+    assert not moves("id", {"id": 0.5}, "bn", rumble, on=qwen)
+    # Qwen3-ASR is not: only what Whisper hears in it, or in a sibling
+    assert moves("uz", {"en": 0.5, "ko": 0.2}, "ko", qwen) and not moves("uz", {"en": 0.95, "ko": 0.02}, "ko", qwen)
+    assert moves("mr", {"pa": 0.9}, "hi", qwen) and not moves("cy", {"de": 0.6, "hi": 0.01}, "hi", qwen)
+    assert moves("jv", {"jv": 0.6}, "id", qwen)
+    assert moves("cy", {"ko": 0.24, "tr": 0.2, "hi": 0.01}, "hi", qwen)  # none of them
+    assert not moves("ko", {"ko": 0.45, "tr": 0.2}, "hi", qwen)
+    # a Parakeet: whatever either hears, but not what both hear that it does not write
+    assert moves("tr", {"ar": 0.95}, "es", parakeet) and moves("pt", {"pt": 0.9}, "es", parakeet)
+    assert not moves("tr", {"tr": 0.9}, "es", parakeet) and not moves("tr", {"ar": 0.95}, "es", parakeet, sec=11.0)
+    assert not moves("tr", {"ar": 0.4}, "es", parakeet, on=parakeet)
+    cfg.short_in_main = False
+    assert main("bn", 0.85) is None
+
+
+def test_the_main_language_s_own_model_takes_the_pieces_half_heard_in_it():
+    cfg = SttConfig()
+    told = stt_mod.Route("qwen", "r", frozenset({"el", "mk", "ms"}), force_language=True)
+    bengali = stt_mod.Route("qwen", "r", frozenset({"bn", "ta"}), force_language=False)
+    galician = stt_mod.Route("qwen", "r", frozenset({"gl"}), force_language=False)
+    qwen = stt_mod.Route("qwen", "q", frozenset({"ko", "hi", "id", "ms", "el"}), force_language=False)
+    parakeet = stt_mod.Route("parakeet", "p", frozenset({"ro", "en"}))
+    routes = [parakeet, told, bengali, galician, qwen, stt_mod.Route("whisper", "w")]
+
+    def own(primary, share, other="xx"):
+        info = S.LanguageInfo(primary=primary, primary_confidence=0.9, distribution={primary: share, other: 1 - share},
+                              code_switching_detected=False, segments=[])
+        return stt_mod._own_model(types.SimpleNamespace(language=info), routes, cfg)
+
+    assert own("ms", 0.6) == stt_mod.OwnModel("ms", told, False, 10.0, frozenset({"xx"})) and own("ms", 0.8).sure
+    assert own("ms", 0.9).nearly and not own("ms", 0.8).nearly
+    assert own("bn", 0.9).route == bengali and own("ms", 0.45) is None
+    assert own("id", 0.77, "jv").sure and own("bn", 0.6, "as").sure and not own("id", 0.77, "en").sure
+    assert own("ko", 0.9).route == qwen  # names what it hears
+    assert own("gl", 0.9) is None and own("sw", 0.9) is None  # Galician has siblings, and is not told
+    # a Whisper of one language (ivrit.ai's) is the language's own, the Whisper of all of them not
+    hebrew = stt_mod.Route("whisper", "ivrit", frozenset({"he"}), force_language=True)
+    arabic = stt_mod.Route("parakeet", "nvidia/stt_ar_fastconformer_hybrid_large_pc_v1.0", frozenset({"ar"}))
+    some = [arabic, hebrew, stt_mod.Route("whisper", cfg.model, frozenset({"sw"}), force_language=True),
+            stt_mod.Route("whisper", "w")]
+
+    def mine(primary, share):
+        info = S.LanguageInfo(primary=primary, primary_confidence=0.9, distribution={primary: share, "xx": 1 - share},
+                              code_switching_detected=False, segments=[])
+        return stt_mod._own_model(types.SimpleNamespace(language=info), some, cfg)
+
+    assert mine("he", 0.95).route == hebrew and mine("he", 0.95).nearly and mine("sw", 0.95) is None
+    regions = [SpeechRegion(40.0 * k, 40.0 * k + 3.0) for k in range(4)]
+    posts = [{"ar": 0.85, "he": 0.1}, {"ar": 0.97}, {"he": 0.9}, {"ru": 0.97}]
+    windows = [LanguageWindow(r.start_sec, r.end_sec, p) for r, p in zip(regions, posts, strict=True)]
+
+    def planned(share):
+        got = plan_chunks(regions, [], np.zeros(300 * SR, dtype=np.float32), SR, 30.0, windows=windows,
+                          routes=some, own=mine("he", share))
+        return [(c.route.model, c.language) for c in got]
+
+    # Arabic is Hebrew's kin (_KIN): in a file nearly all Hebrew its pieces are Hebrew's, Russian's not
+    assert planned(0.95) == [("ivrit", "he"), ("ivrit", "he"), ("ivrit", None), ("w", None)]
+    assert planned(0.6) == [(arabic.model, None), (arabic.model, None), ("ivrit", None), ("w", None)]  # a file of both
+    assert stt_mod._takes_for("sn", "sw") and stt_mod._takes_for("sd", "pa") and stt_mod._takes_for("ur", "sd")
+    assert stt_mod._takes_for("he", "ar") and not stt_mod._takes_for("sw", "ar")
+
+    def plan(model, *posts, sec=6.0):
+        regions = [SpeechRegion(40.0 * k, 40.0 * k + sec) for k in range(len(posts))]
+        windows = [LanguageWindow(r.start_sec, r.end_sec, p) for r, p in zip(regions, posts, strict=True)]
+        chunks = plan_chunks(regions, [], np.zeros(300 * SR, dtype=np.float32), SR, 30.0, windows=windows,
+                             routes=routes, own=model)
+        return [(c.route.model, c.language) for c in chunks]
+
+    between, other = {"ms": 0.55, "id": 0.4}, {"ms": 0.2, "id": 0.75}
+    assert plan(None, between, other) == [("q", None), ("q", None)]
+    assert plan(own("ms", 0.6), between, other) == [("r", "ms"), ("q", None)]
+    assert plan(own("ms", 0.9), between, other) == [("r", "ms"), ("r", "ms")]
+    assert plan(own("ms", 0.85), between, other, sec=10.5)[1:] == [("q", None)]  # too long for a slip
+    assert plan(own("bn", 0.9), {"hi": 0.95}, {"as": 0.6}, {"ko": 0.95}) == [("r", "bn"), ("r", "bn"), ("q", None)]
+    assert plan(own("bn", 0.6), {"hi": 0.95}) == [("q", None)]
+    # a longer one, where nearly all the file is in it
+    assert plan(own("bn", 0.95), {"as": 0.9, "bn": 0.03}, sec=12.0) == [("r", "bn")]
+    assert plan(own("bn", 0.85), {"hi": 0.95}, sec=12.0) == [("q", None)]
+    assert plan(own("bn", 0.95), {"ko": 0.95}, sec=12.0) == [("q", None)]
+    javanese = {"id": 0.55, "jv": 0.44}
+    assert plan(own("id", 0.6), javanese, {"id": 0.6, "en": 0.4}, {"jv": 0.9}) == [("q", "id"), ("w", None), ("w", None)]
+    assert plan(own("id", 0.8), {"id": 0.6, "en": 0.4}) == [("q", "id")]
+    assert plan(own("id", 0.8, "en"), {"id": 0.6, "en": 0.4}) == [("w", None)]  # English is the file's too
+    assert own("id", 0.77, "jv").others == frozenset()
+    # Parakeet's: short, half the language's, and nothing of another the file speaks
+    slip = {"ro": 0.53, "hi": 0.39}
+    assert plan(None, slip) == [("w", None)] and plan(own("ro", 1.0), slip) == [("p", "ro")]
+    assert plan(own("ro", 0.9, "hi"), slip) == plan(own("ro", 0.6), slip) == [("w", None)]
+    assert plan(own("ro", 0.85), slip, sec=10.5) == [("w", None)]
+    assert plan(own("ro", 1.0), {"ro": 0.72, "hi": 0.28}, sec=14.0) == [("p", "ro")]  # a longer one mostly its
+    assert plan(own("ro", 0.6), {"ro": 0.72, "hi": 0.28}, sec=14.0) == [("w", None)]
+    assert plan(own("ro", 0.85), {"ro": 0.45, "hi": 0.39}) == [("w", None)]
+    # in a file nearly all in it, any of 2 s, and of 4 s unless it is surely another's
+    surely, hardly = {"tr": 0.98}, {"tr": 0.6, "ar": 0.3}
+    assert plan(own("ro", 0.9), surely, hardly, sec=2.0) == [("p", "ro")] * 2
+    assert plan(own("ro", 0.9), surely, hardly, sec=4.0) == [("w", None), ("p", "ro")]
+    assert plan(own("ro", 0.9), surely, hardly, sec=4.5) == plan(own("ro", 0.85), surely, hardly, sec=2.0) == [("w", None)] * 2
+    assert plan(own("ro", 0.9, "tr"), surely, hardly, sec=2.0) == [("w", None)] * 2  # the file's too
+    # and a longer one in which language ID is sure of no other
+    diffuse, less = {"tr": 0.59, "ar": 0.3}, {"ar": 0.4, "tr": 0.3}
+    assert plan(own("ro", 0.9), diffuse, less, {"ro": 0.45, "hi": 0.39}, sec=14.0) == [("p", "ro")] * 3
+    assert plan(own("ro", 0.85), diffuse, less, sec=14.0) == [("w", None)] * 2
+    # a speech LLM as Parakeet, but for English: it would write it in words of its language
+    english, some = {"en": 0.55, "tr": 0.4}, {"tr": 0.55, "en": 0.4}
+    assert plan(own("ms", 0.95), surely, sec=2.0) == plan(own("ms", 0.95), hardly, sec=4.0) == [("r", "ms")]
+    assert plan(own("ms", 0.95), diffuse, some, sec=14.0) == [("r", "ms")] * 2
+    assert plan(own("ms", 0.95), surely, hardly, sec=4.5) == [("w", None)] * 2
+    assert plan(own("ms", 0.95), english, sec=1.0) == plan(own("ms", 0.95), english, sec=14.0) == [("w", None)]
+    assert plan(own("ro", 0.95), english, sec=1.0) == [("p", "ro")] and plan(own("ms", 0.85), surely, sec=2.0) == [("w", None)]
+    # nearly all in it and the languages taken for it
+    assert own("id", 0.77, "jv").family and not own("id", 0.77, "en").family and not own("id", 0.45, "jv")
+    assert plan(own("id", 0.77, "jv"), surely, sec=2.0) == plan(own("id", 0.77, "jv"), diffuse, sec=14.0) == [("q", "id")]
+    assert plan(own("ko", 0.95), {"lo": 0.95}, sec=12.0) == [("w", None)]  # Thai's alone
+    croatian, bosnian = stt_mod.Route("parakeet", "c", frozenset({"hr", "en"})), {"bs": 0.66, "hr": 0.33}
+    routes.insert(0, croatian)
+    assert plan(own("hr", 0.95), bosnian, {"bs": 0.9, "hr": 0.1}, sec=12.0) == [("c", "hr"), ("w", None)]
+    assert plan(own("hr", 0.85), bosnian, sec=12.0) == [("w", None)]
+    assert stt_mod._takes_for("th", "lo") and stt_mod._takes_for("lo", "th") and not stt_mod._takes_for("th", "vi")
+    cfg.short_in_main = False
+    assert own("ms", 0.9) is None
+
+
+def test_a_label_in_another_script_than_the_text_gives_way_to_the_evidence():
+    label = stt_mod.written_label
+    assert label("猪携带该疾病，然后通过蚊子传染给人类。", "en", {"zh": 0.9, "yue": 0.1}) == "zh"
+    assert label("802.11a 和 802.11b 前提是", "en", {"zh": 1.0}) == "zh"
+    assert label("猪携带该疾病", "ja", {"zh": 1.0}) == "ja"  # Japanese can be all kanji
+    assert label("猪携带该疾病", "en", {"de": 1.0}) == "en" and label("猪携带该疾病", "en", None) == "en"
+    assert label("Pigs carry it", "en", {"zh": 1.0}) == "en" and label("1940", "en", {"zh": 1.0}) == "en"
+    assert label("Pigs carry it", "zh", {"en": 0.6, "zh": 0.4}) == "en"
+    assert label("안녕하세요", "en", {"ko": 1.0}) == "ko" and label("Привет", "en", {"ru": 1.0}) == "ru"
+    assert label("ሰላም", "en", {"am": 1.0}) == "en"  # a script that is not listed
+
+
 def test_chunk_never_spans_a_language_switch():
     lid = _lid([(0.0, 5.0, "en", 0.95), (5.0, 10.0, "en", 0.95), (10.0, 15.0, "en", 0.95),
                 (16.0, 21.0, "ko", 0.95), (21.0, 26.0, "ko", 0.95), (26.0, 31.0, "ko", 0.95)])
@@ -247,6 +493,41 @@ def test_chunk_never_spans_a_language_switch():
     assert [(c.start_sec, c.end_sec, c.language) for c in chunks] == [
         (0.0, 15.0, "en"), (16.0, 31.0, "ko")
     ]
+
+
+def test_a_language_with_a_shorter_limit_gets_shorter_chunks():
+    # FLEURS Georgian, arm new61: about 36 Whisper tokens per second of speech, so 30 s chunks
+    # ran out of the decoder's 444 tokens; ka chunks stay within 9 s, English ones within 30
+    lid = _lid([(t, t + 5.0, "ka", 0.95) for t in (0.0, 5.0, 10.0, 15.0, 20.0, 25.0)]
+               + [(t, t + 5.0, "en", 0.95) for t in (30.0, 35.0, 40.0, 45.0, 50.0)])
+    regions = [SpeechRegion(t, t + 3.0) for t in range(0, 25, 4)] + [SpeechRegion(30.0, 55.0)]
+    rng = np.random.default_rng(2)
+    audio = (0.3 * rng.standard_normal(60 * SR)).astype(np.float32)
+    by = {"ka": 9.0}
+    chunks = plan_chunks(regions, lid.segments, audio, SR, 30.0, max_sec_by_language=by)
+    ka = [c for c in chunks if c.language == "ka"]
+    en = [c for c in chunks if c.language == "en"]
+    assert ka and all(c.end_sec - c.start_sec <= 9.0 for c in ka)
+    assert sum(len(c.pieces) for c in ka) == 7  # the 3 s regions, none cut
+    assert [(c.start_sec, c.end_sec) for c in en] == [(30.0, 55.0)]
+    # one region longer than the limit is cut into pieces within it
+    lid = _lid([(t, t + 5.0, "ka", 0.95) for t in (0.0, 5.0, 10.0, 15.0)])
+    chunks = plan_chunks([SpeechRegion(0.0, 20.0)], lid.segments, audio, SR, 30.0,
+                         max_sec_by_language=by)
+    assert len(chunks) >= 3 and all(c.end_sec - c.start_sec <= 9.0 for c in chunks)
+    assert chunks[0].start_sec == 0.0 and chunks[-1].end_sec == 20.0
+    # without the table: one chunk
+    assert len(plan_chunks([SpeechRegion(0.0, 20.0)], lid.segments, audio, SR, 30.0)) == 1
+
+
+def test_chunk_limit_takes_the_shortest_of_the_languages():
+    assert chunk_limit(30.0, {"ka": 9.0}, "ka") == 9.0
+    assert chunk_limit(30.0, {"ka": 9.0}, None, "en") == 30.0
+    assert chunk_limit(12.0, {"ka": 9.0, "am": 11.0}, "am", "ka") == 9.0
+    assert chunk_limit(8.0, {"ka": 9.0}, "ka") == 8.0  # never above the general limit
+    assert SttConfig().max_chunk_sec_by_language == {"ka": 12.0}  # probe-ka-ft, 2026-11-23
+    with pytest.raises(ValueError):
+        SttConfig(max_chunk_sec_by_language={"ka": 0.0})
 
 
 def test_low_confidence_window_does_not_force_a_language(fake_whisper):
@@ -476,6 +757,75 @@ def test_word_after_a_pause_is_pulled_into_the_speech_it_overlaps_most():
     assert (early[0].start_sec, early[0].end_sec) == (3.6, 5.0)
 
 
+def test_a_word_spanning_a_pause_goes_to_the_side_its_punctuation_gives():
+    stretches = [(1.0, 3.0), (7.0, 9.0)]
+
+    def snapped(*words):
+        ws = [_word(text, a, b) for text, a, b in words]
+        snap_to_speech(ws, stretches)
+        return (ws[1].start_sec, ws[1].end_sec)
+
+    # after a sentence or clause end it goes after the pause, though more of it lies before
+    assert snapped((" interpersonnelle.", 1.0, 2.0), (" Au", 2.0, 7.3), (" cours", 7.3, 8.0)) == (
+        7.0, 7.3)
+    assert snapped((" profitability,", 1.0, 2.0), (" these", 2.0, 7.3)) == (7.0, 7.3)
+    # a sentence end outweighs the word's own comma
+    assert snapped((" redonda.", 1.0, 2.0), (" Además,", 2.0, 7.3)) == (7.0, 7.3)
+    # the word that ends a sentence stays before the pause, though more of it lies after
+    assert snapped((" she", 1.0, 2.5), (" said.", 2.5, 7.8), (" Then", 7.8, 8.5)) == (2.5, 3.0)
+    # equal breaks on both sides (a one-word sentence), or no punctuation: the overlap decides
+    assert snapped((" right?", 1.0, 2.0), (" Yeah.", 2.0, 7.3)) == (2.0, 3.0)
+    assert snapped((" um", 1.0, 2.0), (" so", 2.0, 7.3)) == (2.0, 3.0)
+    # alone in the stretch it overlaps most across a short pause, the word stays there
+    # whatever its punctuation (FLEURS ta, arm new59: a sentence's last word after pauses of
+    # 0.10-0.55 s, moved, left its speech empty)
+    def snapped_short(*words):
+        ws = [_word(text, a, b) for text, a, b in words]
+        snap_to_speech(ws, [(1.0, 3.0), (3.5, 5.0)])
+        return (ws[1].start_sec, ws[1].end_sec)
+
+    assert snapped_short((" she", 1.0, 2.5), (" said.", 2.5, 4.5)) == (3.5, 4.5)
+    assert snapped_short((" done.", 0.2, 0.8), (" Then", 0.8, 3.7), (" we", 3.7, 4.0)) == (
+        1.0, 3.0)
+    # across a pause of a second or more it goes where its punctuation says (arm new61:
+    # mix_es "Vogel" alone in 0.57 s of speech before a 1.15 s pause, the sentence after it)
+    assert snapped((" she", 1.0, 2.5), (" said.", 2.5, 7.8)) == (2.5, 3.0)
+    assert snapped((" done.", 0.2, 0.8), (" Then", 0.8, 7.3), (" we", 7.3, 8.0)) == (7.0, 7.3)
+
+
+def test_a_word_mostly_in_a_pause_reaches_the_speech_its_edge_nearly_touches():
+    stretches = [(1.0, 3.0), (7.0, 9.0)]
+
+    def snapped(*words):
+        ws = [_word(text, a, b) for text, a, b in words]
+        snap_to_speech(ws, stretches)
+        return (ws[1].start_sec, ws[1].end_sec)
+
+    # AMI ES2004d (arm new59): the aligner's "I" ended 0.09 s before the speech after the
+    # pause and had 0.07 s of the speech before it, after "Yeah."; it starts the speech after
+    assert snapped((" Yeah.", 1.0, 2.9), (" I", 2.93, 6.91), (" thought", 6.91, 8.0)) == (
+        7.0, 7.0)
+    # the other way: a sentence's last word mostly in the pause goes back, to its end
+    assert snapped((" she", 1.0, 2.5), (" said.", 3.1, 7.1), (" Then", 7.1, 8.0)) == (3.0, 3.0)
+    # no break to say which side, too far from the speech across, or mostly in speech:
+    # the overlap decides, as before
+    assert snapped((" yeah", 1.0, 2.9), (" i", 2.93, 6.91), (" thought", 6.91, 8.0)) == (
+        2.93, 3.0)
+    assert snapped((" Yeah.", 1.0, 2.9), (" I", 2.93, 6.7), (" thought", 7.0, 8.0)) == (2.93, 3.0)
+    ws = [_word(" Yeah.", 1.0, 2.5), _word(" I", 2.5, 3.1), _word(" thought", 3.3, 4.0)]
+    snap_to_speech(ws, [(1.0, 3.0), (3.2, 4.0)])
+    assert (ws[1].start_sec, ws[1].end_sec) == (2.5, 3.0)
+    # alone in the stretch it overlaps, it stays across a short pause, not a long one
+    ws = [_word(" Yeah.", 0.2, 0.8), _word(" I", 2.93, 3.2), _word(" thought", 3.3, 4.0)]
+    snap_to_speech(ws, [(1.0, 3.0), (3.3, 5.0)])
+    assert (ws[1].start_sec, ws[1].end_sec) == (2.93, 3.0)
+    assert snapped((" Yeah.", 0.2, 0.8), (" I", 2.93, 6.91), (" thought", 6.91, 8.0)) == (
+        7.0, 7.0)
+    # a word over no speech is still left alone
+    assert snapped((" Yeah.", 1.0, 2.9), (" I", 3.05, 6.91), (" thought", 6.91, 8.0)) == (
+        3.05, 6.91)
+
+
 def test_whisper_words_are_snapped_to_the_chunk_speech(fake_whisper):
     ctx = _ctx([(1.0, 3.0), (4.0, 9.0)])
     ctx.config.stt.align_whisper = False
@@ -613,6 +963,246 @@ def test_aligner_failing_everywhere_names_what_it_raised(monkeypatch, flaky_alig
     (w,) = [w for w in ctx.warnings if w.code == "STT_NO_WORD_TIMINGS"]
     assert "RuntimeError on 1" in w.message
     assert flaky_aligner.tries == 2  # on the CPU: once more after emptying the cache, no copy
+
+
+class AligningWhisper(FakeWhisper):
+    """FakeWhisper with ``Whisper.align``: the text's words evenly over the clip (none when
+    `fail`)."""
+
+    aligned: ClassVar[list[tuple[str, str]]] = []
+    fail: ClassVar[bool] = False
+
+    @property
+    def languages(self):
+        return self.accepted
+
+    def align(self, clip, sr, text, language):
+        AligningWhisper.aligned.append((text, language))
+        if AligningWhisper.fail:
+            return []
+        words = text.split()
+        step = len(clip) / sr / len(words)
+        return [M.WhisperWord(" " + w, i * step, (i + 1) * step, 0.5) for i, w in enumerate(words)]
+
+
+@pytest.fixture
+def aligning_whisper(fake_whisper, monkeypatch):
+    AligningWhisper.instances, AligningWhisper.aligned, AligningWhisper.fail = [], [], False
+    EvenAligner.calls = []
+    monkeypatch.setattr(M, "Whisper", AligningWhisper)
+    monkeypatch.setattr(M, "QwenAligner", EvenAligner)
+    return AligningWhisper
+
+
+QWEN = "qwen3-asr:Qwen/Qwen3-ASR-1.7B-hf"
+
+
+def _untimed_pass(ctx, text, language, on=True):
+    ctx.config.stt.text_language_check = False  # the label as given
+    ctx.config.stt.whisper_align_untimed = on
+    seg = SttSegment(start_sec=1.0, end_sec=5.0, text=text, language=language, avg_logprob=None,
+                     no_speech_prob=None, words=[], model=QWEN)
+    state = stt_mod._Pass()
+    state.untimed.append(seg)
+    st = Stt()
+    out = st._align_untimed(ctx, ctx.config.stt, ctx.audio, state)
+    Stt._warn_untimed(ctx, out, state)
+    return st, out
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_speech_llm_text_the_aligner_lacks_is_timed_by_whisper(aligning_whisper, on):
+    """stt.whisper_align_untimed: Qwen3-ASR's Indonesian, which the forced aligner does not
+    cover, gets its word timings from Whisper's alignment heads over its own text, then is
+    split at its sentence end like aligned text; its words have no confidence (Whisper's
+    probability of another model's tokens is not that model's) and Whisper is left idle for
+    the minority redecode, then released. Untimed, a chunk's text stayed one segment over
+    up to 30 s (FLEURS id 400 utterances in sessions: 16.15 % per utterance, 7.93 %
+    assignment-blind). Off: one
+    segment without words, STT_NO_WORD_TIMINGS, Whisper never loaded."""
+    ctx = _ctx([(1.0, 5.0)])
+    st, out = _untimed_pass(ctx, "Saya pergi. Ke pasar.", "id", on)
+    assert EvenAligner.calls == []  # no Indonesian in the aligner
+    if not on:
+        assert [(s.text, s.words) for s in out] == [("Saya pergi. Ke pasar.", [])]
+        assert "STT_NO_WORD_TIMINGS" in _codes(ctx)
+        assert aligning_whisper.instances == [] and aligning_whisper.aligned == []
+        return
+    assert aligning_whisper.aligned == [("Saya pergi. Ke pasar.", "id")]
+    assert [(s.text, s.start_sec, s.end_sec) for s in out] == [
+        ("Saya pergi.", 1.0, 3.0), ("Ke pasar.", 3.0, 5.0)]
+    assert [(w.text, w.start_sec, w.end_sec) for s in out for w in s.words] == [
+        ("Saya", 1.0, 2.0), ("pergi.", 2.0, 3.0), ("Ke", 3.0, 4.0), ("pasar.", 4.0, 5.0)]
+    assert {w.confidence for s in out for w in s.words} == {None}
+    assert {s.model for s in out} == {QWEN} and {s.language for s in out} == {"id"}
+    assert "STT_NO_WORD_TIMINGS" not in _codes(ctx)
+    assert st._idle == stt_mod.Route("whisper", ctx.config.stt.model)  # for the redecode
+    st._release_idle()
+    assert not [k for k in st._models if k[0] == "whisper"]  # released (unload_between_tiers)
+
+
+def test_text_whisper_cannot_time_stays_whole_and_the_warning_says_why(aligning_whisper):
+    aligning_whisper.fail = True
+    ctx = _ctx([(1.0, 5.0)])
+    _st, out = _untimed_pass(ctx, "Saya pergi.", "id")
+    assert [s.words for s in out] == [[]]
+    (w,) = [w for w in ctx.warnings if w.code == "STT_NO_WORD_TIMINGS"]
+    assert "Whisper could not time them (no alignment (too long, or not one window) on 1)" in w.message
+
+
+def test_a_language_whisper_lacks_does_not_load_whisper_to_time_it(aligning_whisper):
+    ctx = _ctx([(1.0, 5.0)])
+    _st, out = _untimed_pass(ctx, "Maayong buntag.", "ceb")  # Cebuano: no Whisper token
+    assert [s.words for s in out] == [[]] and aligning_whisper.instances == []
+    (w,) = [w for w in ctx.warnings if w.code == "STT_NO_WORD_TIMINGS"]
+    assert "Whisper could not time them (no Whisper language)" in w.message
+
+
+def _align_wrapper(vocab: dict[str, int]) -> M.Whisper:
+    """_wrapper with a tokenizer over `vocab` (a piece of text per token), round trip exact."""
+    w = _wrapper()
+    back = {i: t for t, i in vocab.items()}
+
+    def encode(text, add_special_tokens=True):
+        assert add_special_tokens is False
+        ids, i = [], 0
+        while i < len(text):
+            t = max((t for t in vocab if text.startswith(t, i)), key=len)
+            ids.append(vocab[t])
+            i += len(t)
+        return ids
+
+    w.processor.tokenizer.encode = encode
+    w.processor.tokenizer.decode = lambda ids, **kw: "".join(back[i] for i in ids)
+    return w
+
+
+def test_whisper_align_leaves_out_what_one_pass_cannot_time():
+    """Before any torch work: a language the model lacks, a clip past one 30 s window, no
+    text, more tokens than the decoder's positions after the start tokens (448 - 4 - 1), and
+    text the tokenizer does not give back unchanged all give no words."""
+    w = _align_wrapper({" ": 1, "a": 2, " a": 3, "b": 4})
+    one = np.zeros(SR, np.float32)
+    assert w.align(one, SR, "a", "sw") == []
+    assert w.align(np.zeros(30 * SR + 1, np.float32), SR, "a", "en") == []
+    assert w.align(one, SR, "  ", "en") == []
+    assert w.align(one, SR, " ".join(["a"] * 444), "en") == []
+    w.processor.tokenizer.decode = lambda ids, **kw: "x"
+    assert w.align(one, SR, "a", "en") == []
+
+
+def test_whisper_align_is_one_teacher_forced_pass_timed_by_dtw(monkeypatch):
+    """The text's tokens (after a space, as Whisper writes its own; none in Japanese) go
+    through ``_score`` once after the language's start tokens, with the alignment heads'
+    attention, and ``align_words`` times them."""
+    pytest.importorskip("torch")
+    w = _align_wrapper({" a": 3, " b": 4, "あ": 5, "ก": 6, "้": 7})
+    w._encode = lambda clip, sr: "enc"
+    seen = []
+
+    def score(enc, prompt, init, tokens, n_frames, *, attention):
+        seen.append((enc, prompt, init, tokens, n_frames, attention))
+        return M.WhisperScore(tokens, -0.1, 0.0, np.ones(len(tokens)), np.ones((2, 7, 1)))
+
+    w._score = score
+    timed = []
+
+    def align_words(tokens, weights, *, n_init, token_probs, decode, language, eot, **kw):
+        timed.append((tokens, n_init, language, eot))
+        return [M.WhisperWord(decode([t]), 0.0, 1.0, 1.0) for t in tokens]
+
+    monkeypatch.setattr(M, "align_words", align_words)
+    got = w.align(np.zeros(2 * SR, np.float32), SR, " a b ", "en")
+    assert [x.text for x in got] == [" a", " b"]
+    assert seen == [("enc", [], [50258, 50259, 50360, 50364], [3, 4], 200, True)]
+    assert timed == [([3, 4], 4, "en", 50257)]
+    assert [x.text for x in w.align(np.zeros(SR, np.float32), SR, "あ", "ja")] == ["あ"]
+    assert seen[1][3] == [5]
+    w._languages["th"] = 50289
+    assert [x.text for x in w.align(np.zeros(SR, np.float32), SR, "ก้", "th")] == ["ก้"]  # a letter and its tone
+    assert seen[2][3] == [6, 7]
+
+
+def test_whisper_align_many_encodes_in_groups_in_sdpa_and_times_each_clip_as_align(monkeypatch):
+    """stt.whisper_align_batch / whisper_align_sdpa: the encoder takes the clips `batch` at a
+    time (sdpa only around it), each clip's row then goes through align's own pass; what
+    align would leave out (a language the model lacks) gives no words and is not encoded."""
+    pytest.importorskip("torch")
+    w = _align_wrapper({" a": 3, " b": 4})
+    w.model.config._attn_implementation = "eager"
+    encoded = []
+
+    class Enc:
+        def __init__(self, last_hidden_state):
+            self.last_hidden_state = last_hidden_state
+
+    def encode_many(clips, sr):
+        encoded.append(([float(c[0]) for c in clips], w.model.config._attn_implementation))
+        return Enc(np.array([float(c[0]) for c in clips]))
+
+    w._encode_many = encode_many
+    seen = []
+
+    def score(enc, prompt, init, tokens, n_frames, *, attention):
+        seen.append((list(enc.last_hidden_state), tokens, n_frames, attention,
+                     w.model.config._attn_implementation))
+        return M.WhisperScore(tokens, -0.1, 0.0, np.ones(len(tokens)), np.ones((2, 7, 1)))
+
+    w._score = score
+    monkeypatch.setattr(M, "align_words", lambda tokens, weights, *, decode, **kw: [
+        M.WhisperWord(decode([t]), 0.0, 1.0, 1.0) for t in tokens])
+    clip = lambda key, sec: np.full(int(sec * SR), key, np.float32)
+    items = [(clip(1, 2), "a", "en"), (clip(2, 1), "b", "sw"), (clip(3, 3), "a b", "en"),
+             (clip(4, 1), "b", "en")]
+    got = w.align_many(items, SR, batch=2, sdpa=True)
+    assert [[x.text for x in g] for g in got] == [[" a"], [], [" a", " b"], [" b"]]
+    assert encoded == [([1.0, 3.0], "sdpa"), ([4.0], "sdpa")]  # Swahili left out before
+    assert seen == [([1.0], [3], 200, True, "eager"), ([3.0], [3, 4], 300, True, "eager"),
+                    ([4.0], [4], 100, True, "eager")]
+    encoded.clear()
+    w.align_many(items, SR, batch=1, sdpa=False)
+    assert encoded == [([1.0], "eager"), ([3.0], "eager"), ([4.0], "eager")]
+    assert w.align_many([(clip(1, 1), "b", "sw")], SR, batch=4) == [[]]
+
+
+class ManyAligningWhisper(AligningWhisper):
+    """AligningWhisper with ``align_many`` (each item as ``align``), its groups logged; a
+    group holding `fail_text` raises."""
+
+    groups: ClassVar[list[tuple[int, int, bool]]] = []
+    fail_text: ClassVar[str | None] = None
+
+    def align_many(self, items, sr, *, batch=1, sdpa=False):
+        ManyAligningWhisper.groups.append((len(items), batch, sdpa))
+        if any(text == self.fail_text for _c, text, _l in items):
+            raise RuntimeError("CUDA out of memory")
+        return [self.align(c, sr, text, lang) for c, text, lang in items]
+
+
+@pytest.mark.parametrize(("batch", "fail", "groups"), [
+    (4, None, [(3, 4, True)]), (2, None, [(2, 2, True), (1, 2, True)]),
+    (2, "Dua.", [(2, 2, True), (1, 2, True)]),  # the failed group: each clip by align
+])
+def test_whisper_align_hands_align_many_its_segments_in_groups(fake_whisper, monkeypatch,
+                                                               batch, fail, groups):
+    ManyAligningWhisper.instances, AligningWhisper.aligned = [], []
+    ManyAligningWhisper.groups, ManyAligningWhisper.fail_text = [], fail
+    ManyAligningWhisper.fail = False
+    monkeypatch.setattr(M, "Whisper", ManyAligningWhisper)
+    ctx = _ctx([(1.0, 13.0)])
+    ctx.config.stt.text_language_check = False
+    ctx.config.stt.whisper_align_batch = batch
+    state = stt_mod._Pass()
+    for a, text in ((1.0, "Satu."), (5.0, "Dua."), (9.0, "Tiga.")):
+        state.untimed.append(SttSegment(start_sec=a, end_sec=a + 4.0, text=text, language="id",
+                                        avg_logprob=None, no_speech_prob=None, words=[],
+                                        model=QWEN))
+    out = Stt()._align_untimed(ctx, ctx.config.stt, ctx.audio, state)
+    assert ManyAligningWhisper.groups == groups
+    assert [(s.text, [w.text for w in s.words]) for s in out] == [
+        ("Satu.", ["Satu."]), ("Dua.", ["Dua."]), ("Tiga.", ["Tiga."])]
+    # each segment aligned once: the failed group raised before any of its clips was
+    assert [t for t, _l in AligningWhisper.aligned] == ["Satu.", "Dua.", "Tiga."]
 
 
 @pytest.mark.parametrize("on", [True, False])
@@ -773,9 +1363,10 @@ def _skipping_whisper(monkeypatch, hole_words: int):
         else:
             runs = [(0.0, dur, hole_words if dur == 1.5 else round(2.5 * dur))]
         words: list[M.WhisperWord] = []
-        for a, b, n in runs:
+        for a, b, n in runs:  # three letters a word, so the parts say more in letters too
             step = (b - a) / max(1, n)
-            words += [M.WhisperWord(f" w{len(words) + i}", a + i * step, a + (i + 1) * step, 0.9)
+            words += [M.WhisperWord(f" w{len(words) + i:02d}", a + i * step,
+                                    a + (i + 1) * step, 0.9)
                       for i in range(n)]
         text = "".join(w.text for w in words)
         return M.WhisperTranscript(text, language or "en", None if language else 0.97, -0.2,
@@ -824,6 +1415,13 @@ def test_sparse_holes_are_stretches_of_speech_holding_too_few_words():
     one = stt_mod.Chunk(0.0, 4.0, "de", pieces=[(0.0, 4.0)])
     assert stt_mod.sparse_holes(one, [SttSegment(0.0, 4.0, "", "de", None, None, [])],
                                 "de", 0.6) == []  # one stretch: the rate check's
+    # a word snapped back across a pause sits at the end of its stretch, with no length
+    two = stt_mod.Chunk(0.0, 4.0, "en", pieces=[(0.0, 1.5), (2.5, 4.0)])
+    back = SttSegment(0.0, 4.0, "", "en", None, None, [
+        SttWord("said.", 1.5, 1.5, 0.9), SttWord("Then", 2.5, 3.0, 0.9),
+        SttWord("we", 3.0, 3.4, 0.9), SttWord("went", 3.4, 3.9, 0.9)])
+    assert stt_mod.sparse_holes(two, [back], "en", 0.6) == []
+    assert stt_mod.sparse_holes(two, [back], "en", 0.7) == [(0.0, 1.5)]
 
 
 def test_sparse_parts_are_cut_before_and_after_a_hole():
@@ -847,6 +1445,19 @@ def test_sparse_parts_cut_long_pieces_at_their_quietest_points():
     short = stt_mod.sparse_parts(stt_mod.Chunk(0.0, 9.0, None, pieces=[(0.0, 9.0)]), audio,
                                  SR, 12.0)
     assert len(short) >= 2 and all(p.end_sec - p.start_sec <= 4.5 for p in short)
+
+
+def test_parts_that_only_cut_words_in_two_say_no_more():
+    old = "வீசத் துவங்குகிறது பயந்தவாரு"
+    split = "வீசத்து வங்குகிறது பயந்த வாரு"  # FLEURS ta, arm new59: a word more, no letter
+    assert stt_mod.transcript_units(split, "ta") == 4
+    assert not stt_mod.says_more(old, split, "ta", 4)
+    assert stt_mod.says_more(old, old + " மழை", "ta", 4)  # a word back
+    assert not stt_mod.says_more("Hello world.", "Hel lo wor ld.", "en", 4)
+    assert stt_mod.says_more("Hello world.", "Hello world. Yes, it is.", "en", 5)
+    assert not stt_mod.says_more("Hello world.", "Hello world. Yes.", "en", 5)  # too few words
+    # characters are the units: one test
+    assert stt_mod.says_more("ありがとう", "ありがとう、皆さん", "ja", 7)
 
 
 def test_transcript_units_count_characters_where_words_are_not_spaced():
@@ -984,6 +1595,84 @@ def test_romanian_segments_get_s_and_t_with_the_comma_below(fake_whisper, on):
     assert Config().stt.standard_letters is True
 
 
+@pytest.mark.parametrize("on", [True, False])
+def test_bengali_segments_get_bengali_letters_where_whisper_wrote_devanagari(fake_whisper, on):
+    """stt.standard_letters: the Devanagari words base Whisper wrote in a Bengali sentence (FLEURS bn) are written
+    in Bengali letters, in the text and the words; the danda stays."""
+    lid = _lid([(1.0, 5.0, "bn", 0.95), (5.0, 9.0, "bn", 0.95)], min_dwell_sec=4.0)
+    ctx = _ctx([(1.0, 9.0)], language=lid)
+    ctx.config.stt.standard_letters = on
+    fake_whisper.texts = {"bn": " একটি শুচক माना ते पारेन।"}
+    Stt()(ctx)
+    bn = [s for s in ctx.stt_segments if s.language == "bn"]
+    want = ("একটি শুচক মানা তে পারেন।" if on
+            else "একটি শুচক माना ते पारेन।")
+    assert [s.text for s in bn] == [want]
+    assert "".join(w.text for w in bn[0].words).replace(" ", "") == want.replace(" ", "")
+
+
+def _script_wrapper(vocab: dict[bytes, int], suppress=(1, 2, 3, 50361, 50362)) -> M.Whisper:
+    w = _wrapper(suppress_tokens=list(suppress))
+    chars = M._byte_chars()
+    w.processor.tokenizer.get_vocab = lambda: {"".join(chars[b] for b in k): i for k, i in vocab.items()}
+    w.script_suppress = True  # stt.whisper_script_suppress, off by default
+    return w
+
+
+def test_an_indic_decode_suppresses_the_tokens_of_another_indic_script():
+    """stt.whisper_script_suppress: for a decode forced to Bengali the tokens holding the start of a Devanagari or
+    Tamil letter join the config's suppressed tokens, before its last two (generate reads the second-to-last as
+    <|startofprev|>); Bengali, the danda, partial letters, Latin and the special tokens stay. Another language, the
+    switch off or nothing to leave out: the config's own (None)."""
+    vocab = {"क".encode(): 10, " का".encode(): 11, "க".encode(): 12,  # क, " का", க
+             bytes([0xE0, 0xA4]): 13, "ক".encode(): 14, "।".encode(): 15,  # a Devanagari start, ক, ।
+             bytes([0xA4, 0x95]): 16, b" the": 17, bytes([0xE0]): 18, "क".encode() + bytes([0x01]): 50300}
+    w = _script_wrapper(vocab)
+    assert w._script_suppressed("bn") == [1, 2, 3, 10, 11, 12, 13, 50361, 50362]
+    assert w._script_suppressed("hi") == [1, 2, 3, 12, 14, 50361, 50362]
+    assert w._script_suppressed("en") is None and w._script_suppressed("ko") is None
+    w.script_suppress = False
+    assert w._script_suppressed("bn") is None
+    plain = _script_wrapper({b" the": 17, "ক".encode(): 14})
+    assert plain._script_suppressed("bn") is None
+    assert Config().stt.whisper_script_suppress is False and M.Whisper.script_suppress is False
+
+
+def test_generate_gets_the_suppressed_tokens_of_an_indic_decode_only():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from transformers.modeling_outputs import BaseModelOutput
+
+    w = _script_wrapper({bytes([0xE0, 0xA4, 0x95]): 10, b" the": 17})
+    w._wgraph_off, w._lag_off = True, True
+    seen = []
+
+    def generate(**kw):
+        seen.append(kw.get("suppress_tokens"))
+        return torch.tensor([[50258, 50259, 50360, 50364, 17, 50257]])
+
+    w.model.generate, w.model.device = generate, "cpu"
+    enc = BaseModelOutput(last_hidden_state=torch.zeros(1, 4, 8))
+    assert w._generate_many(enc, "bn", [], 2, 0.0) == [[17]]
+    assert w._generate_many(enc, "en", [], 2, 0.0) == [[17]]
+    assert seen == [[1, 2, 3, 10, 50361, 50362], None]
+
+
+def test_whisper_script_suppress_reaches_whisper_at_load(monkeypatch):
+    class Loaded:
+        script_suppress = None
+
+        @classmethod
+        def load(cls, repo, **kw):
+            return cls()
+
+    monkeypatch.setattr(M, "Whisper", Loaded)
+    ctx = _ctx([(0.0, 1.0)])
+    assert stt_mod.Stt()._load(ctx, stt_mod.Route("whisper", "w")).script_suppress is False
+    ctx.config.stt.whisper_script_suppress = True
+    assert stt_mod.Stt()._load(ctx, stt_mod.Route("whisper", "w2")).script_suppress is True
+
+
 def test_spelled_numbers_without_text2num_warn_once(fake_whisper, monkeypatch):
     monkeypatch.setattr(stt_mod.numbers, "available", lambda: False)
     fake_whisper.texts = {"it": " Ha pagato cento cinquanta euro."}
@@ -992,6 +1681,47 @@ def test_spelled_numbers_without_text2num_warn_once(fake_whisper, monkeypatch):
     assert _codes(ctx).count("STT_NUMBERS_NOT_CONVERTED") == 1
     assert [s.text for s in ctx.stt_segments if s.language == "it"] == [
         "Ha pagato cento cinquanta euro."]
+
+
+@pytest.mark.parametrize(("on", "kind"), [(True, "parakeet"), (False, "parakeet"), (True, "qwen")])
+def test_large_numbers_a_parakeet_spells_out_become_digits(monkeypatch, on, kind):
+    monkeypatch.setattr(stt_mod.numbers, "digit_groups",
+                        lambda tokens, lang, threshold=3.0: [(1, 4, "2013,"), (4, 5, "30")] if lang == "fr" else [])
+    said = ["En", "deux", "mille", "treize,", "trente", "ans."]
+    words = [M.WhisperWord((" " if k else "") + w, 0.5 * k, 0.5 * k + 0.4, 0.9 - 0.1 * k) for k, w in enumerate(said)]
+    chunk = stt_mod.Chunk(10.0, 14.0, "fr", pieces=[(10.0, 14.0)], posterior={"fr": 1.0})
+    cfg = SttConfig(large_numbers=on)
+    route = stt_mod.Route(kind, "p", frozenset({"fr"}), force_language=False)
+    (seg,) = Stt._llm_chunk(cfg, None, route, np.zeros(64000, np.float32), chunk,
+                            decoded=M.LlmTranscript(" ".join(said), None, None, words=words))
+    if on and kind == "parakeet":
+        assert seg.text == "En 2013, trente ans."
+        assert [w.text.strip() for w in seg.words] == ["En", "2013,", "trente", "ans."]
+        assert (seg.words[1].start_sec, seg.words[1].end_sec) == (pytest.approx(10.5), pytest.approx(11.9))
+    else:
+        assert seg.text == " ".join(said) and len(seg.words) == 6
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_korean_numbers_of_qwen_become_digits(on):
+    chunk = stt_mod.Chunk(10.0, 14.0, "ko", pieces=[(10.0, 14.0)], posterior={"ko": 1.0})
+    route = stt_mod.Route("qwen", "q", None, force_language=False)
+    (seg,) = Stt._llm_chunk(SttConfig(large_numbers=on), None, route, np.zeros(64000, np.float32), chunk,
+                            decoded=M.LlmTranscript("인쇄물이 백오십에서 이백 장", "ko", -0.1))
+    assert seg.text == ("인쇄물이 150에서 200 장" if on else "인쇄물이 백오십에서 이백 장")
+    assert seg.language == "ko" and not seg.words
+
+
+def test_chinese_numbers_of_qwen_become_digits():
+    chunk = stt_mod.Chunk(10.0, 14.0, "zh", pieces=[(10.0, 14.0)], posterior={"zh": 1.0})
+    route = stt_mod.Route("qwen", "q", None, force_language=False)
+    (seg,) = Stt._llm_chunk(SttConfig(), None, route, np.zeros(64000, np.float32), chunk,
+                            decoded=M.LlmTranscript("二零一一年，十五个", "zh", -0.1))
+    assert seg.text == "2011年，15个" and seg.language == "zh"
+    # another language's text of the same characters stays
+    (seg,) = Stt._llm_chunk(SttConfig(), None, route, np.zeros(64000, np.float32), chunk,
+                            decoded=M.LlmTranscript("十五個", "yue", -0.1))
+    assert seg.text == "十五個"
 
 
 @pytest.mark.parametrize("check", [True, False])
@@ -1547,6 +2277,9 @@ def test_a_failed_graph_decode_falls_back_to_generate_and_stays_off():
 
         decode_rows = decode
 
+        def flows(self, n, max_new_tokens):
+            return False
+
     q = M.QwenAsr(Proc(), Model(), "cpu")
     q._greedy = Broken()
     outs = q.transcribe_many([np.zeros(SR, np.float32)] * 2, SR, languages=["ko", "ko"], keywords=[],
@@ -1693,6 +2426,15 @@ def test_graph_greedy_keeps_a_batched_steps_cache_within_the_row_budget(monkeypa
     assert M._GraphGreedy(shim_lm, eos={2}, pad_id=0, remap=None).next_group([300] * 9, 448) == 9  # no config
 
 
+def test_the_prompts_read_together_hold_so_many_positions():
+    shim = types.SimpleNamespace(model=types.SimpleNamespace(language_model=None), lm_head=None)
+    g = M._GraphGreedy(shim, eos={2}, pad_id=0, remap=None)
+    assert g.TOGETHER_POSITIONS == 2048
+    assert g._joinable([200] * 20, 8) == 8 and g._joinable([200] * 3, 8) == 3
+    assert g._joinable([410] * 20, 8) == 4  # 1,640 positions, 5 would be 2,050
+    assert g._joinable([100, 1000, 1000], 8) == 2 and g._joinable([3000, 10], 8) == 1
+
+
 def test_decode_rows_longest_first_groups_the_longest_prompts_and_answers_in_the_order_given(monkeypatch):
     """stt.llm_sort_rows: decode_rows with longest_first decodes the longest prompts together (equal lengths in the
     order given) and gives each prompt's row back where it was given; without it the groups follow the order given."""
@@ -1723,6 +2465,9 @@ def test_speech_llm_batches_ask_decode_rows_for_their_sort_rows(monkeypatch, cls
     seen = []
 
     class Greedy:
+        def flows(self, prompts, max_new_tokens):
+            return False
+
         def decode_rows(self, generate, prompts, *, max_new_tokens, longest_first=False):
             seen.append(longest_first)
             return [([7], -0.1) for _ in prompts]
@@ -1735,7 +2480,7 @@ def test_speech_llm_batches_ask_decode_rows_for_their_sort_rows(monkeypatch, cls
     w.processor = types.SimpleNamespace(tokenizer=types.SimpleNamespace(decode=lambda ids, **k: "x"))
     w.model, w.device, w._greedy = types.SimpleNamespace(generate=None), "cpu", Greedy()
     w._inputs = (lambda clip, language, keywords: {}) if cls == "GraniteSpeech" else (
-        lambda clip, language, keywords: ({}, None))
+        lambda clip, language, keywords, placed=True: ({}, None))
     w._result = lambda new, n, forced, lp: M.LlmTranscript("x", None, lp, n)
     w.sort_rows = on
     outs = w.transcribe_many([np.zeros(SR, np.float32)] * 2, SR, languages=["en", "en"], keywords=[],
@@ -1811,6 +2556,7 @@ def test_graphs_in_the_shared_pool_survive_an_earlier_graph_freed_and_empty_cach
     assert torch.allclose(out.float(), f(x).float(), rtol=1e-3, atol=1e-2)
     here = f"cuda:{torch.cuda.current_device()}"
     assert M._graph_pool(torch, dev) == M._graph_pool(torch, here)  # one pool per device
+    assert M._side_stream(torch, dev) is M._side_stream(torch, here)  # and one stream to warm up on
 
 
 def test_reorder_self_attention_leaves_the_cross_attention_cache():
@@ -2726,12 +3472,48 @@ _GEORGIAN = ("დღეს დილით ბაზარში წავედ
     "今朝は駅の近くの小さな店でパンを買って、公園で友達と一緒に食べました。",
     "今天早上我在车站附近的小店买了面包，然后和朋友在公园里一起吃了。",
     "오늘 아침에 역 근처 작은 가게에서 빵을 사서 공원에서 친구와 함께 먹었어요.",
-    "Сегодня утром я купил хлеб в маленьком магазине у вокзала и съел его в парке.",
-    "اشتريت هذا الصباح خبزا من متجر صغير قرب المحطة وأكلته مع صديقي في الحديقة.",
+    "Hôm nay tôi đi chợ mua rau và trái cây, rồi về nhà nấu canh cho cả gia đình.",
     "ha " * 60, "",
 ])
 def test_compression_ratio_of_other_scripts_is_openai_whisper_s_to_the_bit(text):
     assert M.compression_ratio(text) == _compression_ratio_before(text)
+
+
+_TWO_BYTE = {
+    "ru": ("Сегодня утром я пошёл на рынок за овощами и фруктами. Там продавали много разных товаров "
+           "по хорошим ценам. Мама дала мне список, в котором были помидоры, лук, картофель и баклажаны. "
+           "Продавец говорил со мной очень вежливо и даже предложил попробовать свежие яблоки. На обратном "
+           "пути начался сильный дождь, и я промок до нитки. Дома мы приготовили суп и долго "
+           "разговаривали о планах на выходные."),
+    "mk": ("Утрово отидов на пазар да купам зеленчук и овошје. Таму се продаваа многу различни производи "
+           "по добри цени. Мајка ми ми даде список во кој имаше домати, кромид, компири и модри "
+           "патлиџани. Продавачот зборуваше многу љубезно и ми понуди да пробам свежи јаболка. На враќање "
+           "почна силен дожд и целиот се изматив. Дома зготвивме супа и долго разговаравме за плановите "
+           "за викендот."),
+    "el": ("Σήμερα το πρωί πήγα στη λαϊκή αγορά για λαχανικά και φρούτα. Εκεί πουλούσαν πολλά διαφορετικά "
+           "προϊόντα σε καλές τιμές. Η μητέρα μου μου έδωσε μια λίστα με ντομάτες, κρεμμύδια, πατάτες και "
+           "μελιτζάνες. Ο πωλητής μιλούσε πολύ ευγενικά και μου πρότεινε να δοκιμάσω φρέσκα μήλα. Στον "
+           "δρόμο της επιστροφής άρχισε δυνατή βροχή και βράχηκα ολόκληρος. Στο σπίτι μαγειρέψαμε σούπα "
+           "και συζητήσαμε πολλή ώρα για τα σχέδια του Σαββατοκύριακου."),
+    "ar": ("ذهبت صباح اليوم إلى السوق لشراء الخضروات والفواكه. كانت هناك بضائع كثيرة ومتنوعة بأسعار جيدة. "
+           "أعطتني أمي قائمة فيها طماطم وبصل وبطاطس وباذنجان. تحدث البائع معي بلطف شديد واقترح أن أتذوق "
+           "التفاح الطازج. وفي طريق العودة بدأ مطر غزير فابتللت تماما. وفي البيت طبخنا الحساء وتحدثنا "
+           "طويلا عن خطط عطلة نهاية الأسبوع."),
+}
+
+
+@pytest.mark.parametrize("lang", sorted(_TWO_BYTE))
+def test_two_byte_scripts_said_twice_measure_as_english_said_twice(lang):
+    text = _TWO_BYTE[lang]
+    twice = f"{text} {text}"
+    # in UTF-8 bytes the paragraph said twice is at the loop cut (LOOP_STOP_RATIO, 4.0)
+    assert _compression_ratio_before(twice) > 3.5
+    assert M.compression_ratio(text) < 1.7 < _compression_ratio_before(text)
+    assert M.WHISPER_MAX_COMPRESSION < M.compression_ratio(twice) < 3.1
+    word = max(text.split(), key=len)
+    assert M.compression_ratio(f"{word} " * 60) > 10  # a loop is still a loop
+    assert M.transcript_problem(text) is None
+    assert "repeats itself" in M.transcript_problem(f"{word} " * 60)
 
 
 @pytest.mark.parametrize("text", [_TAMIL, _GEORGIAN])
@@ -2958,6 +3740,21 @@ def test_words_split_at_spaces_and_punctuation():
     assert "," in string.punctuation
 
 
+def test_a_transducer_s_pieces_become_the_text_s_words():
+    W = M.WhisperWord
+    pieces = [W(" 近", 5.5, 5.6, 0.5), W("い", 5.6, 5.8, 0.7), W("薄", 6.0, 6.2, 0.9), W("いた", 6.2, 6.6, 0.8), W("め、", 6.6, 6.8, 1.0),
+              W("ABC", 7.0, 7.3, None), W("です。", 7.3, 7.5, 0.4)]
+    got = M.words_by_units(pieces, ["近い", "薄い", "ため", "ABC", "です"])
+    assert [w.text for w in got] == [" 近い", "薄い", "ため、", "ABC", "です。"]
+    assert [(round(w.start, 3), round(w.end, 3)) for w in got] == [(5.5, 5.8), (6.0, 6.4), (6.4, 6.8), (7.0, 7.3), (7.3, 7.5)]
+    assert [w.probability and round(w.probability, 2) for w in got] == [0.6, 0.85, 0.9, None, 0.4]
+    assert "".join(w.text for w in got) == "".join(w.text for w in pieces)
+    # a unit that is not in the text is left out, one without a letter goes with the word before it
+    got = M.words_by_units([W("は", 0.0, 0.2, 1.0), W("い", 0.2, 0.4, 1.0), W("・", 0.4, 0.5, 1.0)], ["いいえ", "はい", "・"])
+    assert [(w.text, w.start, w.end) for w in got] == [("はい・", 0.0, 0.4)]
+    assert M.words_by_units(pieces, []) == pieces and M.words_by_units([], ["x"]) == []
+
+
 def test_unspaced_languages_split_at_whole_characters():
     pieces = {1: "你".encode()[:2], 2: "你".encode()[2:], 3: "好".encode(), 4: "。".encode()}
 
@@ -3116,6 +3913,8 @@ def test_minority_runs_are_the_short_pieces_in_a_language_with_little_speech():
     # a long piece stays (a switch of its own), and so does a language with a real share
     long = [_timed_seg(0.0, 100.0, 150, "en"), _timed_seg(100.0, 111.0, 20, "nl")]
     assert stt_mod.minority_runs(long) is None
+    assert stt_mod.minority_runs(long, max_sec=30.0) == ("en", [[1]])  # stt.minority_max_sec
+    assert Config().stt.minority_max_sec == stt_mod._MINORITY_MAX_SEC == 10.0
     switch = [_timed_seg(0.0, 80.0, 120, "en"), _timed_seg(80.0, 89.0, 15, "nl"),
               _timed_seg(89.0, 100.0, 15, "nl")]
     assert stt_mod.minority_runs(switch) is None
@@ -3148,16 +3947,182 @@ def test_dutch_pieces_of_an_english_file_are_decoded_again_in_english(fake_whisp
     # warned only while the untimed piece is still in the transcript
     assert ("STT_NO_WORD_TIMINGS" in _codes(ctx)) is not redecoded
     langs = [s.language for s in out]
+    # detection on the run's own clip, on the one to decode only when that gives too little
+    detected = [pytest.approx(d) for d in ((2.5, 0.3) if redecoded else (2.5, 3.0, 0.3, 2.0))]
+    assert [d for m in fake_whisper.instances for d in m.detected] == detected
     if not redecoded:
         assert out is segs and "STT_MINORITY_REDECODED" not in _codes(ctx)
         return
     assert "nl" not in langs and "zh" not in langs
     first = next(s for s in out if s.start_sec >= 50.0)
     assert first.text == "First I will introduce myself." and first.language == "en"
-    assert 50.5 <= first.words[0].start_sec and first.words[-1].end_sec <= 53.0
+    # the clip is the run and the speech that goes on from it, to the next segment
+    assert 49.8 <= first.words[0].start_sec and first.words[-1].end_sec <= 53.5
     assert _codes(ctx).count("STT_MINORITY_REDECODED") == 2
     assert [c[1] for c in _all_calls(fake_whisper)] == ["en", "en"]
+    # the clips of the two runs: 50.5-53.0 and 91.0-91.3 reach to the segments after them
+    assert [c[0] for c in _all_calls(fake_whisper)] == [pytest.approx(2.5), pytest.approx(1.0)]
     assert state.used[stt_mod.Route("whisper", ctx.config.stt.model)] == {"en": pytest.approx(2.8)}
+
+
+def test_the_main_language_s_own_model_decodes_its_minority_runs(fake_whisper, monkeypatch):
+    """Belarusian: what Whisper writes of it has half of its words wrong (2026-11-25)."""
+    fake_whisper.probs = [("ru", 0.6), ("be", 0.35)]
+    own = stt_mod.Route("parakeet", "nvidia/stt_be_fastconformer_hybrid_large_pc", frozenset({"be"}))
+    assert stt_mod._one_language(own)
+    said, order = {50.5: ("Гэта добра.", 2.0), 91.0: ("", 0.2)}, []
+
+    class Own:
+        def transcribe(self, clip, sr, *, language, keywords, max_new_tokens):
+            text, end = said[50.5] if len(clip) / sr > 2.0 else said[91.0]
+            return M.LlmTranscript(text, None, -0.1, None, words=[
+                M.WhisperWord(" " + w, 0.2 + i, min(end, 1.0 + i), 0.9) for i, w in enumerate(text.split())])
+
+    load, release = Stt._load, Stt._release
+    monkeypatch.setattr(Stt, "_load", lambda self, ctx, route: order.append(route.kind) or (
+        Own() if route == own else load(self, ctx, route)))
+    monkeypatch.setattr(Stt, "_release", lambda self, route: order.append("-" + route.kind) or release(self, route))
+    ctx = _ctx([(0.0, 130.0)], duration=130.0)
+    ctx.config.stt.min_forced_language_prob = 0.1
+    segs = [_timed_seg(0.0, 50.0, 80, "be"), _timed_seg(50.5, 53.0, 3, "ru"), _timed_seg(53.0, 90.0, 60, "be"),
+            _timed_seg(91.0, 91.3, 1, "uk"), _timed_seg(92.0, 130.0, 60, "be")]
+    stage, state = Stt(), stt_mod._Pass()
+    state.used = {own: {"be": 120.0}}
+    out = stage._redecode_minority(ctx, ctx.config.stt, ctx.audio, segs, state)
+    assert order == ["whisper", "-whisper", "parakeet", "-parakeet"] and _all_calls(fake_whisper) == []
+    assert [s.language for s in out] == ["be", "be", "be", "uk", "be"]  # nothing said: the run stays
+    assert (out[1].text, out[1].model) == ("Гэта добра.", own.label)
+    assert [round(w.start_sec, 1) for w in out[1].words] == [50.7, 51.7]
+    assert _codes(ctx).count("STT_MINORITY_REDECODED") == 1 and state.used[own]["be"] == pytest.approx(122.5)
+    # heard clearly as another: neither is loaded for nothing
+    fake_whisper.probs = [("ru", 0.97), ("be", 0.01)]
+    order.clear()
+    assert stage._redecode_minority(ctx, ctx.config.stt, ctx.audio, segs, state) is segs
+    assert "parakeet" not in order
+
+
+def test_a_whisper_of_the_main_language_decodes_its_minority_runs(fake_whisper, monkeypatch):
+    """Turkish: Bitig, with the beams of its tier."""
+    fake_whisper.probs = [("az", 0.6), ("tr", 0.35)]
+    own = stt_mod.Route("whisper", "turkish-sa-asr/bitig-large-v1.0", frozenset({"tr"}), beam=1)
+    order = []
+
+    class Own:
+        def transcribe(self, clip, sr, *, language, beam_size, **kw):
+            order.append((language, beam_size))
+            words = [M.WhisperWord(" İyi", 0.2, 0.8, 0.9), M.WhisperWord(" günler.", 0.9, 1.6, 0.9)]
+            return M.WhisperTranscript("İyi günler.", "tr", None, -0.1, 0.0, words=words)
+
+    load, release = Stt._load, Stt._release
+    monkeypatch.setattr(Stt, "_load", lambda self, ctx, route: order.append(route.model) or (
+        Own() if route == own else load(self, ctx, route)))
+    monkeypatch.setattr(Stt, "_release", lambda self, route: release(self, route))
+    ctx = _ctx([(0.0, 130.0)], duration=130.0)
+    ctx.config.stt.min_forced_language_prob = 0.1
+    segs = [_timed_seg(0.0, 50.0, 80, "tr"), _timed_seg(50.5, 53.0, 3, "az"), _timed_seg(53.0, 130.0, 120, "tr")]
+    stage, state = Stt(), stt_mod._Pass()
+    state.used = {own: {"tr": 127.0}}
+    out = stage._redecode_minority(ctx, ctx.config.stt, ctx.audio, segs, state)
+    assert order == [ctx.config.stt.model, own.model, ("tr", 1)] and _all_calls(fake_whisper) == []
+    assert [(s.language, s.model) for s in out][1:2] == [("tr", own.label)]
+    assert out[1].text == "İyi günler." and _codes(ctx).count("STT_MINORITY_REDECODED") == 1
+    # Whisper's own tiers are no model of the language's own
+    state.used = {stt_mod.Route("whisper", ctx.config.stt.model, frozenset({"tr"})): {"tr": 127.0}}
+    out = stage._redecode_minority(ctx, ctx.config.stt, ctx.audio, segs, state)
+    assert _all_calls(fake_whisper) and out[1].model == ctx.config.stt.model
+
+
+def test_a_minority_run_too_short_for_detection_is_asked_about_with_the_silence(
+        fake_whisper, monkeypatch):
+    """VoxPopuli German's 1.7 s Czech run (2026-11-23): German on the clip decoded."""
+    def detect_language(self, clip, sr):
+        en = 0.35 if len(clip) / sr > 2.7 else 0.02
+        return "nl", 1.0 - en, [("nl", 1.0 - en), ("en", en)]
+    monkeypatch.setattr(fake_whisper, "detect_language", detect_language)
+    fake_whisper.texts = {"en": " First I will introduce myself."}
+    ctx = _ctx([(0.0, 130.0)], duration=130.0)
+    ctx.config.stt.min_forced_language_prob = 0.1
+    segs = _meeting_with_dutch_pieces()
+    out = Stt()._redecode_minority(ctx, ctx.config.stt, ctx.audio, segs, stt_mod._Pass())
+    # the Dutch run: 2.5 s, 3.0 with the silence; the Chinese one (2.0 s with it) stays
+    assert [s.language for s in out] == ["en", "en", "en", "zh", "en"]
+    assert _codes(ctx).count("STT_MINORITY_REDECODED") == 1
+
+
+def test_a_minority_run_s_clip_takes_in_the_speech_that_goes_on_from_it():
+    def on(regions, a, b, lo=0.0, hi=100.0):
+        return stt_mod._speech_on([SpeechRegion(s, e) for s, e in regions], a, b, lo, hi)
+    # the region of its last word ends 0.8 s after it, and one starts 0.2 s after that
+    assert on([(2.0, 4.8), (5.0, 5.5), (6.5, 8.0)], 3.0, 4.0) == (2.0, 5.5)
+    assert on([(2.0, 4.8), (5.0, 5.5)], 3.0, 4.0, hi=4.6) == (2.0, 4.6)  # the reach
+    assert on([(2.9, 4.0), (4.3, 9.0)], 3.0, 4.0) == (2.9, 4.0)  # a pause of 0.3 s
+    assert on([(5.0, 9.0)], 3.0, 4.0) == on([], 3.0, 4.0) == (3.0, 4.0)
+    # not the speech before it: another region, or one the segment before it ends in
+    # (FLEURS ms, 2026-11-24: "adalah sikap" + "Sikap pasifism.")
+    assert on([(1.0, 2.8), (2.9, 4.0)], 3.0, 4.0) == (2.9, 4.0)
+    assert on([(1.0, 4.0)], 3.0, 4.0, lo=2.5) == (3.0, 4.0)
+
+
+def test_a_minority_run_s_clip_is_not_the_silence_after_it(fake_whisper):
+    """Whisper wrote "It doesn't look good at all." in one (AMI ES2004a, 2026-11-24)."""
+    fake_whisper.probs = [("nl", 0.6), ("en", 0.35)]
+    ctx = _ctx([(0.0, 52.9), (53.05, 90.2), (90.9, 91.6), (91.95, 130.0)], duration=130.0)
+    ctx.config.stt.min_forced_language_prob = 0.1
+    Stt()._redecode_minority(ctx, ctx.config.stt, ctx.audio, _meeting_with_dutch_pieces(),
+                             stt_mod._Pass())
+    # 50.5-53.0 in speech; 91.0-91.3 with its region's 90.9-91.6, the next starting 0.35 s on
+    assert [c[0] for c in _all_calls(fake_whisper)] == [pytest.approx(2.5), pytest.approx(0.7)]
+
+
+def test_a_minority_run_s_reach():
+    def seg(a, b, lang="en"):
+        return _timed_seg(a, b, 5, lang)
+    win = stt_mod._minority_window
+    segs = [seg(0.0, 8.0), seg(10.0, 11.0, "nl"), seg(12.0, 20.0)]
+    # up to 1.5 s, not into the segments beside it
+    assert win(segs, [1], {1}, 20.0) == (pytest.approx(8.5), pytest.approx(12.0))
+    segs = [seg(0.0, 8.0), seg(9.0, 10.0, "nl"), seg(10.5, 20.0)]
+    assert win(segs, [1], {1}, 20.0) == (8.0, 10.5)
+    # a segment that overlaps an end of it stops the clip there
+    segs = [seg(0.0, 9.5), seg(9.0, 10.0, "nl"), seg(9.8, 20.0)]
+    assert win(segs, [1], {1}, 20.0) == (9.0, 10.0)
+    # half-way to a run beside it, the end of the audio, and the start
+    segs = [seg(0.0, 2.0, "nl"), seg(5.0, 6.0, "nl"), seg(9.0, 10.0)]
+    assert win(segs, [0], {0, 1}, 20.0) == (0.0, 3.5)
+    assert win(segs, [1], {0, 1}, 10.2) == (3.5, 7.5)
+    assert win([seg(0.5, 1.0, "nl")], [0], {0}, 2.0) == (0.0, 2.0)
+
+
+@pytest.mark.parametrize(("run_lang", "probs", "siblings", "redecoded"), [
+    # FLEURS ta (arm new63): language ID said Tamil, Whisper heard Kannada and wrote it
+    ("kn", [("kn", 0.70), ("ta", 0.025)], True, True),
+    ("kn", [("kn", 0.70), ("ta", 0.025)], False, False),  # stt.minority_indic_siblings off
+    ("si", [("si", 0.89), ("ta", 0.001)], True, True),
+    # English in a Tamil file that Whisper hears clearly is a switch, Indic or not
+    ("en", [("en", 0.95), ("ta", 0.01)], True, False),
+])
+def test_indic_runs_whisper_takes_for_the_file_s_indic_language_are_decoded_in_it(
+        fake_whisper, run_lang, probs, siblings, redecoded):
+    fake_whisper.probs = probs
+    fake_whisper.texts = {"ta": " அது ஒரு நல்ல நாள்."}
+    ctx = _ctx([(0.0, 130.0)], duration=130.0)
+    ctx.config.stt.min_forced_language_prob = 0.1  # the default (_ctx turns it off)
+    ctx.config.stt.minority_indic_siblings = siblings
+    segs = [_timed_seg(0.0, 50.0, 80, "ta"), _timed_seg(50.5, 53.0, 4, run_lang),
+            _timed_seg(53.5, 130.0, 120, "ta")]
+    stage, state = Stt(), stt_mod._Pass()
+    out = stage._redecode_minority(ctx, ctx.config.stt, ctx.audio, segs, state)
+    if not redecoded:
+        assert out is segs and "STT_MINORITY_REDECODED" not in _codes(ctx)
+        return
+    assert [s.language for s in out] == ["ta", "ta", "ta"]
+    assert out[1].text == "அது ஒரு நல்ல நாள்."
+    assert [c[1] for c in _all_calls(fake_whisper)] == ["ta"]
+    msg = next(w.message for w in ctx.warnings if w.code == "STT_MINORITY_REDECODED")
+    assert "takes Indic languages for one another" in msg
+    assert Config().stt.minority_indic_siblings is True
+    assert {"ta", "kn", "te", "ml", "hi", "bn", "si"} <= stt_mod._INDIC_SIBLINGS
+    assert not {"en", "ur", "ar", "th"} & stt_mod._INDIC_SIBLINGS
 
 
 @pytest.mark.parametrize(("text", "label", "expected"), [
@@ -3171,11 +4136,34 @@ def test_dutch_pieces_of_an_english_file_are_decoded_again_in_english(fake_whisp
     ("É o momento de dizer aos sírios que se querem a nossa ajuda.", "pt", None),
     ("Isso foi muito bom para os amigos, e com eles também.", "es", "pt"),
     ("In der Tat ist das Programm sehr gut.", "en", "de"),
+    # words a language shares with one of the six
+    ("Der er mange, der siger, at det er for dyrt.", "da", None),
+    ("For at have noget under huden.", "da", None),
+    ("Den er eid og finansiert av de fire regionale helseforetaken.", "nb", None),
+    ("Det er den beste måten.", "no", None),
+    ("Dat is wat we over had.", "nl", None),
+    ("Ja ja, se on ihan totta.", "fi", None),
+    ("Todos os que foi para o mar.", "gl", None),
+    ("Be to, jei žinote romanų kalbą, išmoksite ir is it.", "lt", None),
+    # and English, German or Portuguese under their labels
+    ("And could you please tell them that we are here?", "da", "en"),
+    ("And could you please tell them that we are here?", "nl", "en"),
+    ("Wir haben das nicht gewusst, und es tut uns leid.", "da", "de"),
+    ("We have to deliver.", "fi", "en"),
+    ("Eu tenho uma casa muito bonita, e você não tem.", "no", "pt"),
 ])
 def test_text_language_reads_the_function_words(text, label, expected):
-    own = stt_mod.distinctive_function_words(stt_mod.Lexicons(Config().data_dir))
-    assert "the" in own["en"] and "in" not in own["en"]  # "in" is German and Italian too
-    assert stt_mod.text_language(text, label, own) == expected
+    known = stt_mod.FunctionWords.of(stt_mod.Lexicons(Config().data_dir))
+    assert "the" in known.own["en"] and "in" not in known.own["en"]  # "in" is German and Italian too
+    assert stt_mod.text_language(text, label, known) == expected
+
+
+def test_the_words_usual_in_other_languages_are_none_of_the_six():
+    known = stt_mod.FunctionWords.of(stt_mod.Lexicons(Config().data_dir))
+    assert not set(known.usual) & set(stt_mod._TEXT_CHECK_LANGUAGES) and len(known.usual) > 40
+    assert {"der", "er", "under"} <= known.usual["da"] and "the" not in known.usual["id"]
+    for lang, words in known.usual.items():  # words of the six's names and titles are not in them
+        assert len(words) >= 10 and not words & {"the", "and", "they", "pour", "avec", "nicht", "della"}, lang
 
 
 # ------------------------------------------------------------ Whisper's subtitle credits
@@ -3215,6 +4203,17 @@ def test_a_subtitle_credit_inside_latin_text_leaves_one_space():
     (" 오늘은 여기까지입니다. 시청해 주셔서 감사합니다.", "오늘은 여기까지입니다."),
     (" MBC 뉴스 김성현입니다. 그는 또한 참여했는데", "그는 또한 참여했는데"),
     (" 이 시각 세계였습니다. 미군과 자유 프랑스 군은", "미군과 자유 프랑스 군은"),
+    # Vietnamese, as base Whisper wrote them on FLEURS vi (15 of 400 utterances, 2026-11-23)
+    ((" với sự hiện diện của làng. Hãy subscribe cho kênh Ghiền Mì Gõ Để không bỏ lỡ những"
+      " video hấp dẫn Ét chia lách."), "với sự hiện diện của làng. Ét chia lách."),
+    ((" quốc lộ. Cảm ơn các bạn đã theo dõi và ủng hộ cho kênh lalaschool Để không bỏ lỡ"
+      " những video hấp dẫn đang tiến hành"), "quốc lộ. đang tiến hành"),
+    (" màn hình máy tính. Cảm ơn các bạn đã theo dõi và hẹn gặp lại. Ngày nay,",
+     "màn hình máy tính. Ngày nay,"),
+    (" trong lòng đất. Hẹn gặp lại các bạn trong những video tiếp theo. thuật toán",
+     "trong lòng đất. thuật toán"),
+    (" quang phổ hồng ngoại. Hãy đăng ký kênh để ủng hộ kênh của mình nhé!",
+     "quang phổ hồng ngoại."),
 ])
 def test_text_without_word_times_loses_its_credits(text, left):
     out = M.strip_whisper_fillers(M.WhisperTranscript(text, "en", None, -0.2, 0.01, []))
@@ -3224,6 +4223,8 @@ def test_text_without_word_times_loses_its_credits(text, left):
 @pytest.mark.parametrize("text", [
     " Thank you for coming.", " Vielen Dank.", " Thank you.", "ありがとうございました。",
     " We were watching the vote.", " Grazie, presidente.",
+    " Cảm ơn các bạn đã lắng nghe.", " Hẹn gặp lại các bạn vào tuần sau.",
+    " Chúng tôi sẽ đăng ký kênh phân phối mới.", " Đừng bỏ lỡ hạn chót nhé.",
 ])
 def test_speech_like_a_credit_but_said_in_meetings_stays(text):
     tr = M.WhisperTranscript(text, "en", None, -0.2, 0.01, [])

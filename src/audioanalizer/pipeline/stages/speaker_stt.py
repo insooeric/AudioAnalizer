@@ -1,47 +1,63 @@
-"""Speaker-attributed transcription of multi-speaker speech with DiCoW (``stt.target_speaker``).
+"""Speaker-attributed transcription of multi-speaker speech (``stt.target_speaker``).
 
 The first pass (stage ``stt``) transcribes the mix; stage ``align`` then gives each word the
 speaker diarized under it. In overlapped speech the mix carries one voice's words at most,
-and a word near a diarization boundary goes to whoever the boundary says. DiCoW
-(BUT-FIT/DiCoW_v3_3, CC-BY-4.0 weights; Polok et al., "DiCoW: Diarization-Conditioned
-Whisper for Target Speaker Automatic Speech Recognition") is Whisper large-v3-turbo whose
-encoder is told, frame by frame, who speaks: for one target speaker it writes that speaker's
-words only, those under another voice included. On four AMI meetings its speaker-attributed
-WER (cpWER) was 20.7 % against the first pass's 33.8 % with the same diarization.
+and a word near a diarization boundary goes to whoever the boundary says. The models here are
+told who speaks when, and write each speaker's words only, those under another voice included:
 
-What the stage does, when ``stt.target_speaker.backend`` is dicow, diarization found at least
-``min_speakers`` speakers who take turns at least ``min_changes_per_min`` times a minute
-(conversation: on synthetic sessions of VoxPopuli speeches, 3-7 changes a minute, DiCoW's
-words were worse than the first pass's) and the first pass wrote at least
-``min_language_share`` of its words in ``languages`` (English: DiCoW was trained on English
+- ``pandemonium`` (the default): BUT-FIT/Pandemonium, Parakeet's encoder with a CTC head over the
+  whole recording at once, a row per speaker, the rows attending to each other (module
+  ``pandemonium``). With a first pass by parakeet-ultra, WER and speaker-attributed WER (cpWER)
+  on five AMI meetings 19.85 and 20.15 %, on four ICSI meetings (held out) 14.97 and 15.76 %.
+- ``dicow``: BUT-FIT/DiCoW_v3_3 (CC-BY-4.0 weights; Polok et al., "DiCoW: Diarization-Conditioned
+  Whisper for Target Speaker Automatic Speech Recognition"), Whisper large-v3-turbo whose encoder
+  is told, frame by frame, who speaks, over windows of one speaker's speech. The same meetings:
+  AMI 25.21 and 21.14 %, ICSI 18.46 and 17.78 %; the first pass alone, each word to the speaker
+  diarized under it: 23.16 and 31.92 %, 16.41 and 22.06 %.
+
+What the stage does, when ``stt.target_speaker.backend`` is not none, diarization found at least
+``min_speakers`` speakers who take turns at least ``min_changes_per_min`` times a minute or
+talk over each other in at least ``min_overlap`` of their speech (conversation: on synthetic
+sessions of VoxPopuli speeches, 3-7 changes a minute and no overlap, both models' words were
+worse than the first pass's) and the first pass wrote at least
+``min_language_share`` of its words in ``languages`` (English: both were trained on English
 only):
 
 1. Per speaker, its diarized speech in windows of at most 30 s (``speaker_windows``): its
    segments closer than ``merge_gap_sec`` share a window, ``pad_sec`` kept around.
-2. Per window, the STNO mask at the encoder's 50 frames/s (``stno_mask``): silence, the
-   target alone, others without the target, the target in overlap. Frames past the clip
-   (Whisper pads to 30 s) are silence.
-3. The window decoded by the project's Whisper wrapper (``stt_models.Whisper``) with this
-   encoder: before the positional embedding and before each of the 32 encoder layers, every
-   frame is mapped by the diagonal affine map of its STNO class, mixed by the mask's
-   weights (DiCoW's FDDT; ``Dicow._encode``). The decoder is plain Whisper, run with
-   timestamp tokens as DiCoW was trained (``Whisper.timestamped``; without them it ran
-   words together where a segment ends); words are timed by DTW over its alignment heads
-   and kept inside the speaker's diarized speech.
-4. DiCoW writes lower-case text without punctuation (its training targets), numbers in
-   words and acronyms letter by letter. Its spelled numbers become digits unless
-   ``stt.spelled_numbers`` is off (``stt_models.whisper_digits``); a run of single letters
-   that makes a first-pass word near it becomes that word ("g c c" -> "GCC",
-   ``join_letters``); each word then takes the cased, punctuated text of the first-pass word
-   with the same letters closest in time, within ``format_max_shift_sec``
-   (``borrow_format``); others stay lower case ("i" -> "I").
-   The words are split into segments at sentence ends and pauses, as the first pass's are.
-5. The result replaces the first-pass segments in ``languages``. First-pass segments in other
-   languages stay, and DiCoW words inside them are dropped; a first-pass segment no
+2. Pandemonium: the recording in one pass, each word to its speaker's window around it
+   (``_whole_recording``). DiCoW: per window, the STNO mask at the encoder's 50 frames/s
+   (``stno_mask``): silence, the target alone, others without the target, the target in overlap
+   (frames past the clip, which Whisper pads to 30 s, are silence); and the window decoded by the
+   project's Whisper wrapper (``stt_models.Whisper``) with DiCoW's encoder: before the positional
+   embedding and before each of the 32 encoder layers, every frame is mapped by the diagonal
+   affine map of its STNO class, mixed by the mask's weights (DiCoW's FDDT; ``Dicow._encode``).
+   The decoder is plain Whisper, run with timestamp tokens as DiCoW was trained
+   (``Whisper.timestamped``; without them it ran words together where a segment ends); words are
+   timed by DTW over its alignment heads and kept inside the speaker's diarized speech.
+3. Both write what Whisper's English normalizer leaves of a transcript (their training texts):
+   lower case, no marks, numbers in words, acronyms letter by letter, contractions written out,
+   no "um". The first pass, which heard the same speech, lends what is missing:
+   spelled numbers become digits unless ``stt.spelled_numbers`` is off
+   (``stt_models.whisper_digits``); a run of single letters that makes a first-pass word near it
+   becomes that word ("g c c" -> "GCC", ``join_letters``); so do the words a first-pass
+   contraction stands for ("we will" -> "we'll", ``join_contractions``); the first pass's fillers
+   are added where one speaker is diarized and nobody's word is (``add_fillers``). Each word then
+   takes the cased, punctuated text of the first-pass word with the same letters that overlaps
+   it, else closest in time, within ``format_max_shift_sec``, else the one after the first-pass
+   word the word before took (``borrow_format``), without a capital the first pass gave it only
+   for its place (a sentence's or a Whisper segment's start) when no sentence ends before it
+   here; others stay lower case; "i" is "I" either way. A word after one whose first-pass word
+   ended a sentence starts with a capital. A word still without a mark ends its sentence where
+   its speaker then goes silent for long, or for less while another speaker's words start
+   (``end_sentences``). The words are split into segments at sentence ends and pauses, as the
+   first pass's are.
+4. The result replaces the first-pass segments in ``languages``. First-pass segments in other
+   languages stay, and the model's words inside them are dropped; a first-pass segment no
    diarized speech touches stays too. The segments carry their speaker, which ``align``
    keeps.
 
-The checkpoint is loaded as a plain ``WhisperForConditionalGeneration`` (its own code is not
+DiCoW's checkpoint is loaded as a plain ``WhisperForConditionalGeneration`` (its own code is not
 run: it needs transformers 4.55); the FDDT weights, which Whisper does not have, are read
 from its safetensors file. The STNO mask and the FDDT formula follow BUTSpeechFIT/DiCoW
 (Apache-2.0). Its CTC head is not used (the checkpoint's generation config sets ctc_weight
@@ -53,13 +69,16 @@ from __future__ import annotations
 import bisect
 import gc
 import itertools
+import math
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
+from audioanalizer.config import TargetSpeakerConfig
 from audioanalizer.pipeline.base import (
     Context,
     DiarIndex,
@@ -68,6 +87,7 @@ from audioanalizer.pipeline.base import (
     SttWord,
     union_spans,
 )
+from audioanalizer.pipeline.stages import pandemonium
 from audioanalizer.pipeline.stages import stt_models as M
 from audioanalizer.pipeline.stages.language_id import canonical_lang
 from audioanalizer.pipeline.stages.stt import (
@@ -81,13 +101,43 @@ from audioanalizer.pipeline.stages.stt import (
     split_timed_segment,
 )
 from audioanalizer.schema import output as S
+from audioanalizer.text.tokenize import sentence_ends
 
 FPS = 50  # Whisper encoder frames per second
 _N_FRAMES = 1500  # one 30 s window
 # FDDT classes in the order of the STNO mask's rows
 _STNO = ("silence", "target", "non_target", "overlap")
 _KEY = re.compile(r"[^\w']+")
-_I_FORMS = {"i": "I", "i'm": "I'm", "i've": "I've", "i'll": "I'll", "i'd": "I'd"}
+# the pronoun "I" in lower case, alone or in "i'm", "i've", "i'll", "i'd", punctuation after it
+# allowed ("i.", "i'm,"; not "i.e."): DiCoW writes it so, and so does the first pass at times
+# (EN2002a and EN2002b, arm new63: 97 of its 394 "I" forms; 77 DiCoW words took one)
+_LOWER_I = re.compile(r"^i(?=(?:['’](?:m|ve|ll|d))?[^\w']*$)")
+# a word that ends a sentence, closing quotes and brackets ignored ("work.", "you can...")
+_SENTENCE_END = re.compile(r"[.!?…][\"'”’)\]]*$")
+# a word with a mark after it, or broken off ("wor-"): end_sentences leaves it
+_MARKED = re.compile(r"[-.,;:!?…–—][\"'”’)\]]*$")
+# borrow_format: how far, in format_max_shift_sec, the first-pass word after the one the
+# word before took may start from a word that found no first-pass word of its own
+_NEXT_SHIFT_FACTOR = 2.0
+# _first_index: a word the first pass capitalizes inside a sentence is still a common word
+# when it writes it in lower case more than this many times as often
+_COMMON_LOWER = 2
+# What the models write for a word (word_key) the first pass writes whole: their training texts
+# went through Whisper's English normalizer, which writes contractions out ("we'll" -> "we will",
+# "Ed's" -> "ed is") and leaves fillers out. Five AMI meetings (2026-11-24): the reference holds
+# 1,099 words with an apostrophe, DiCoW wrote 1 and Pandemonium none; 702 fillers, none.
+_WRITTEN_OUT = {
+    "won't": ("will", "not"), "can't": ("can", "not"), "cannot": ("can", "not"),
+    "let's": ("let", "us"), "gonna": ("going", "to"), "wanna": ("want", "to"),
+    "gotta": ("got", "to"), "okay": ("ok",),
+}
+_TAILS = {"n't": "not", "'re": "are", "'s": "is", "'d": "would", "'ll": "will", "'ve": "have",
+          "'m": "am"}
+_JOIN_GAP_SEC = 0.6  # join_contractions: at most this much silence between the words joined
+# The fillers Whisper's English normalizer leaves out, as word keys
+_FILLERS = frozenset({"um", "umm", "uh", "uhm", "hm", "hmm", "mm", "mmm", "mhm", "mmhmm", "uhhuh"})
+# The model each backend runs when stt.target_speaker.model names none
+MODELS = {"pandemonium": pandemonium.REPO, "dicow": "BUT-FIT/DiCoW_v3_3"}
 
 
 # ------------------------------------------------------------------- masks and windows
@@ -106,6 +156,36 @@ def speaker_changes_per_min(diar: list[DiarSegment], gap: float = 0.5) -> float:
     changes = sum(a[2] != b[2] for a, b in itertools.pairwise(turns))
     speech = sum(e - s for s, e in union_spans([(d.start_sec, d.end_sec) for d in diar]))
     return 60.0 * changes / speech if speech > 0 else 0.0
+
+
+def overlap_share(diar: list[DiarSegment]) -> float:
+    """The share of the diarized speech (the time anyone is diarized in) in which two speakers or
+    more are (``stt.target_speaker.min_overlap``)."""
+    spans: dict[str, list[tuple[float, float]]] = {}
+    for d in diar:
+        spans.setdefault(d.speaker_id, []).append((d.start_sec, d.end_sec))
+    edges = sorted((t, step) for one in spans.values() for s, e in union_spans(one)
+                   for t, step in ((s, 1), (e, -1)))
+    speech = over = last = 0.0
+    n = 0
+    for t, step in edges:
+        speech += (t - last) * (n > 0)
+        over += (t - last) * (n > 1)
+        n, last = n + step, t
+    return over / speech if speech > 0 else 0.0
+
+
+def not_conversation(cfg: TargetSpeakerConfig, diar: list[DiarSegment]) -> str | None:
+    """Why `diar` is speeches rather than conversation, where the first pass is better; None when
+    it is conversation."""
+    rate = speaker_changes_per_min(diar)
+    if rate >= cfg.min_changes_per_min:
+        return None
+    share = overlap_share(diar)
+    if share >= cfg.min_overlap:
+        return None
+    return (f"{rate:.1f} speaker changes a minute (needs {cfg.min_changes_per_min:g}), "
+            f"{100 * share:.1f} % of the speech overlapped (needs {100 * cfg.min_overlap:g} %)")
 
 
 def activity(diar: list[DiarSegment], speakers: list[str], start: float, n_frames: int) -> np.ndarray:
@@ -176,41 +256,82 @@ def _window(pieces, spans, pad: float, total: float):
 def word_key(text: str) -> str:
     """Lower case, letters, digits and inner apostrophes only: what DiCoW and the first pass
     share of a word."""
-    return _KEY.sub("", text.lower()).strip("'")
+    return _KEY.sub("", text.lower().replace("’", "'")).strip("'")
 
 
-def _first_index(first: list[SttWord]) -> dict[str, tuple[list[float], list[str]]]:
-    """Per word key, the first-pass words' starts (sorted) and texts."""
-    index: dict[str, tuple[list[float], list[str]]] = {}
-    for w in sorted(first, key=lambda x: x.start_sec):
+@dataclass
+class _Index:
+    """The first-pass words in time order (those with a word key): key, start, end, text,
+    whether the capital is only its sentence's and whether a sentence ends after it there;
+    per key, the starts (sorted) and the positions of its words."""
+
+    keys: list[str]
+    starts: list[float]
+    ends: list[float]
+    texts: list[str]
+    positional: list[bool]
+    ends_sentence: list[bool]
+    by_key: dict[str, tuple[list[float], list[int]]]
+
+
+def _first_index(first: list[SttWord]) -> _Index:
+    """The first-pass words with a word key in time order, whether a sentence ends after a
+    word (`sentence_ends` of the first pass in time order), and whether a word's capital is
+    only its place's: the rest of the word is lower case, it is not "I", and the word is not
+    one the first pass capitalizes inside a sentence (names, acronyms), unless it writes that
+    word in lower case more than ``_COMMON_LOWER`` times as often: a Whisper segment starts
+    with a capital wherever it starts (EN2002b, arm new65: "color code those The results",
+    "the" 157 times in lower case, twice so; "Java" 3 times each way, "M" 11 against 2)."""
+    ordered = sorted(first, key=lambda x: x.start_sec)
+    ends = sentence_ends([w.text for w in ordered])
+    starts_sentence = [True, *ends[:-1]]
+    lower = Counter(word_key(w.text) for w in ordered if w.text[:1].islower())
+    inside = Counter(word_key(w.text) for w, ini in zip(ordered, starts_sentence, strict=True)
+                     if not ini and w.text[:1].isupper())
+    lexical = {k for k, n in inside.items() if lower[k] <= _COMMON_LOWER * n}
+    index = _Index([], [], [], [], [], [], {})
+    for w, end in zip(ordered, ends, strict=True):
         k = word_key(w.text)
         if k:
-            starts, texts = index.setdefault(k, ([], []))
+            starts, positions = index.by_key.setdefault(k, ([], []))
             starts.append(w.start_sec)
-            texts.append(w.text)
+            positions.append(len(index.keys))
+            index.keys.append(k)
+            index.starts.append(w.start_sec)
+            index.ends.append(w.end_sec)
+            index.texts.append(w.text)
+            index.positional.append(w.text[:1].isupper() and k not in lexical
+                                    and not any(ch.isupper() for ch in w.text[1:])
+                                    and not _LOWER_I.match(k))
+            index.ends_sentence.append(end)
     return index
 
 
-def _nearest(index: dict[str, tuple[list[float], list[str]]], key: str, t: float,
-             max_shift: float) -> str | None:
-    """The text of the first-pass word with this key whose start is closest to `t`, within
-    `max_shift` s; None if there is none."""
-    hit = index.get(key)
+def _nearest(index: _Index, key: str, t: float, max_shift: float,
+             end: float | None = None) -> int | None:
+    """The position (`_Index`) of the first-pass word with this key whose start is closest
+    to `t`, within `max_shift` s; None if there is none. With `end`, a word whose span
+    overlaps [t, end] comes first, however far its start: DiCoW's DTW starts a word after a
+    pause in the silence before it, the first pass's word is pulled into the speech (EN2002a,
+    arm new58: "february" 1672.53-1674.31 s against a "February." starting over 1 s later)."""
+    hit = index.by_key.get(key)
     if hit is None:
         return None
-    starts, texts = hit
-    i = bisect.bisect_left(starts, t)
+    starts, positions = hit
+    hi = t + max_shift if end is None else max(t + max_shift, end)
     best = None
-    for j in (i - 1, i):
-        if 0 <= j < len(starts):
-            d = abs(starts[j] - t)
-            if d <= max_shift and (best is None or d < best[0]):
-                best = (d, texts[j])
+    for j in range(bisect.bisect_left(starts, t - max_shift), len(starts)):
+        if starts[j] > hi:
+            break
+        p = positions[j]
+        rank = (not (end is not None and starts[j] < end and index.ends[p] > t), abs(starts[j] - t))
+        if (not rank[0] or rank[1] <= max_shift) and (best is None or rank < best[0]):
+            best = (rank, p)
     return None if best is None else best[1]
 
 
 def join_letters(words: list[SttWord], first: list[SttWord], max_shift: float,
-                 index: dict[str, tuple[list[float], list[str]]] | None = None) -> list[SttWord]:
+                 index: _Index | None = None) -> list[SttWord]:
     """DiCoW spells acronyms letter by letter ("the g c c"): a run of two or more one-letter
     words whose letters make a first-pass word starting within `max_shift` s of the run
     ("GCC") becomes one word, from the run's first letter to its last. Returns the words.
@@ -241,23 +362,177 @@ def join_letters(words: list[SttWord], first: list[SttWord], max_shift: float,
     return out
 
 
+def written_out(key: str) -> tuple[str, ...] | None:
+    """The words (keys) the models write for a word of key `key`; None: the word itself."""
+    if key in _WRITTEN_OUT:
+        return _WRITTEN_OUT[key]
+    for tail, word in _TAILS.items():
+        if key.endswith(tail) and len(key) > len(tail):
+            return key[: -len(tail)], word
+    return None
+
+
+_Forms = dict[str, tuple[list[float], list[tuple[tuple[str, ...], str]]]]
+
+
+def contracted_forms(first: list[SttWord]) -> _Forms:
+    """The first-pass words the models write out (``written_out``), by the first word they write
+    for it: the starts, sorted, and for each the words they write and its own key."""
+    forms: _Forms = {}
+    for w in sorted(first, key=lambda x: x.start_sec):
+        key = word_key(w.text)
+        parts = written_out(key)
+        if parts:
+            starts, found = forms.setdefault(parts[0], ([], []))
+            starts.append(w.start_sec)
+            found.append((parts, key))
+    return forms
+
+
+def join_contractions(words: list[SttWord], forms: _Forms, max_shift: float) -> list[SttWord]:
+    """The words of `words` in a row that are what the models write for one first-pass word
+    (`forms`: ``contracted_forms``) starting within `max_shift` s of them, the closest, as that
+    one word ("we will" beside the first pass's "we'll"; ``borrow_format`` then gives it the
+    first pass's text). Returns the words. Six AMI meetings: per-speaker word error rate with
+    contractions as they are said 33.4 -> 26.5 % for DiCoW, 32.3 -> 25.0 % for Pandemonium."""
+    if max_shift <= 0 or not forms:
+        return words
+    keys = [word_key(w.text) for w in words]
+    out: list[SttWord] = []
+    i = 0
+    while i < len(words):
+        starts, found = forms.get(keys[i], ([], []))
+        t = words[i].start_sec
+        best = None
+        for j in range(bisect.bisect_left(starts, t - max_shift),
+                       bisect.bisect_right(starts, t + max_shift)):
+            parts, whole = found[j]
+            run = words[i:i + len(parts)]
+            if tuple(keys[i:i + len(parts)]) != parts or any(
+                    b.start_sec - a.end_sec > _JOIN_GAP_SEC for a, b in itertools.pairwise(run)):
+                continue
+            rank = (abs(starts[j] - t), -len(parts))
+            if best is None or rank < best[0]:
+                best = (rank, run, whole)
+        if best is None:
+            out.append(words[i])
+            i += 1
+            continue
+        _rank, run, whole = best
+        conf = [w.confidence for w in run if w.confidence is not None]
+        out.append(SttWord(text=whole, start_sec=run[0].start_sec, end_sec=run[-1].end_sec,
+                           confidence=float(np.mean(conf)) if conf else None,
+                           speaker_id=run[0].speaker_id, raw=" " + whole))
+        i += len(run)
+    return out
+
+
+def add_fillers(speakers: dict[str, list[tuple[float, float, list[SttWord]]]],
+                first: list[SttWord], diar: list[DiarSegment]) -> int:
+    """Add the first pass's fillers ("um", "mm-hmm": the models write none) where exactly one
+    speaker is diarized and no speaker's word is, to that speaker's window around them.
+    `speakers`: each speaker's windows (start, end, words in order of time). In place; returns
+    how many."""
+    fillers = [w for w in first if word_key(w.text) in _FILLERS]
+    if not fillers:
+        return 0
+    near = DiarIndex(diar)
+    spans = union_spans([(w.start_sec, w.end_sec) for windows in speakers.values()
+                         for _a, _b, ws in windows for w in ws])
+    starts = [a for a, _b in spans]
+    n = 0
+    for f in fillers:
+        mid = 0.5 * (f.start_sec + f.end_sec)
+        here = {d.speaker_id for d in near.overlapping(mid, mid)
+                if d.start_sec <= mid <= d.end_sec}
+        if len(here) != 1:
+            continue
+        k = bisect.bisect_right(starts, f.end_sec - 0.02) - 1
+        if k >= 0 and spans[k][1] > f.start_sec + 0.02:
+            continue
+        spk = here.pop()
+        for a, b, ws in speakers.get(spk, ()):
+            if a <= mid <= b:
+                ws.append(SttWord(text=word_key(f.text), start_sec=f.start_sec, end_sec=f.end_sec,
+                                  confidence=f.confidence, speaker_id=spk,
+                                  raw=" " + word_key(f.text)))
+                ws.sort(key=lambda w: w.start_sec)
+                n += 1
+                break
+    return n
+
+
 def borrow_format(words: list[SttWord], first: list[SttWord], max_shift: float,
-                  index: dict[str, tuple[list[float], list[str]]] | None = None) -> int:
+                  index: _Index | None = None) -> int:
     """Give each of `words` (DiCoW's) the text of the `first`-pass word with the same key
-    whose start is closest to its own, within `max_shift` s; the others "I" for "i" and
-    their own text. In place, raw text included; returns how many borrowed.
-    `index`: _first_index(first), when the caller has it already."""
+    that overlaps it, else whose start is closest to its own, within `max_shift` s
+    (``_nearest``); else, when the word before it took a first-pass word, the one after that
+    in the first pass if it has this key and starts within ``_NEXT_SHIFT_FACTOR`` times
+    `max_shift` s (ES2004a, arm new63: the first pass's "that. So," at 582.79 and 584.00 s,
+    DiCoW's "that so" at 581.96 and 582.18 s); the others their own text. "i" becomes "I",
+    borrowed or not (``_LOWER_I``). A capital the first pass gave a word only for its place
+    (``_first_index``) is dropped unless the word before it ends a sentence here (TS3003a, arm
+    new59: "hennibal And just", "because You know"); a word in lower case after a word that took
+    one ending a sentence in the first pass starts with a capital (arm new63, five AMI
+    meetings: 405 such words, as "gone. good start", "trying to do. but I"; the first pass's
+    next word was another speaker's, or another form: "It's" for DiCoW's "it is"). In place,
+    raw text included; returns how many borrowed. `index`: _first_index(first), when the
+    caller has it already."""
     if index is None:
         index = _first_index(first)
     n = 0
-    for w in words:
-        best = _nearest(index, word_key(w.text), w.start_sec, max_shift) if max_shift > 0 else None
-        if best is not None:
-            w.text = best
+    prev = None  # the position the word before took
+    for i, w in enumerate(words):
+        key = word_key(w.text)
+        p = _nearest(index, key, w.start_sec, max_shift, w.end_sec) if max_shift > 0 else None
+        if (p is None and prev is not None and prev + 1 < len(index.keys)
+                and index.keys[prev + 1] == key
+                and abs(index.starts[prev + 1] - w.start_sec) <= _NEXT_SHIFT_FACTOR * max_shift):
+            p = prev + 1
+        if p is not None:
+            text = _LOWER_I.sub("I", index.texts[p])
+            if index.positional[p] and i > 0 and not _SENTENCE_END.search(words[i - 1].text):
+                text = text[0].lower() + text[1:]
+            w.text = text
             n += 1
         else:
-            w.text = _I_FORMS.get(w.text, w.text)
+            w.text = _LOWER_I.sub("I", w.text)
+        if prev is not None and index.ends_sentence[prev] and w.text[:1].islower():
+            w.text = w.text[0].upper() + w.text[1:]
         w.raw = " " + w.text
+        prev = p
+    return n
+
+
+def end_sentences(speakers: dict[str, list[SttWord]], pause: float | None,
+                  turn_pause: float | None) -> int:
+    """Put a period on each word without a mark after which its speaker says nothing for `pause`
+    s, or for `turn_pause` s while another speaker's word starts (None: never), and a capital on
+    the speaker's next word. `speakers`: each speaker's words in order of time, over the whole
+    file. In place, raw text included; returns how many. A speaker's last word ends a sentence.
+    Six AMI meetings: 54 % of the unmarked words whose speaker stays silent 5 s end a sentence in
+    the reference; of the pauses of 1.5-5 s, 44 % with another speaker's word in them, 15 %
+    without (a speaker looking for a word)."""
+    starts = {s: [w.start_sec for w in ws] for s, ws in speakers.items()}
+    n = 0
+    for spk, ws in speakers.items():
+        others = [x for s, x in starts.items() if s != spk]
+        for w, nxt in zip(ws, [*ws[1:], None], strict=True):
+            if _MARKED.search(w.text):
+                continue
+            gap = math.inf if nxt is None else nxt.start_sec - w.end_sec
+            ends = pause is not None and gap >= pause
+            if not ends and nxt is not None and turn_pause is not None and gap >= turn_pause:
+                ends = any(bisect.bisect_left(x, w.end_sec) < bisect.bisect_left(x, nxt.start_sec)
+                           for x in others)
+            if not ends:
+                continue
+            w.text += "."
+            w.raw = " " + w.text
+            n += 1
+            if nxt is not None and nxt.text[:1].islower():
+                nxt.text = nxt.text[0].upper() + nxt.text[1:]
+                nxt.raw = " " + nxt.text
     return n
 
 
@@ -398,29 +673,88 @@ def fddt_weights(path: Path, n_layers: int):
 # -------------------------------------------------------------------------- stage
 
 
+def _speakers(ctx: Context) -> list[str]:
+    return sorted({d.speaker_id for d in ctx.diar_segments})
+
+
+def converses(ctx: Context) -> bool:
+    """Whether the stage can take the file as far as is known before any transcript: it is on,
+    and diarization found enough speakers in conversation."""
+    cfg = ctx.config.stt.target_speaker
+    if cfg.backend == "none" or ctx.config.stt.backend == "none":
+        return False
+    if len(_speakers(ctx)) < cfg.min_speakers:
+        return False
+    return not_conversation(cfg, ctx.diar_segments) is None
+
+
+def first_pass_share(ctx: Context) -> tuple[list[SttSegment], float]:
+    """The first pass's segments in the stage's languages, and their share of its words."""
+    langs = {canonical_lang(x) for x in ctx.config.stt.target_speaker.languages}
+    mine = [s for s in ctx.stt_segments if canonical_lang(s.language) in langs]
+    return mine, _words(mine) / max(1, _words(ctx.stt_segments))
+
+
+def model_id(cfg: TargetSpeakerConfig) -> str:
+    """The model the stage runs: ``stt.target_speaker.model``, else its backend's."""
+    return cfg.model or MODELS[cfg.backend]
+
+
+def _pandemonium_file(ctx: Context) -> Path:
+    """Pandemonium's weights: the file ``scripts/download_models.py`` made from the published
+    checkpoint, or the local safetensors file the config names."""
+    local = ctx.config.stt.target_speaker.model
+    if local and Path(local).is_file():
+        return Path(local)
+    return pandemonium.weights_path(ctx.config.models_dir)
+
+
+def model_here(ctx: Context) -> bool:
+    """Whether the stage's model is on this computer (``weights_here``)."""
+    cfg = ctx.config.stt.target_speaker
+    if cfg.backend == "pandemonium":
+        return _pandemonium_file(ctx).is_file()
+    return weights_here(ctx, model_id(cfg))
+
+
+def takes(ctx: Context) -> bool:
+    """Whether the stage will write over the first pass now in the context."""
+    if not ctx.stt_segments or not converses(ctx):
+        return False
+    mine, share = first_pass_share(ctx)
+    return bool(mine) and share >= ctx.config.stt.target_speaker.min_language_share
+
+
+def weights_here(ctx: Context, repo: str) -> bool:
+    """Whether the model `repo` (the stage's, or its first pass's) is on this computer: its load
+    needs no download."""
+    try:
+        return _weights_file(repo, ctx.config.models_dir / "hub", True).is_file()
+    except Exception:  # noqa: BLE001 - not in the cache, no huggingface_hub, a broken cache
+        return False
+
+
 class SpeakerStt:
     name = "speaker_stt"
     requires = ("audio", "stt_segments", "diar_segments")
     provides = ("stt_segments",)
 
     def __init__(self) -> None:
-        self._models: dict[tuple[str, str], Dicow] = {}
+        self._models: dict[tuple[str, str], Dicow | pandemonium.Pandemonium] = {}
 
     def __call__(self, ctx: Context) -> None:
         cfg = ctx.config.stt.target_speaker
         if cfg.backend == "none" or ctx.config.stt.backend == "none" or not ctx.stt_segments:
             return
-        speakers = sorted({d.speaker_id for d in ctx.diar_segments})
+        speakers = _speakers(ctx)
         if len(speakers) < cfg.min_speakers:
             return
-        rate = speaker_changes_per_min(ctx.diar_segments)
-        if rate < cfg.min_changes_per_min:  # speeches, not conversation: the first pass is better
-            ctx.extras["target_speaker"] = (
-                f"skipped: {rate:.1f} speaker changes a minute (needs {cfg.min_changes_per_min:g})")
+        why = not_conversation(cfg, ctx.diar_segments)
+        if why is not None:  # speeches: the first pass is better
+            ctx.extras["target_speaker"] = f"skipped: {why}"
             return
         langs = {canonical_lang(x) for x in cfg.languages}
-        mine = [s for s in ctx.stt_segments if canonical_lang(s.language) in langs]
-        share = _words(mine) / max(1, _words(ctx.stt_segments))
+        mine, share = first_pass_share(ctx)
         if not mine or share < cfg.min_language_share:
             ctx.warn("TARGET_SPEAKER_SKIPPED",
                      f"speaker_stt: {share:.0%} of the transcript is in {sorted(langs)} "
@@ -431,7 +765,7 @@ class SpeakerStt:
             model = self._load(ctx)
         except _LOAD_ERRORS as exc:
             ctx.warn("TARGET_SPEAKER_UNAVAILABLE",
-                     f"speaker_stt: {cfg.model!r} unavailable ({type(exc).__name__}: {exc}); "
+                     f"speaker_stt: {model_id(cfg)!r} unavailable ({type(exc).__name__}: {exc}); "
                      "the first-pass transcript is kept")
             return
         try:
@@ -445,19 +779,26 @@ class SpeakerStt:
         near = DiarIndex(ctx.diar_segments)  # the segments that may overlap each one
         untouched = [s for s in mine if not _diarized(s, near.overlapping(s.start_sec, s.end_sec))]
         ctx.stt_segments = sorted(segments + others + untouched, key=lambda s: (s.start_sec, s.end_sec))
-        info = S.ModelInfo(name="dicow", model=cfg.model, dtype=M.whisper_dtype_name(ctx.device),
+        info = S.ModelInfo(name=cfg.backend, model=model_id(cfg),
+                           dtype=(M.whisper_dtype_name(ctx.device) if cfg.backend == "dicow"
+                                  else M.torch_dtype_name(ctx.device)),
                            languages=[canonical_lang(language)])
         ctx.pipeline_info.stt_models = [i for i in ctx.pipeline_info.stt_models
                                         if not set(i.languages or []) <= langs] + [info]
         ctx.pipeline_info.stt = info
         for lang in langs:
-            ctx.stt_model_used[lang] = _label(cfg.model)
+            ctx.stt_model_used[lang] = _label(cfg)
 
-    def _load(self, ctx: Context) -> Dicow:
+    def _load(self, ctx: Context) -> Dicow | pandemonium.Pandemonium:
         cfg = ctx.config.stt.target_speaker
-        key = (cfg.model, ctx.device)
+        key = (model_id(cfg), ctx.device)
+        if cfg.backend == "pandemonium":
+            if key not in self._models:
+                self._models[key] = pandemonium.Pandemonium.load(_pandemonium_file(ctx),
+                                                                 device=ctx.device)
+            return self._models[key]
         if key not in self._models:
-            self._models[key] = Dicow.load(cfg.model, device=ctx.device,
+            self._models[key] = Dicow.load(key[0], device=ctx.device,
                                            cache_dir=ctx.config.models_dir / "hub",
                                            offline=ctx.config.offline)
         model = self._models[key]
@@ -467,8 +808,8 @@ class SpeakerStt:
         model.loop_stop = cfg.loop_stop
         return model
 
-    def _transcribe(self, ctx: Context, model: Dicow, speakers: list[str], language: str
-                    ) -> list[SttSegment]:
+    def _transcribe(self, ctx: Context, model: Dicow | pandemonium.Pandemonium,
+                    speakers: list[str], language: str) -> list[SttSegment]:
         cfg = ctx.config.stt.target_speaker
         assert ctx.audio is not None, "speaker_stt requires ctx.audio"
         audio = _to_stt_rate(ctx.audio, ctx.sample_rate)
@@ -476,9 +817,10 @@ class SpeakerStt:
         first = [w for s in ctx.stt_segments if canonical_lang(s.language) in langs for w in s.words]
         foreign = union_spans([(s.start_sec, s.end_sec) for s in ctx.stt_segments
                                if canonical_lang(s.language) not in langs])
-        label = _label(cfg.model)
+        label = _label(cfg)
         # built once: `first` does not change across windows (it was rebuilt for each window)
         index = _first_index(first)
+        forms = contracted_forms(first)
         d_start = np.array([d.start_sec for d in ctx.diar_segments], dtype=float)
         d_end = np.array([d.end_sec for d in ctx.diar_segments], dtype=float)
         jobs: list[_Window] = []
@@ -495,33 +837,56 @@ class SpeakerStt:
                            round((job.b - job.a) * FPS))
             return stno_mask(act, job.k)
 
-        results = _decode_windows(model, audio, jobs, stno, language, cfg.beam_size,
-                                  cfg.batch_windows)
-        out: list[SttSegment] = []
+        whole = cfg.backend == "pandemonium"  # the recording in one pass, in its own times
+        if whole:
+            results = _whole_recording(model, audio, jobs, ctx.diar_segments, speakers, language)
+        else:
+            results = _decode_windows(model, audio, jobs, stno, language, cfg.beam_size,
+                                      cfg.batch_windows)
+        written: list[list[SttWord]] = []  # one a window
         for job, res in zip(jobs, results, strict=True):
             spk, a, b, inside = job.spk, job.a, job.b, job.inside
-            if ctx.config.stt.whisper_drop_fillers:
+            if ctx.config.stt.whisper_drop_fillers and not whole:
                 res = M.strip_whisper_fillers(res)
-            if ctx.config.stt.spelled_numbers != "off":  # DiCoW spells them, Granite does not
+            if ctx.config.stt.spelled_numbers != "off":  # the models spell them out
                 res = M.whisper_digits(res)
+            off, end = (0.0, len(audio) / _STT_SR) if whole else (a, b)
             words = [
-                SttWord(text=w.text.strip(), start_sec=min(b, a + float(w.start)),
-                        end_sec=min(b, max(a + float(w.start), a + float(w.end))),
+                SttWord(text=w.text.strip(), start_sec=min(end, off + float(w.start)),
+                        end_sec=min(end, max(off + float(w.start), off + float(w.end))),
                         confidence=float(w.probability), speaker_id=spk, raw=w.text)
                 for w in res.words if w.text and w.text.strip()
             ]
             snap_to_speech(words, inside or [(a, b)])
             words = [w for w in words if not _inside(0.5 * (w.start_sec + w.end_sec), foreign)]
+            words = join_letters(words, first, cfg.format_max_shift_sec, index)
+            written.append(join_contractions(words, forms, cfg.format_max_shift_sec))
+        if cfg.format_max_shift_sec > 0:
+            around: dict[str, list[tuple[float, float, list[SttWord]]]] = {}
+            for job, words in zip(jobs, written, strict=True):
+                around.setdefault(job.spk, []).append((job.a, job.b, words))
+            add_fillers(around, first, ctx.diar_segments)
+        found: list[SttSegment] = []  # one a window, its words formatted
+        for job, res, words in zip(jobs, results, written, strict=True):
+            spk = job.spk
             if not words:
                 continue
-            words = join_letters(words, first, cfg.format_max_shift_sec, index)
             borrow_format(words, first, cfg.format_max_shift_sec, index)
-            seg = SttSegment(start_sec=words[0].start_sec, end_sec=words[-1].end_sec,
-                             text=" ".join(w.text for w in words), language=language,
-                             avg_logprob=res.avg_logprob, no_speech_prob=res.no_speech_prob,
-                             words=words, speaker_id=spk, model=label)
-            for part in split_timed_segment(seg, words):
-                part.speaker_id = spk
+            found.append(SttSegment(start_sec=words[0].start_sec, end_sec=words[-1].end_sec,
+                                    text="", language=language, avg_logprob=res.avg_logprob,
+                                    no_speech_prob=res.no_speech_prob, words=words,
+                                    speaker_id=spk, model=label))
+        by_speaker: dict[str, list[SttWord]] = {}
+        for seg in found:
+            by_speaker.setdefault(seg.speaker_id or "", []).extend(seg.words)
+        for ws in by_speaker.values():
+            ws.sort(key=lambda w: w.start_sec)
+        end_sentences(by_speaker, cfg.end_pause_sec, cfg.turn_end_pause_sec)
+        out: list[SttSegment] = []
+        for seg in found:
+            seg.text = " ".join(w.text for w in seg.words)
+            for part in split_timed_segment(seg, seg.words):
+                part.speaker_id = seg.speaker_id
                 capitalize_first(part)
                 out.append(part)
         return out
@@ -597,8 +962,35 @@ def _decode_batch(
             + _decode_batch(model, audio, jobs[h:], stno, language, beam_size))
 
 
-def _label(model: str) -> str:
-    return "dicow:" + model
+def _whole_recording(
+    model: pandemonium.Pandemonium, audio: np.ndarray, jobs: list[_Window],
+    diar: list[DiarSegment], speakers: list[str], language: str,
+) -> list[M.WhisperTranscript]:
+    """Pandemonium's words of the whole recording as a transcript per window of `jobs`, timed from
+    the recording's start: each word in its speaker's window around it, else the closest one."""
+    spans = [[(d.start_sec, d.end_sec) for d in diar if d.speaker_id == s] for s in speakers]
+    words: list[list[M.WhisperWord]] = [[] for _ in jobs]
+    own: dict[int, list[int]] = {}
+    for i, job in enumerate(jobs):
+        own.setdefault(job.k, []).append(i)
+    for k, row in enumerate(model.transcribe(audio, spans)):
+        mine = own.get(k, [])
+        for w in row:
+            mid = 0.5 * (w.start + w.end)
+            at = min(mine, key=lambda i: max(jobs[i].a - mid, mid - jobs[i].b, 0.0), default=None)
+            if at is not None:
+                words[at].append(w)
+    return [
+        M.WhisperTranscript(
+            text="".join(w.text for w in ws).strip(), language=language, language_probability=None,
+            avg_logprob=(float(np.mean([math.log(max(w.probability, 1e-9)) for w in ws]))
+                         if ws else None),
+            no_speech_prob=None, words=ws)
+        for ws in words]
+
+
+def _label(cfg: TargetSpeakerConfig) -> str:
+    return f"{cfg.backend}:{model_id(cfg)}"
 
 
 def _words(segs: list[SttSegment]) -> int:

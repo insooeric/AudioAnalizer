@@ -21,6 +21,23 @@ loads it from. `--models-dir` overrides the config's `models_dir`. Layout:
   fp32-shard copies of the weights are never downloaded.
 - The Thai word list (PyThaiNLP's words_th.txt, CC0-1.0, for audioanalizer.text.thai):
   `<models_dir>/lexicons/`.
+- Pandemonium (BUT-FIT/Pandemonium, CC-BY-4.0, `stt.target_speaker`): its checkpoint from a
+  pinned revision, SHA-256 checked, read by an unpickler that builds tensors only and stored
+  with the pieces of Parakeet v3's tokenizer as `<models_dir>/pandemonium/*.safetensors`.
+- Canary (nvidia/canary-1b-v2, CC-BY-4.0, pipeline.stages.canary; `stt.second_readers`): its
+  safetensors from a pinned revision, stored in bfloat16 (half their size) as
+  `<models_dir>/canary/canary-1b-v2/`.
+- The sentence marks' model (Horizon-Labs/punctuation-restoration-base, Apache-2.0,
+  pipeline.stages.marks; `stt.marks_model`): its safetensors from a pinned revision, stored in
+  bfloat16 with the vocabulary of its tokenizer as `<models_dir>/marks/*.safetensors`.
+- Models of one language in Parakeet's form (pipeline.stages.fastconformer; the STT tiers that
+  name one: NVIDIA's FastConformers, KlangAI's pianissimo and NECTEC's Pathumma, CC-BY-4.0,
+  third-intelligence's Haas-ja, Apache-2.0, AI4Bharat's
+  IndicConformer, MIT, one archive for its languages) are pinned NeMo archives, read with torch's
+  weights_only loader and stored as a transformers folder, `<models_dir>/fastconformer/<name>/`.
+- Meta's omniASR CTC 1B v2 (hf-audio/omniasr-ctc-1b-v2, Apache-2.0, pipeline.stages.omniasr; the STT
+  tiers that name it): its safetensors from a pinned revision, stored in float16 (half their size) with
+  the characters of its tokenizer, beside the models above.
 - The conversational-laughter detector (jrgillick/laughter-detection, MIT, for
   audioanalizer.laughter; only when `audio_events.laughter_backend` is `jrgillick`, off by
   default): its checkpoint from a pinned commit, SHA-256 checked, unpickled
@@ -64,6 +81,14 @@ except ModuleNotFoundError:  # a checkout without `pip install -e .`
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from audioanalizer.config import Config
 from audioanalizer import laughter
+from audioanalizer.pipeline.stages import (
+    canary,
+    fastconformer,
+    marks,
+    omniasr,
+    pandemonium,
+    speaker_stt,
+)
 from audioanalizer.text import thai
 
 GROUPS = ("required", "optional", "stage2")
@@ -97,18 +122,36 @@ KNOWN_MODELS: dict[str, tuple[int, str]] = {
     "speechbrain/lang-id-voxlingua107-ecapa": (
         86, "spoken language ID, 107 languages, run by audioanalizer.ecapa; Apache-2.0"
     ),
+    "moondream/parakeet-ultra": (
+        1260, "STT tier 1, 24 European languages, and the first pass of English conversation; CC-BY-4.0"
+    ),
+    "ibm-granite/granite-speech-5.0-470m-turboctc": (
+        950, "second reader of tier 1's clips in en de es fr it (stt.second_readers); Apache-2.0"
+    ),
+    "nvidia/canary-1b-v2": (
+        3920, "second reader of tier 1's clips in 15 smaller European languages; CC-BY-4.0"
+    ),
     "ibm-granite/granite-speech-5.0-2b": (
-        5050, "STT tier 1: en fr de es pt ja; Apache-2.0"
+        5050, "STT tier 2: en fr de es pt ja; Apache-2.0"
     ),
-    "Qwen/Qwen3-ASR-1.7B-hf": (4090, "STT tier 2: 30 languages incl. ko zh; Apache-2.0"),
+    "Qwen/Qwen3-ASR-1.7B-hf": (4090, "STT tier 3: 30 languages incl. ko zh; Apache-2.0"),
+    "Reson8/Rumble-2-Flash": (
+        1390, "STT of af el fa gl is mk ms mt sr tl tr, and the drafts tier 3 goes by; Apache-2.0"
+    ),
+    "Horizon-Labs/punctuation-restoration-base": (
+        1270, "sentence marks for the models that write none (stt.marks_model; 0.6 GB kept); Apache-2.0"
+    ),
     "Qwen/Qwen3-ForcedAligner-0.6B-hf": (
-        1850, "word timings for tiers 1-2 (11 languages); Apache-2.0"
+        1850, "word timings for tiers 2-3 (11 languages); Apache-2.0"
     ),
+    "ahdrage/norwegian-parakeet": (2510, "STT of Norwegian files; CC-BY-4.0"),
+    "turkish-sa-asr/bitig-large-v1.0": (3090, "STT of Turkish files; Apache-2.0"),
+    "ivrit-ai/whisper-large-v3": (6170, "STT of Hebrew files; Apache-2.0"),
     "openai/whisper-large-v3": (
-        3090, "STT tier 3 and last resort, 99 languages (transformers); Apache-2.0"
+        3090, "STT tier 4 and last resort, 99 languages (transformers); Apache-2.0"
     ),
     "openai/whisper-large-v3-turbo": (
-        1620, "faster Whisper, slightly worse on non-English; MIT"
+        1620, "first pass of English conversation (stt.target_speaker.first_pass_model); MIT"
     ),
     "BUT-FIT/DiCoW_v3_3": (
         3400, "speaker-attributed English STT for conversation (stt.target_speaker); CC-BY-4.0"
@@ -120,9 +163,24 @@ KNOWN_MODELS: dict[str, tuple[int, str]] = {
     "MIT/ast-finetuned-audioset-10-10-0.4593": (
         347, "audio events (laughter, applause, music ...): AudioSet tagger; BSD-3-Clause"
     ),
+    "Aniemore/wav2vec2-xlsr-53-emotion-v1-crosslingual": (
+        1266, "voice emotion (7 labels, any language), its head read from the checkpoint; Apache-2.0"
+    ),
+    "Horizon-Labs/multilingual-emotions-base": (
+        1265, "text emotion (the 28 GoEmotions labels, 36 languages); Apache-2.0"
+    ),
 }
+# Rumble's repo has code of its own (ctc_head.py), which nothing here runs: not fetched.
+RUMBLE_ALLOW_PATTERNS = ("*.json", "*.jinja", "merges.txt", "*.safetensors")
+# The marks' repo has code, ONNX copies and its evaluation beside the model.
+MARKS_ALLOW_PATTERNS = ("config.json", "tokenizer.json", "model.safetensors", "LICENSE*", "NOTICE*")
 # The AST repo holds its weights twice (model.safetensors and pytorch_model.bin): one copy.
 AST_ALLOW_PATTERNS = ("*.json", "model.safetensors")
+# The emotion repos hold quantized copies (int8/, fp8/, int4/), ONNX and training code: the root
+# safetensors, configs, tokenizer and thresholds only.
+EMOTION_ALLOW_PATTERNS = ("*.json", "model.safetensors", "LICENSE*", "NOTICE*", "README.md")
+# NVIDIA's Parakeet repos hold NeMo's archive of the weights beside the safetensors.
+PARAKEET_ALLOW_PATTERNS = ("*.json", "model.safetensors", "LICENSE*")
 
 
 @dataclass(frozen=True)
@@ -212,23 +270,55 @@ def whisper_models(cfg: Config) -> dict[str, str]:
 
 
 def stt_hf_models(cfg: Config) -> dict[str, str]:
-    """Granite / Qwen3-ASR repos the tiered router can load, key -> repo id: each such tier,
-    then the forced aligner (only when such a tier exists). Whisper: whisper_models."""
+    """Parakeet / Granite / Qwen3-ASR repos the tiered router can load, key -> repo id: each
+    such tier, then the second readers of a Parakeet tier and the forced aligner (only when a
+    tier writes text without timings, which Parakeet does not). Whisper: whisper_models."""
     stt = cfg.stt
     if stt.backend != "tiered":
         return {}
-    defaults = {"granite": stt.granite_model, "qwen3-asr": stt.qwen_asr_model}
+    defaults = {"granite": stt.granite_model, "qwen3-asr": stt.qwen_asr_model,
+                "parakeet": stt.parakeet_model}
     models: dict[str, str] = {}
     for i, tier in enumerate(stt.tiers):
-        if tier.backend not in defaults:
+        if tier.backend not in defaults or tier.model in fastconformer.MODELS:
             continue
         repo = tier.model or defaults[tier.backend]
         key = f"stt-{tier.backend}"
         if repo not in models.values():
-            models[key if key not in models else f"{key}-{i + 1}"] = repo
-    if models and stt.aligner != "none":
+            plain = key not in models and repo == defaults[tier.backend]
+            models[key if plain else f"{key}-{i + 1}"] = repo
+    if (stt.draft_model and stt.draft_model not in models.values()
+            and any(t.backend == "qwen3-asr" for t in stt.tiers)):
+        models["stt-draft"] = stt.draft_model
+    if any(t.backend == "parakeet" for t in stt.tiers):
+        for reader in stt.second_readers:
+            if reader.model not in canary.CHECKPOINTS:
+                models[f"stt-second-reader-{reader.backend}"] = reader.model
+    if stt.aligner != "none" and any(t.backend in ("granite", "qwen3-asr") for t in stt.tiers):
         models["stt-aligner"] = stt.aligner_model
     return models
+
+
+def stt_canaries(cfg: Config) -> list[str]:
+    """The repos of `canary.CHECKPOINTS` that read what a Parakeet tier does."""
+    if cfg.stt.backend != "tiered" or not any(t.backend == "parakeet" for t in cfg.stt.tiers):
+        return []
+    return list(dict.fromkeys(r.model for r in cfg.stt.second_readers
+                              if r.model in canary.CHECKPOINTS))
+
+
+def stt_fastconformers(cfg: Config) -> list[str]:
+    """The repos of `fastconformer.MODELS` the tiered router can load."""
+    if cfg.stt.backend != "tiered":
+        return []
+    return list(dict.fromkeys(t.model for t in cfg.stt.tiers
+                              if t.backend == "parakeet" and t.model in fastconformer.MODELS))
+
+
+def stt_marks(cfg: Config) -> str | None:
+    """stt.marks_model, where the tiered router can load a model that writes no marks."""
+    return cfg.stt.marks_model if any(
+        not fastconformer.MODELS[repo].marks for repo in stt_fastconformers(cfg)) else None
 
 
 def _spec(
@@ -248,21 +338,71 @@ def model_specs(cfg: Config) -> list[ModelSpec]:
         _spec("diarization", "hf", cfg.diarization.model, "required"),
         _spec("lang-id", "hf", cfg.language_id.model, "required"),
     ]
-    specs += [_spec(k, "hf", m, "required") for k, m in stt_hf_models(cfg).items()]
+    specs += [
+        _spec(k, "hf", m, "required",
+              PARAKEET_ALLOW_PATTERNS if k.startswith(("stt-parakeet", "stt-second-reader-canary"))
+              else RUMBLE_ALLOW_PATTERNS if m == "Reson8/Rumble-2-Flash" else None)
+        for k, m in stt_hf_models(cfg).items()
+    ]
     specs += [
         _spec(k, "hf", m, "required", WHISPER_ALLOW_PATTERNS)
         for k, m in whisper_models(cfg).items()
     ]
     ts = cfg.stt.target_speaker
-    if cfg.stt.backend != "none" and ts.backend == "dicow" and not _is_local(ts.model):
-        # its *.py (model code for transformers 4.55) is never run: not fetched
-        specs.append(_spec("stt-target-speaker", "hf", ts.model, "required", WHISPER_ALLOW_PATTERNS))
+    if cfg.stt.backend != "none" and ts.backend != "none":
+        if not _is_local(speaker_stt.model_id(ts)):
+            if ts.backend == "pandemonium":
+                specs.append(ModelSpec(
+                    "stt-target-speaker", "file", pandemonium.CHECKPOINT_URL, "required", 2840,
+                    note=("speaker-attributed English STT for conversation (stt.target_speaker); "
+                          "CC-BY-4.0; stored as safetensors"),
+                ))
+            else:  # its *.py (model code for transformers 4.55) is never run: not fetched
+                specs.append(_spec("stt-target-speaker", "hf", speaker_stt.model_id(ts), "required",
+                                   WHISPER_ALLOW_PATTERNS))
+        first = ts.first_pass_model
+        if (cfg.stt.backend == "tiered" and first and not _is_local(first)
+                and first not in whisper_models(cfg).values()
+                and first not in stt_hf_models(cfg).values()):
+            specs.append(_spec(
+                "stt-first-pass", "hf", first, "required",
+                WHISPER_ALLOW_PATTERNS if ts.first_pass_backend == "whisper"
+                else PARAKEET_ALLOW_PATTERNS))
     specs += [
         _spec("laya", "hf", cfg.text.laya_model, "required"),
         _spec("accent", "hf", cfg.text.accent_model, "optional"),
     ]
+    for repo in stt_canaries(cfg):
+        approx_mb, note = KNOWN_MODELS.get(repo, (None, ""))
+        specs.append(ModelSpec("stt-second-reader-canary", "file", canary.url(repo), "required",
+                               approx_mb, note=f"{note}; stored in bfloat16 (2 GB)"))
+    archives: dict[str, list[str]] = {}  # url -> the models in it
+    for repo in stt_fastconformers(cfg):
+        archives.setdefault(fastconformer.url(repo), []).append(repo)
+    for url, repos in archives.items():
+        own = fastconformer.MODELS[repos[0]]
+        langs = [fastconformer.MODELS[repo].language for repo in repos]
+        specs.append(ModelSpec(
+            "stt-omniasr" if repos[0].startswith(fastconformer.OMNI)
+            else f"stt-fastconformer-{langs[0] if len(langs) == 1 else 'indic'}", "file", url, "required",
+            round(own.nbytes / 1e6),
+            note=(f"STT of {', '.join(langs)}: {repos[0].split('#')[0]}, {own.license}; " + (
+                "stored in float16 (2 GB)" if repos[0].startswith(fastconformer.OMNI)
+                else "NeMo's archive, stored as safetensors")),
+        ))
+    repo = stt_marks(cfg)
+    if repo in marks.CHECKPOINTS:
+        approx_mb, note = KNOWN_MODELS[repo]
+        specs.append(ModelSpec("stt-marks", "file", marks.url(repo), "required", approx_mb, note=note))
+    elif repo and not _is_local(repo):
+        specs.append(_spec("stt-marks", "hf", repo, "required", MARKS_ALLOW_PATTERNS))
     if cfg.audio_events.backend == "ast" and not _is_local(cfg.audio_events.model):
         specs.append(_spec("audio-events", "hf", cfg.audio_events.model, "required", AST_ALLOW_PATTERNS))
+    em = cfg.emotion
+    if em.voice_backend != "none" and not _is_local(em.voice_model):
+        specs.append(_spec("emotion-voice", "hf", em.voice_model, "required", EMOTION_ALLOW_PATTERNS))
+    if em.text_backend != "none" and not _is_local(em.text_model):
+        specs.append(_spec("emotion-text", "hf", em.text_model, "required", EMOTION_ALLOW_PATTERNS))
     if cfg.audio_events.laughter_backend == "jrgillick":
         specs.append(ModelSpec(
             "laughter", "file", laughter.CHECKPOINT_URL, "required", 10,
@@ -286,14 +426,65 @@ def hf_repo_dir(models_dir: Path, repo: str) -> Path:
 
 
 def pinned_file(spec: ModelSpec) -> tuple[Callable[[Path], Path], int, str,
-                                           Callable[[bytes, Path], None] | None]:
+                                           Callable[[Path, Path], None] | None]:
     """A "file" spec's (where it is stored, bytes, SHA-256 of the download, converter: the
-    downloaded bytes -> the stored file; None: stored as downloaded). Read from the
+    downloaded file -> the stored file; None: stored as downloaded). Read from the
     modules each time (the tests patch them)."""
     if spec.repo == laughter.CHECKPOINT_URL:
         return (laughter.weights_path, laughter.CHECKPOINT_BYTES, laughter.CHECKPOINT_SHA256,
-                laughter.convert_checkpoint)
+                lambda src, dst: laughter.convert_checkpoint(src.read_bytes(), dst))
+    for repo, checkpoint in canary.CHECKPOINTS.items():
+        if spec.repo == canary.url(repo):
+            return (lambda models_dir, repo=repo: canary.weights_path(models_dir, repo),
+                    checkpoint.nbytes, checkpoint.sha256,
+                    lambda src, dst, repo=repo: _convert_canary(repo, src, dst))
+    for repo, checkpoint in marks.CHECKPOINTS.items():
+        if spec.repo == marks.url(repo):
+            return (lambda models_dir, repo=repo: marks.weights_path(models_dir, repo),
+                    checkpoint.nbytes, checkpoint.sha256,
+                    lambda src, dst, repo=repo: _convert_marks(repo, src, dst))
+    for repo, checkpoint in fastconformer.MODELS.items():
+        if spec.repo == fastconformer.url(repo):
+            return (lambda models_dir, repo=repo: fastconformer.weights_path(models_dir, repo),
+                    checkpoint.nbytes, checkpoint.sha256,
+                    _convert_omniasr if repo.startswith(fastconformer.OMNI) else fastconformer.convert)
+    if spec.repo == pandemonium.CHECKPOINT_URL:
+        return (pandemonium.weights_path, pandemonium.CHECKPOINT_BYTES,
+                pandemonium.CHECKPOINT_SHA256, _convert_pandemonium)
     return thai.words_path, thai.WORDS_BYTES, thai.WORDS_SHA256, None
+
+
+def _beside(url: str, name: str, nbytes: int, sha256: str, dst: Path) -> bytes:
+    """A small file a converter needs beside the weights it makes `dst` of."""
+    part = dst.with_name(name + ".download")
+    _fetch(url, part, nbytes, sha256)
+    data = part.read_bytes()
+    part.unlink()
+    return data
+
+
+def _convert_canary(repo: str, src: Path, dst: Path) -> None:
+    canary.convert(src, {name: _beside(canary.url(repo, name), name, nbytes, sha256, dst)
+                         for name, nbytes, sha256 in canary.CHECKPOINTS[repo].beside}, dst)
+
+
+def _convert_marks(repo: str, src: Path, dst: Path) -> None:
+    marks.convert(src, *(_beside(marks.url(repo, name), name, nbytes, sha256, dst)
+                         for name, nbytes, sha256 in marks.CHECKPOINTS[repo].beside), dst)
+
+
+def _convert_omniasr(src: Path, dst: Path) -> None:
+    url = fastconformer.url(f"{fastconformer.OMNI}#{fastconformer.OMNI_LANGUAGES[0]}")
+    name, nbytes, sha256 = omniasr.TOKENIZER
+    omniasr.convert(src, _beside(url.replace("model.safetensors", name), name, nbytes, sha256, dst), dst)
+
+
+def _convert_pandemonium(src: Path, dst: Path) -> None:
+    tokenizer = dst.with_name("tokenizer.json.download")
+    _fetch(pandemonium.TOKENIZER_URL, tokenizer, pandemonium.TOKENIZER_BYTES,
+           pandemonium.TOKENIZER_SHA256)
+    pandemonium.convert(src, tokenizer.read_bytes(), dst)
+    tokenizer.unlink()
 
 
 def file_path(spec: ModelSpec, models_dir: Path) -> Path:
@@ -407,27 +598,42 @@ def _download_hf(spec: ModelSpec, models_dir: Path, token: str | None) -> None:
     record_complete(models_dir, spec, revision=snapshot.name)
 
 
+def _fetch(url: str, dst: Path, nbytes: int, sha256: str) -> None:
+    """Download a pinned https URL to `dst`, checked for its size and SHA-256 (RuntimeError, and
+    nothing left there). A file already there that passes is kept (its converter failed)."""
+    if dst.is_file() and dst.stat().st_size == nbytes:
+        with open(dst, "rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() == sha256:
+                return
+    digest, size = hashlib.sha256(), 0
+    with urllib.request.urlopen(url, timeout=60) as response, open(dst, "wb") as f:
+        while block := response.read(1 << 20):
+            f.write(block)
+            digest.update(block)
+            size += len(block)
+    if size != nbytes:
+        dst.unlink()
+        raise RuntimeError(f"expected {nbytes} bytes from {url}, got {size}")
+    if digest.hexdigest() != sha256:
+        dst.unlink()
+        raise RuntimeError(f"sha256 of {url} is {digest.hexdigest()}, expected {sha256}")
+
+
 def _download_file(spec: ModelSpec, models_dir: Path, token: str | None) -> None:
-    """Fetch a pinned file (the Thai word list from a release tag, the laughter detector's
-    checkpoint from a commit), check its size and SHA-256, then store it through a .part
-    file (or have its converter write the stored file), so an interrupted download never
-    looks complete."""
+    """Fetch a pinned file (the Thai word list from a release tag, Pandemonium's and the laughter
+    detector's checkpoints from a revision), check its size and SHA-256, then move it in place
+    (or have its converter write the stored file), so an interrupted download never looks
+    complete."""
     where, nbytes, sha256, convert = pinned_file(spec)
     path = where(models_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(spec.repo, timeout=60) as response:  # a pinned https URL
-        data = response.read()
-    if len(data) != nbytes:
-        raise RuntimeError(f"expected {nbytes} bytes from {spec.repo}, got {len(data)}")
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != sha256:
-        raise RuntimeError(f"sha256 of {spec.repo} is {digest}, expected {sha256}")
-    if convert is not None:
-        convert(data, path)
+    part = path.with_name(path.name + ".download")
+    _fetch(spec.repo, part, nbytes, sha256)
+    if convert is None:
+        os.replace(part, path)
         return
-    part = path.with_name(path.name + ".part")
-    part.write_bytes(data)
-    os.replace(part, path)
+    convert(part, path)
+    part.unlink()
 
 
 # kind -> downloader(spec, models_dir, token); "bundled" and "external" download nothing.

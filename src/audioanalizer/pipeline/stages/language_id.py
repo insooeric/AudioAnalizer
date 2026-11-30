@@ -20,6 +20,12 @@ Window labels are smoothed (``smooth_labels``): a label whose posterior is below
 ``min_confidence`` is not trusted, and a switch to another language holding less than
 ``min_dwell_sec`` of speech is flicker, not code-switching. Language codes are the current
 ISO 639 codes (``canonical_lang``: VoxLingua107's legacy 'iw' is 'he', 'jw' is 'jv').
+Hindi and Urdu are one spoken language written in two scripts (``SAME_SPEECH``): with
+``same_speech_by_file`` a file whose windows name both, together half of its windowed
+seconds or more, is given one of them for all of it (LANGUAGE_RELABELLED), so it is written
+in one script: Urdu when the windows heard as Urdu hold a quarter of the pair's seconds or
+more (the classifier hears Urdu speech mostly as Hindi), else Hindi. Below half the windows
+stay as they were: stray ones in English speech, which merged would be surer Hindi.
 
 Besides the smoothed summary, every window's full posterior is kept in
 ``ctx.language_windows``: the STT router picks a model per piece of speech from those, with
@@ -39,9 +45,22 @@ Observation = tuple[float, float, str, float]
 
 # A second language counts as code-switching once it holds this share of speech time.
 _CODE_SWITCH_MIN_SHARE = 0.10
+# language_id.same_speech_by_file takes a file whose windows hold the pair this much
+_SAME_SPEECH_MIN_SHARE = 0.5
 # Legacy ISO 639 codes that models still emit (VoxLingua107: iw, jw; Whisper: jw) mapped to
 # the current codes the rest of the pipeline uses (lexicons, per_language_models, output).
 _LEGACY_LANG_CODES = {"iw": "he", "jw": "jv", "in": "id", "ji": "yi"}
+# Languages spoken alike and written in different scripts. The classifier splits one speaker's
+# speech between them by accent and vocabulary, a window at a time, and the STT writes each part
+# in its own script: FLEURS ur 100 (probe-tb, arm new73) had 353 s of its 855 s transcribed as
+# Hindi, in Devanagari, against Urdu references (Qwen3-ASR 182 s, Whisper 172 s); FLEURS hi 100
+# (probe-wal) has 8 utterances partly in Urdu letters. (a, b, share): the file is b's when the
+# windows whose top label is b hold `share` of the pair's seconds or more, else a's. The
+# classifier hears Urdu speech mostly as Hindi: probe-ss (FLEURS, arm new77) had 32-37 % of the
+# pair's windows heard as Urdu in each of its four Urdu sessions and 7-17 % in its three Hindi
+# ones; the larger posterior mass, the first rule, made all four Urdu sessions Hindi (errors
+# 52.4 -> 102.3 %).
+SAME_SPEECH: tuple[tuple[str, str, float], ...] = (("hi", "ur", 0.25),)
 # What loading the classifier raises when the install or its weights are missing or broken:
 # ImportError (torch missing), OSError (model not cached, files missing or partial:
 # huggingface_hub's LocalEntryNotFoundError is an OSError), RuntimeError (corrupt checkpoint,
@@ -126,6 +145,17 @@ class LanguageId:
     def _run_ecapa(self, ctx: Context, cfg: LanguageIdConfig, classifier) -> None:
         ctx.pipeline_info.language_id = S.ModelInfo(name="ecapa", model=cfg.model)
         observations, ctx.language_windows = _classify(ctx, cfg, classifier)
+        if cfg.same_speech_by_file:
+            observations, ctx.language_windows, moved = same_speech(
+                observations, ctx.language_windows)
+            for drop, keep, sec, (b, got, share) in moved:
+                ctx.warn(
+                    "LANGUAGE_RELABELLED",
+                    f"language_id: {drop!r} and {keep!r} are one spoken language in two "
+                    f"scripts; the {sec:.1f} s of windows heard as {drop!r} are labelled "
+                    f"{keep!r} ({got:.0%} of the pair's windows heard as {b!r}, which takes "
+                    f"the file from {share:.0%})",
+                )
         if not observations:
             ctx.warn(
                 "LANGUAGE_ID_NO_INPUT",
@@ -178,27 +208,83 @@ def _classify(
             if len(x) >= int(0.5 * sr):
                 cuts.append((ws, we, x))
 
-    # On CUDA, the windows of a frame count that enough of them share go through a CUDA graph
-    # (ecapa.FrameGraphs: the same numbers as classify_batch); otherwise classify_batch.
-    make_graphs = getattr(classifier, "frame_graphs", None)
-    graphs = make_graphs([len(x) for _, _, x in cuts], cfg.graph_min_windows) if make_graphs else None
-    classify = classifier.classify_batch if graphs is None else graphs.classify
+    # Many windows at once on CUDA (EcapaClassifier.classify_windows), else one classify_batch each.
     observations: list[Observation] = []
     windows: list[LanguageWindow] = []
     labels = _label_codes(classifier)
-    try:
-        for ws, we, x in cuts:
+    batched = getattr(classifier, "classify_windows", None)
+    if batched is not None and cfg.batch_windows > 1 and str(ctx.device).startswith("cuda"):
+        got = batched([x for _, _, x in cuts], cfg.batch_windows) if cuts else ([], [], [], [])
+    else:
+        got = ([], [], [], [])
+        for _ws, _we, x in cuts:
             wav = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32))[None]
-            out_prob, score, _index, text_lab = classify(wav)
-            # text_lab looks like ["ko: Korean"]; keep the code before ':'
-            code = canonical_lang(str(text_lab[0]).split(":")[0])
-            conf = _as_probability(float(score[0]), out_prob)
-            observations.append((ws, we, code, conf))
-            windows.append(LanguageWindow(ws, we, _posterior(out_prob, labels, code, conf)))
-    finally:
-        if graphs is not None:
-            graphs.close()
+            for into, what in zip(got, classifier.classify_batch(wav), strict=True):
+                into.append(None if what is None else what[0])
+    for (ws, we, _x), row, score, text_lab in zip(cuts, got[0], got[1], got[3], strict=True):
+        # text_lab looks like "ko: Korean"; keep the code before ':'
+        code = canonical_lang(str(text_lab).split(":")[0])
+        conf = _as_probability(float(score), row)
+        observations.append((ws, we, code, conf))
+        windows.append(LanguageWindow(ws, we, _posterior(row, labels, code, conf)))
     return observations, windows
+
+
+def same_speech(
+    observations: list[Observation], windows: list[LanguageWindow]
+) -> tuple[list[Observation], list[LanguageWindow], list[tuple[str, str, float]]]:
+    """``language_id.same_speech_by_file``: a file whose windows' top labels hold both
+    languages a, b of a ``SAME_SPEECH`` pair, together ``_SAME_SPEECH_MIN_SHARE`` of the
+    windowed seconds or more, takes one of them for all of them: b when the windows labelled
+    b hold the pair's share of the seconds labelled a or b, else a. In
+    every window holding the other, its mass moves to that one, and the window's top label
+    and confidence are read again from the posterior (a window at Hindi 0.55, Urdu 0.40
+    becomes Urdu 0.95). `observations` and `windows` are parallel (``_classify``). Returns
+    both and, per pair merged, (the language moved, the one kept, the seconds of windows
+    whose top label moved, (b, its share of those seconds, the share it needs)))."""
+    obs, wins = list(observations), list(windows)
+    moved: list[tuple[str, str, float, tuple[str, float, float]]] = []
+    whole = sum(o[1] - o[0] for o in obs)
+    for a, b, need in SAME_SPEECH:
+        held = {a: 0.0, b: 0.0}
+        for o in obs:
+            if o[2] in held:
+                held[o[2]] += o[1] - o[0]
+        if held[a] <= 0 or held[b] <= 0:
+            continue
+        if held[a] + held[b] < _SAME_SPEECH_MIN_SHARE * whole:
+            continue
+        got = held[b] / (held[a] + held[b])
+        keep, drop = (b, a) if got >= need else (a, b)
+        sec = held[drop]
+        for i, w in enumerate(wins):
+            if drop not in w.posterior:
+                continue
+            post = dict(w.posterior)
+            post[keep] = post.get(keep, 0.0) + post.pop(drop)
+            wins[i] = LanguageWindow(w.start_sec, w.end_sec, post)
+            top = max(post, key=lambda k: post[k])
+            if i < len(obs) and (obs[i][2] in (keep, drop) or top == keep):
+                obs[i] = (obs[i][0], obs[i][1], top, float(post[top]))
+        moved.append((drop, keep, sec, (b, got, need)))
+    return obs, wins, moved
+
+
+def heard_as(
+    windows: list[LanguageWindow], of: frozenset[str], language: str, *, min_confidence: float,
+    min_dwell_sec: float,
+) -> tuple[S.LanguageInfo, list[LanguageWindow]]:
+    """The windows with what they give the languages `of` given to `language`, and the file's
+    languages as they are then."""
+    wins = []
+    for w in windows:
+        post = {k: p for k, p in w.posterior.items() if k not in of}
+        if len(post) < len(w.posterior):
+            post[language] = post.get(language, 0.0) + sum(p for k, p in w.posterior.items() if k in of)
+        wins.append(LanguageWindow(w.start_sec, w.end_sec, post))
+    obs = [(w.start_sec, w.end_sec, top, float(w.posterior[top])) for w in wins if w.posterior
+           for top in [max(w.posterior, key=w.posterior.get)]]
+    return build_language_info(obs, min_confidence=min_confidence, min_dwell_sec=min_dwell_sec), wins
 
 
 # Posterior entries below this are dropped (107 languages per window otherwise).
@@ -215,13 +301,13 @@ def _label_codes(classifier) -> list[str] | None:
         return None
 
 
-def _posterior(out_prob, labels: list[str] | None, code: str, conf: float) -> dict[str, float]:
-    """The window's posterior over languages. The VoxLingua107 head gives log-posteriors;
-    raw scores are softmaxed; without a row or labels only the top label's confidence is
-    left."""
-    if labels is not None and out_prob is not None:
+def _posterior(row, labels: list[str] | None, code: str, conf: float) -> dict[str, float]:
+    """The window's posterior over languages, from its row of the classifier's output. The
+    VoxLingua107 head gives log-posteriors; raw scores are softmaxed; without a row or labels
+    only the top label's confidence is left."""
+    if labels is not None and row is not None:
         try:
-            row = np.asarray(out_prob[0].detach().cpu().numpy(), dtype=np.float64).ravel()
+            row = np.asarray(row.detach().cpu().numpy(), dtype=np.float64).ravel()
         except Exception:  # noqa: BLE001 - not a tensor row
             row = None
         if row is not None and len(row) == len(labels):
@@ -248,14 +334,14 @@ def _windows(region: SpeechRegion, win: float) -> list[tuple[float, float]]:
     return [(float(edges[i]), float(edges[i + 1])) for i in range(n)]
 
 
-def _as_probability(score: float, out_prob) -> float:
+def _as_probability(score: float, row) -> float:
     """The VoxLingua107 head returns log-posteriors; accept a probability too."""
     if score <= 0.0:
         return float(np.clip(np.exp(score), 0.0, 1.0))
     if score <= 1.0:
         return score
     try:  # last resort: softmax over the raw output row
-        row = np.asarray(out_prob[0].detach().cpu().numpy(), dtype=np.float64)
+        row = np.asarray(row.detach().cpu().numpy(), dtype=np.float64)
         row = np.exp(row - row.max())
         return float(row.max() / row.sum())
     except Exception:  # noqa: BLE001 - defensive; any failure means "unknown"

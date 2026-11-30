@@ -510,6 +510,31 @@ def test_an_unexpected_failure_in_preload_is_left_to_analyze_to_raise(install_la
     assert module.load_calls == [MODEL_ID, MODEL_ID]
 
 
+def test_release_lets_the_models_go_and_the_next_call_loads_again(install_laya):
+    module = install_laya(FakeBatchAgent())
+    sentiment._LOAD_ERRORS["other"] = "it failed"
+    sentiment.preload(_cfg())
+    sentiment.release()  # waits for a load in flight
+    assert sentiment._AGENTS == {} and sentiment._PRELOADS == {}
+    assert sentiment._LOAD_ERRORS.pop("other") == "it failed"  # not tried again
+    sentiment.preload(_cfg())
+    probs, reason = sentiment.analyze([("fine", 1)], _cfg())
+    assert reason is None and probs is not None
+    assert module.load_calls == [MODEL_ID, MODEL_ID]
+
+
+def test_text_metrics_lets_its_loaded_models_go(monkeypatch):
+    from audioanalizer.pipeline.stages.text_metrics import TextMetrics
+
+    calls = []
+    monkeypatch.setattr(sentiment, "release", lambda: calls.append("sentiment"))
+    stage = TextMetrics()
+    stage._accent_cache = {("a", "cuda"): (object(), None), ("b", "cuda"): (None, "why")}
+    stage.release_late()
+    assert calls == ["sentiment"]
+    assert stage._accent_cache == {("b", "cuda"): (None, "why")}  # a failed load is not tried again
+
+
 def test_text_metrics_preloads_only_with_the_laya_backend_and_some_text(monkeypatch):
     from pathlib import Path
 
@@ -530,3 +555,17 @@ def test_text_metrics_preloads_only_with_the_laya_backend_and_some_text(monkeypa
     cfg.text.sentiment_backend = "none"
     TextMetrics().preload(ctx)
     assert asked == [cfg.text.laya_model]
+
+
+def test_laya_is_asked_about_its_cpu_path_on_the_cpu_only():
+    asked = []
+    module = types.SimpleNamespace(
+        _can_use_cpu_head=lambda layer, h: asked.append((layer, h)) or True)
+    sentiment._off_cpu(module, "_can_use_cpu_head")
+    sentiment._off_cpu(module, "_can_use_cpu_windows")  # another laya has no such function
+    cpu, cuda = (types.SimpleNamespace(device=types.SimpleNamespace(type=t)) for t in ("cpu", "cuda"))
+    assert module._can_use_cpu_head("layer", cuda) is False and not asked
+    assert module._can_use_cpu_head("layer", cpu) is True and asked == [("layer", cpu)]
+    once = module._can_use_cpu_head
+    sentiment._off_cpu(module, "_can_use_cpu_head")
+    assert module._can_use_cpu_head is once and not hasattr(module, "_can_use_cpu_windows")

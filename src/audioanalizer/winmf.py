@@ -68,6 +68,7 @@ MF_MT_FRAME_SIZE = _guid("1652c33d-d6b2-4012-b834-72030849a37d")
 MF_MT_FRAME_RATE = _guid("c459a2e8-3d2c-4e44-b132-fee5156c7bb0")
 MF_MT_PIXEL_ASPECT_RATIO = _guid("c6376a1e-8d0a-4027-be45-6d9a0ad39bb6")
 MF_MT_INTERLACE_MODE = _guid("e2724bb8-e676-4806-b4b2-a8d6efb44ccd")
+MF_MT_USER_DATA = _guid("b6bc765f-4c3b-40a4-bd51-2535b66fe09d")
 MF_PD_DURATION = _guid("6c990d33-bb8e-477a-8598-0d5d96fcd88a")
 MF_TRANSCODE_CONTAINERTYPE = _guid("150ff23f-4abc-478b-ac4f-e1916fba1cca")
 CONTAINER_MPEG4 = _guid("dc6cd05d-b9d0-40ef-bd35-fa622c1ab28a")
@@ -179,6 +180,17 @@ class _Com:
         g = GUID()
         hr = _vcall(self.p, 10, (POINTER(GUID), POINTER(GUID)), byref(key), byref(g))
         return g if hr >= 0 else None
+
+    def get_blob(self, key: GUID) -> bytes | None:
+        n = c_uint32()
+        if _vcall(self.p, 14, (POINTER(GUID), POINTER(c_uint32)), byref(key), byref(n)) < 0:
+            return None
+        buf = (ctypes.c_ubyte * max(1, n.value))()
+        got = c_uint32()
+        hr = _vcall(self.p, 15,
+                    (POINTER(GUID), POINTER(ctypes.c_ubyte), c_uint32, POINTER(c_uint32)),
+                    byref(key), buf, n.value, byref(got))
+        return bytes(buf[:got.value]) if hr >= 0 else None
 
     def set_u32(self, key: GUID, value: int) -> None:
         self.call(21, (POINTER(GUID), c_uint32), byref(key), value, what="SetUINT32")
@@ -362,15 +374,43 @@ def probe(path: str) -> MfInfo:
                     s.bit_rate = t.get_u32(MF_MT_AVG_BITRATE) or None
             streams.append(s)
             i += 1
-        pv = _PropVariant()
-        duration = None
-        hr = _vcall(reader.p, 12, (c_uint32, POINTER(GUID), POINTER(_PropVariant)),
-                    SOURCE_READER_MEDIASOURCE, byref(MF_PD_DURATION), byref(pv))
-        if hr >= 0:
-            if pv.vt == VT_UI8:
-                duration = pv.val / HNS_PER_SEC
-            api.ole32.PropVariantClear(byref(pv))
-        return MfInfo(duration, streams)
+        return MfInfo(_duration_sec(api, reader), streams)
+
+
+def _duration_sec(api: _Dlls, reader: _Com) -> float | None:
+    """The source's presentation duration, or None when it has none."""
+    pv = _PropVariant()
+    duration = None
+    hr = _vcall(reader.p, 12, (c_uint32, POINTER(GUID), POINTER(_PropVariant)),
+                SOURCE_READER_MEDIASOURCE, byref(MF_PD_DURATION), byref(pv))
+    if hr >= 0:
+        if pv.vt == VT_UI8:
+            duration = pv.val / HNS_PER_SEC
+        api.ole32.PropVariantClear(byref(pv))
+    return duration
+
+
+def aac_channel_config(user_data: bytes) -> int | None:
+    """channelConfiguration of the AudioSpecificConfig in an AAC media type's MF_MT_USER_DATA
+    (HEAACWAVEINFO's 12 bytes past WAVEFORMATEX, then the config), or None when it holds none
+    (ADTS and LATM payloads carry theirs in the stream). 0 means the layout is in a program
+    config element, which Windows' AAC decoder does not read."""
+    if len(user_data) < 14 or int.from_bytes(user_data[:2], "little") != 0:  # 0: raw AAC
+        return None
+    asc = user_data[12:]
+    bits, total = int.from_bytes(asc, "big"), 8 * len(asc)
+    pos = 0
+
+    def take(n: int) -> int | None:
+        nonlocal pos
+        pos += n
+        return (bits >> (total - pos)) & ((1 << n) - 1) if pos <= total else None
+
+    if take(5) == 31:  # audioObjectTypeExt
+        take(6)
+    if take(4) == 15:  # an explicit 24-bit sampling rate
+        take(24)
+    return take(4)
 
 
 # ----------------------------------------------------------------------------- decode
@@ -385,19 +425,27 @@ class AudioReader:
 
     `channels` asks the decoder for that many channels (AAC 5.1 -> stereo); when the decoder
     cannot, the native layout is decoded and downmixed here. Timestamp gaps longer than
-    GAP_FILL_SEC are filled with silence so the timeline stays intact."""
+    GAP_FILL_SEC are filled with silence so the timeline stays intact. A stream that ends
+    before any audio although the file lasts NOTHING_DECODED_SEC or more raises MfError: Windows'
+    AAC decoder reports the end of an AAC stream whose layout is in a program config element
+    (channelConfiguration 0, some FFmpeg 6-channel encodes) at once, without an error, and that
+    audio must not pass for silence."""
+
+    NOTHING_DECODED_SEC = 0.1
 
     def __init__(self, path: str, stream_index: int, channels: int | None = None):
         self.path, self.stream_index, self.want_channels = path, stream_index, channels
         self.sample_rate = 0
         self.channels = 0
         self._native_channels = 0
+        self.aac_config: int | None = None  # an AAC stream's channelConfiguration
+        self._api: _Dlls | None = None
         self._ctx = None
         self._reader: _Com | None = None
 
     def __enter__(self) -> Self:
         self._ctx = _session()
-        api = self._ctx.__enter__()
+        api = self._api = self._ctx.__enter__()
         try:
             self._reader = _open_reader(api, self.path)
             self._configure(api)
@@ -410,6 +458,7 @@ class AudioReader:
         if self._reader is not None:
             self._reader.release()
             self._reader = None
+        self._api = None
         if self._ctx is not None:
             ctx, self._ctx = self._ctx, None
             ctx.__exit__(*exc)
@@ -418,6 +467,13 @@ class AudioReader:
         r, idx = self._reader, self.stream_index
         r.call(4, (c_uint32, ctypes.c_int), SOURCE_READER_ALL_STREAMS, 0, what="deselect")
         r.call(4, (c_uint32, ctypes.c_int), idx, 1, what=f"select stream {idx}")
+        native = c_void_p()
+        if _vcall(r.p, 5, (c_uint32, c_uint32, POINTER(c_void_p)), idx, 0, byref(native)) >= 0:
+            with _Com(native.value) as t:
+                sub = t.get_guid(MF_MT_SUBTYPE)
+                if sub is not None and _guid_str(sub) == _guid_str(AUDIO_AAC):
+                    data = t.get_blob(MF_MT_USER_DATA)
+                    self.aac_config = None if data is None else aac_channel_config(data)
         attempts = [self.want_channels, None] if self.want_channels else [None]
         last_hr = 0
         for ch in attempts:
@@ -444,6 +500,7 @@ class AudioReader:
         r = self._reader
         actual, flags, ts = c_uint32(), c_uint32(), c_int64()
         written = 0  # frames yielded so far (gap filling)
+        decoded = 0  # frames the decoder gave
         started = False
         while True:
             sample = c_void_p()
@@ -473,8 +530,25 @@ class AudioReader:
                 if len(x):
                     yield x
                     written += len(x)
+                    decoded += len(x)
             if flags.value & READERF_ENDOFSTREAM:
+                if not decoded:
+                    self._nothing_decoded()
                 return
+
+    def _nothing_decoded(self) -> None:
+        """Raise when the stream ended before any audio in a file that lasts (see the class)."""
+        sec = _duration_sec(self._api, self._reader) if self._api is not None else None
+        if sec is None or sec < self.NOTHING_DECODED_SEC:
+            return
+        if self.aac_config == 0:
+            raise MfError(
+                f"Windows' AAC decoder gave no audio for {self.path} ({sec:.1f} s): its AAC "
+                "keeps the channel layout in a program config element (channelConfiguration 0), "
+                "which that decoder does not read. Convert the audio to mono, stereo or 5.1 "
+                "with another program first.")
+        raise MfError(f"Media Foundation decoded no audio from audio stream {self.stream_index} "
+                      f"of {self.path}, which lasts {sec:.1f} s")
 
     def _samples(self, sample: _Com) -> np.ndarray:
         buf = c_void_p()

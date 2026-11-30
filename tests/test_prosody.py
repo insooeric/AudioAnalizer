@@ -203,7 +203,6 @@ def test_prosody_stage_affect_flags_excited_turn_only():
     Prosody()(ctx)
     cfg = ctx.config.prosody
     aff = ctx.affect_by_speaker["SPK_00"]
-    assert aff.model_emotion is None
     assert aff.ema_window_sec == cfg.ema_window_sec
     assert aff.high_arousal_threshold == cfg.high_arousal_threshold
     bl = aff.baseline

@@ -380,7 +380,6 @@ class Prosody:
                 )
             )
         aff.arousal_timeline = frames
-        aff.model_emotion = None
         return aff
 
     @staticmethod

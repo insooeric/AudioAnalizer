@@ -162,6 +162,10 @@ class Lexicons:
         """Function words left out of keywords (stopwords.json)."""
         return self._list("stopwords", lang)
 
+    def usual_words(self, lang: str | None) -> list[str]:
+        """Words usual in a language that has no stopwords.json list (usual_words.json)."""
+        return self._list("usual_words", lang)
+
     def correction_markers(self, lang: str | None) -> list[str]:
         return self._list("correction_markers", lang)
 
@@ -184,6 +188,10 @@ class Lexicons:
     def has_lexicon(self, lang: str | None) -> bool:
         """True if at least a filler lexicon exists for the language (tier C)."""
         return bool(self.fillers(lang))
+
+    def languages_of(self, name: str) -> list[str]:
+        """The languages with an entry in `name`.json."""
+        return sorted(self._load(name))
 
     def languages(self) -> set[str]:
         langs: set[str] = set()

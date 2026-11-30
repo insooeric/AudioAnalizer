@@ -42,6 +42,7 @@ import itertools
 import re
 import string
 import threading
+import unicodedata
 import weakref
 import zlib
 from collections.abc import Callable
@@ -50,7 +51,7 @@ from pathlib import Path
 
 import numpy as np
 
-from audioanalizer import _cudagraph, _qwen_cu, _tokjson
+from audioanalizer import _cudagraph, _gqa, _qwen3_kernels, _qwen_cu, _tokjson
 from audioanalizer.pipeline.base import SttWord
 
 GRANITE_SPEECH_LANGUAGES = frozenset({"en", "fr", "de", "es", "pt", "ja"})
@@ -68,6 +69,12 @@ _QWEN_NAMES = {
 _CODE_ALIASES = {"tl": "fil"}  # canonical code -> Qwen's code
 QWEN3_ASR_LANGUAGES = frozenset(_QWEN_NAMES) | frozenset(_CODE_ALIASES)
 _QWEN_NAME_TO_CODE = {name.lower(): code for code, name in _QWEN_NAMES.items()}
+# ... and those of a model of its kind trained on more (Rumble's README: 45 languages)
+_MORE_NAMES = {"Reson8/Rumble-2-Flash": {
+    "af": "Afrikaans", "bn": "Bengali", "bs": "Bosnian", "ca": "Catalan", "ceb": "Cebuano",
+    "eu": "Basque", "hr": "Croatian", "is": "Icelandic", "lt": "Lithuanian", "lv": "Latvian",
+    "mt": "Maltese", "no": "Norwegian", "sq": "Albanian", "sr": "Serbian", "uk": "Ukrainian",
+}}
 ALIGNER_LANGUAGES = frozenset({"zh", "en", "yue", "fr", "de", "it", "ja", "ko", "pt", "ru", "es"})
 
 _GRANITE_LANGUAGE_NAMES = {
@@ -78,11 +85,24 @@ _GRANITE_MAX_KEYWORDS = 2000
 
 
 @dataclass
+class Drafted:
+    """What a smaller model wrote for a chunk (module ``drafts``), and what its audio encoder made
+    of it (frames, width), by which its CTC head times the larger one's words (``ctc.Timer``)."""
+
+    text: str
+    heard: np.ndarray | None = None
+    choices: object | None = None  # what else it thought of (``drafts.Choices``)
+    at: float = 0.0  # where in the chunk its first frame begins, s (``ctc.part``)
+
+
+@dataclass
 class LlmTranscript:
     text: str
     language: str | None  # canonical code the model reported; None when it reports none
     avg_logprob: float | None  # mean log-probability of the generated tokens
     n_tokens: int | None = None  # tokens generated (end-of-text included); None: unknown
+    # timed words, from a model that times them (Parakeet, a Qwen3-ASR with a CTC head)
+    words: list[WhisperWord] | None = None
 
 
 def torch_dtype_name(device: str) -> str:
@@ -150,16 +170,19 @@ def _from_pretrained(cls, repo: str, device: str, **kw):
     """`cls.from_pretrained(repo, **kw)` on `device` (see LOAD_ON_DEVICE); straight onto a
     CUDA device its weights are read by audioanalizer._fastload (the same bytes through
     pinned buffers, not through fresh pageable memory per weight). Its construction holds
-    audioanalizer._dtypelock's lock (torch's default dtype is one for the whole process)."""
-    from audioanalizer import _dtypelock
+    audioanalizer._dtypelock's lock (torch's default dtype is one for the whole process), and
+    needs none of torch's Python references (audioanalizer._metainit)."""
+    from audioanalizer import _dtypelock, _metainit
 
     _dtypelock.install()
+    _metainit.install()
     if _load_on_device(device):
         from audioanalizer import _fastload
 
-        with _fastload.engaged(device):
+        with _fastload.engaged(device), _metainit.making():
             return cls.from_pretrained(repo, device_map=device, **kw)
-    return cls.from_pretrained(repo, **kw).to(device)
+    with _metainit.making():
+        return cls.from_pretrained(repo, **kw).to(device)
 
 
 def _avg_logprob(model, out, n_new: int) -> float | None:
@@ -178,15 +201,21 @@ class _StepLogprobs:
     of the scores it is given. Generate runs it after its own processors, so it sees the
     scores greedy search takes the largest of: the value is the log-probability of the token
     taken, what ``compute_transition_scores(normalize_logits=True)`` gathers from stored
-    scores, without storing a vocabulary-sized row per step."""
+    scores, without storing a vocabulary-sized row per step. With `top` it keeps that many of the
+    likeliest tokens of every step too (log-probabilities, ids)."""
 
-    def __init__(self) -> None:
+    def __init__(self, top: int = 0) -> None:
         self.steps: list = []
+        self.best: list = []
+        self._top = top
         self._table: np.ndarray | None = None
 
     def __call__(self, input_ids, scores):
         torch = _torch()
-        self.steps.append(torch.log_softmax(scores.float(), dim=-1).amax(dim=-1))
+        lps = torch.log_softmax(scores.float(), dim=-1)
+        self.steps.append(lps.amax(dim=-1))
+        if self._top:
+            self.best.append(tuple(lps.topk(self._top, dim=-1)))
         self._table = None
         return scores
 
@@ -614,8 +643,9 @@ def _timestamp_rules(torch, proc, input_ids, scores, tb: int, eos: int, notimest
     return out
 
 
-# The one graph pool per device, shared with ecapa's language-ID graphs (see _cudagraph).
+# The one graph pool per device, shared with parakeet's (see _cudagraph).
 _graph_pool = _cudagraph.graph_pool
+_side_stream = _cudagraph.side_stream
 
 
 def _processors(items: list):
@@ -666,17 +696,30 @@ def _prompt_mask(torch, inputs):
     return mask
 
 
+def _cut(layer, window: list[int], key, value, *_args, **_kw):
+    """The update of a static cache's `layer` (a weak reference) of which the first window[0]
+    places are read."""
+    own = layer()
+    keys, values = type(own).update(own, key, value)
+    return keys[:, :, : window[0]], values[:, :, : window[0]]
+
+
 class _GraphStep:
     """One captured decoding step of a language model over a static key/value cache, for
     `rows` rows and `length` cache positions (see ``_GraphGreedy``). Its buffers keep their
-    addresses: ``load`` fills them for a decode, each ``graph.replay()`` runs one step."""
+    addresses: ``load`` fills them for a decode, each ``replay`` runs one step. `windows`: the
+    step is captured for these many positions of the cache too (as long as the tokens are within
+    them, it reads no more), and its attention copies nothing (module ``_gqa``). `top`: how many of
+    the likeliest tokens of a step it gives (`best`: log-probabilities, `best_ids`)."""
 
     def __init__(self, torch, lm, head, *, rows: int, length: int, eos: list[int], pad_id: int,
-                 remap: tuple[int, int] | None):
+                 remap: tuple[int, int] | None, windows: tuple[int, ...] = (), top: int = 0):
         from transformers import StaticCache
 
         dev = head.weight.device
-        self.rows, self.length = rows, length
+        self.rows, self.length, self.top = rows, length, top
+        self.best = torch.zeros((rows, top), dtype=torch.float32, device=dev)
+        self.best_ids = torch.zeros((rows, top), dtype=torch.long, device=dev)
         self.cache = StaticCache(config=lm.config, max_cache_len=length)
         self.tok = torch.full((rows, 1), pad_id, dtype=torch.long, device=dev)
         self.pos = torch.zeros((rows, 1), dtype=torch.long, device=dev)
@@ -686,19 +729,29 @@ class _GraphStep:
         self.eos = torch.tensor(eos, dtype=torch.long, device=dev)
         self.nxt = torch.zeros(rows, dtype=torch.long, device=dev)
         self.lp = torch.zeros(rows, dtype=torch.float32, device=dev)
+        window = [length]
+        if windows:
+            for layer in self.cache.layers:
+                layer.update = functools.partial(_cut, weakref.ref(layer), window)
 
         def step():
             ids = self.tok
             if remap is not None:
                 ids = torch.where(ids == remap[0], remap[1], ids)
             self.mask.index_fill_(3, self.wpos, True)
-            hidden = lm(input_ids=ids, attention_mask=self.mask, position_ids=self.pos,
+            mask = self.mask[..., : window[0]] if windows else self.mask
+            hidden = lm(input_ids=ids, attention_mask=mask, position_ids=self.pos,
                         past_key_values=self.cache, use_cache=True).last_hidden_state
             logits = head(hidden[:, -1:, :])[:, -1, :].float()
             # as generate's greedy step: argmax of the float32 scores, the pad token for a row
             # already finished, a row finished by an end token
             nxt = torch.where(self.live, logits.argmax(-1), pad_id)
-            self.lp.copy_(torch.log_softmax(logits, dim=-1).amax(dim=-1))
+            lps = torch.log_softmax(logits, dim=-1)
+            self.lp.copy_(lps.amax(dim=-1))
+            if top:
+                best, best_ids = lps.topk(top, dim=-1)
+                self.best.copy_(best)
+                self.best_ids.copy_(best_ids)
             self.live.logical_and_(~(nxt[:, None] == self.eos[None, :]).any(-1))
             self.nxt.copy_(nxt)
             self.tok.copy_(nxt[:, None])
@@ -707,15 +760,27 @@ class _GraphStep:
 
         # warm-up on a side stream (allocations, kernel selection), then the capture; the
         # warm-up's writes are overwritten by every load
-        side = torch.cuda.Stream(device=dev)
-        side.wait_stream(torch.cuda.current_stream(dev))
-        with torch.cuda.stream(side):
-            for _ in range(2):
-                step()
-        torch.cuda.current_stream(dev).wait_stream(side)
-        self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph, pool=_graph_pool(torch, dev)):
-            step()
+        self.graphs = []  # (the positions it reads, the step), the shortest first
+        with _gqa.grouped() if windows else contextlib.nullcontext():
+            for places in sorted({*(w for w in windows if w < length), length}):
+                window[0] = places
+                side = _side_stream(torch, dev)
+                side.wait_stream(torch.cuda.current_stream(dev))
+                with torch.cuda.stream(side):
+                    for _ in range(2):
+                        for layer in self.cache.layers:  # within the window
+                            layer.cumulative_length.fill_(0)
+                        self.wpos.fill_(0)
+                        step()
+                torch.cuda.current_stream(dev).wait_stream(side)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=_graph_pool(torch, dev)):
+                    step()
+                self.graphs.append((places, graph))
+
+    def replay(self, place: int) -> None:
+        """The step whose tokens are at `place` of the cache."""
+        next(g for w, g in self.graphs if w > place).replay()
 
     def load(self, torch, prefill, mask, first, n: int) -> None:
         """The prompt's cache (`prefill`, a DynamicCache of `n` positions), its 2-D attention
@@ -741,15 +806,15 @@ class _GraphStep:
         self.mask.zero_()
         self.wpos.fill_(n)
 
-    def load_row(self, j: int, prefill, mask, first, n: int) -> None:
-        """Row `j`: one prompt prefilled alone (`prefill`, a DynamicCache of one row; `mask`
-        its 2-D attention mask [1, n_j]), right-aligned in the first `n` slots, and its first
+    def load_row(self, j: int, prefill, mask, first, n: int, k: int = 0) -> None:
+        """Row `j`: one prompt (its 2-D attention mask `mask` [1, n_j]), the last n_j positions of
+        row `k` of `prefill` (a DynamicCache), right-aligned in the first `n` slots, and its first
         generated token (`first`, [1]). Its positions go on from the prompt's last + 1, as in
         ``load`` of the prompt alone."""
         n_j = int(mask.shape[-1])
         for mine, theirs in zip(self.cache.layers, prefill.layers, strict=True):
-            mine.keys[j, :, n - n_j:n].copy_(theirs.keys[0])
-            mine.values[j, :, n - n_j:n].copy_(theirs.values[0])
+            mine.keys[j, :, n - n_j:n].copy_(theirs.keys[k, :, -n_j:])
+            mine.values[j, :, n - n_j:n].copy_(theirs.values[k, :, -n_j:])
             mine.cumulative_length.fill_(n)
         m = mask[0].to(self.mask.dtype)
         self.mask[j, 0, 0, n - n_j:n] = m
@@ -798,6 +863,26 @@ class _GraphGreedy:
     # opt-llm-mem-r2 (2026-11-17): Granite at 4 rows x 1024 positions held 336 MB of cache
     # against one row's 82 MB, past the +5 % CUDA rule on items peaking in the Granite phase
     ROW_BUDGET = 160 * 2**20
+    # how many positions past the prompts the shorter graphs of a step read (``_GraphStep``'s
+    # windows; they and its attention without copies are a small model's, whose rows' caches are
+    # most of what a step reads: ``QwenAsr.SMALL_WINDOWS``)
+    WINDOWS: tuple[int, ...] = ()
+    # positions (padding included) of the prompts read together: the audio encoder's convolutions
+    # of eight clips of 30 s took 1.4 GB (Rumble-2-Flash, drafts-many, 2026-11-24)
+    TOGETHER_POSITIONS = 2048
+    # how many of the likeliest tokens of every step ``decode_rows`` tells (``drafts.Choices``)
+    TOP = 0
+    # whether ``decode_rows`` of prompts it can join writes each text where it has come to (module
+    # ``flow``); a small model's
+    FLOW = False
+
+    def _joinable(self, lengths: list[int], most: int) -> int:
+        """How many of the next prompts (their lengths, in order; at least one) are read together."""
+        k, n = 1, lengths[0]
+        while k < min(most, len(lengths)) and (k + 1) * max(n, lengths[k]) <= self.TOGETHER_POSITIONS:
+            n = max(n, lengths[k])
+            k += 1
+        return k
 
     def _position_bytes(self) -> int | None:
         """Bytes of one row's cache position (keys and values of every layer); None when the
@@ -842,6 +927,8 @@ class _GraphGreedy:
         self.lm, self.head = model.model.language_model, model.lm_head
         self.eos, self.pad_id, self.remap = sorted(eos), int(pad_id), remap
         self.steps: dict[int, _GraphStep] = {}
+        self._pass = None  # what reads a draft (module drafts)
+        self._flow = None  # what writes many texts (module flow)
 
     @staticmethod
     def usable(model) -> bool:
@@ -854,7 +941,8 @@ class _GraphGreedy:
         except Exception:  # noqa: BLE001 - a model without these parts decodes through generate
             return False
 
-    def _step(self, torch, b: int, need: int) -> _GraphStep:
+    def _step(self, torch, b: int, need: int, n: int = 0) -> _GraphStep:
+        """The step for `b` rows of `need` positions, `n` of them the prompts'."""
         length = self._aligned(need)
         batched = [r for r in self.steps if r > 1]
         if b == 1 and not batched:
@@ -862,7 +950,7 @@ class _GraphGreedy:
         else:  # a batched step also takes smaller batches and single prompts, in its spare rows
             rows = min((r for r in batched if r >= b), default=b)
         old = self.steps.get(rows)
-        if old is not None and old.length >= length:
+        if old is not None and old.length >= length and (not self.TOP or old.top >= self.TOP):
             return old
         old = None
         # freed before the new one is captured (no reference left here either): a step of this
@@ -875,39 +963,150 @@ class _GraphGreedy:
             length = max(length, self.steps.pop(r).length)
         # a larger step grown longer could pass ROW_BUDGET: then only as many rows as it allows
         rows = max(b, min(rows, self._row_cap(length)))
+        more: dict = {"windows": tuple(self._aligned(n + k) for k in self.WINDOWS)} if self.WINDOWS else {}
+        if self.TOP:
+            more["top"] = self.TOP
         self.steps[rows] = _GraphStep(torch, self.lm, self.head, rows=rows, length=length,
-                                      eos=self.eos, pad_id=self.pad_id, remap=self.remap)
+                                      eos=self.eos, pad_id=self.pad_id, remap=self.remap, **more)
         return self.steps[rows]
 
-    def decode(self, generate, inputs: dict, mask, *, max_new_tokens: int
+    def _drafting(self, torch, need: int, rows: int = 1):
+        """The pass that reads the drafts of `rows` texts, for `need` positions and its own last
+        tokens past them."""
+        from audioanalizer.pipeline.stages import drafts
+
+        length = self._aligned(need + drafts.WIDTH)
+        if self._pass is None or self._pass.length < length or self._pass.rows < rows:
+            self._pass = None  # freed before the new one is captured (``_step``)
+            self._pass = drafts.Pass(torch, self.lm, self.head, rows=rows, length=length,
+                                     pad_id=self.pad_id, remap=self.remap)
+        return self._pass
+
+    def flows(self, prompts: int, max_new_tokens: int) -> bool:
+        """Whether module ``flow`` writes so many texts (their prompts are put where the model is as
+        they are read)."""
+        return self.FLOW and prompts > 1 and max_new_tokens > 1
+
+    def _flowing(self, torch, rows: int, length: int):
+        """The step of module ``flow`` for `rows` texts of `length` places, or the last one if it
+        has those places and nearly as many rows."""
+        from audioanalizer.pipeline.stages import flow
+
+        length = self._aligned(length)
+        old = self._flow
+        if old is None or old.length < length or old.rows < flow.ENOUGH * rows or old.top < self.TOP:
+            old = self._flow = None  # freed before the new one is captured (``_step``)
+            old = self._flow = flow.Step(torch, self.lm, self.head, rows=rows, length=length,
+                                         pad_id=self.pad_id, remap=self.remap, top=self.TOP)
+        return old
+
+    @staticmethod
+    def _prefill(generate, inputs: dict, mask, first_steps: _StepLogprobs | None = None):
+        """The first tokens [b] after the prompts of `inputs` (`mask`: their 2-D attention mask),
+        their log-probabilities and the prompts' key/value cache."""
+        first_steps = first_steps or _StepLogprobs()
+        out = generate(**inputs, max_new_tokens=1, do_sample=False, num_beams=1,
+                       logits_processor=_processors([first_steps]), return_dict_in_generate=True)
+        prefill = out.past_key_values
+        if prefill is None or int(prefill.get_seq_length()) != int(mask.shape[-1]):
+            raise RuntimeError("the prefill cache does not hold the prompt")
+        return out.sequences[:, -1], first_steps.steps[0], prefill
+
+    def decode(self, generate, inputs: dict, mask, *, max_new_tokens: int,
+               draft: list[int] | None = None, say: Callable | None = None,
                ) -> list[tuple[list[int], float | None]]:
         """The rows of `inputs` (generate's keyword arguments; `mask` their 2-D attention
         mask) decoded greedily: per row its tokens up to and with its first end token (at most
-        `max_new_tokens`) and their mean log-probability (non-finite steps left out)."""
+        `max_new_tokens`) and their mean log-probability (non-finite steps left out). `draft`: the
+        tokens a smaller model wrote for a single row, and `say` what it has to say of others
+        (module ``drafts``)."""
         torch = _torch()
-        first_steps = _StepLogprobs()
-        out = generate(**inputs, max_new_tokens=1, do_sample=False, num_beams=1,
-                       logits_processor=_processors([first_steps]), return_dict_in_generate=True)
-        first = out.sequences[:, -1]
+        first, first_lps, prefill = self._prefill(generate, inputs, mask)
         b, n = mask.shape
-        prefill = out.past_key_values
-        if prefill is None or int(prefill.get_seq_length()) != n:
-            raise RuntimeError("the prefill cache does not hold the prompt")
-        toks, lps = [first], [first_steps.steps[0]]
+        toks, lps = [first], [first_lps]
+        if b == 1 and max_new_tokens > 1 and (draft is not None or self._pass is not None) and bool(mask.all()):
+            from audioanalizer.pipeline.stages import drafts
+
+            step = self._drafting(torch, n + max_new_tokens)
+            step.load(0, prefill, n)
+            del prefill
+            return [self._written(drafts.write(step, torch, drafts.Text(
+                int(first[0]), float(first_lps[0]), draft or [], n, ends=set(self.eos),
+                room=max_new_tokens, say=say)))]
         if max_new_tokens > 1:
-            step = self._step(torch, b, n + max_new_tokens)
+            step = self._step(torch, b, n + max_new_tokens, n)
             step.load(torch, prefill, mask, first, n)
-            del out, prefill
-            for _ in range(max_new_tokens - 1):
+            del prefill
+            for k in range(max_new_tokens - 1):
                 if not bool(step.live[:b].any()):
                     break
-                step.graph.replay()
+                step.replay(n + k)
                 toks.append(step.nxt[:b].clone())
                 lps.append(step.lp[:b].clone())
         return self._rows(torch, toks, lps)
 
+    @staticmethod
+    def _written(text) -> tuple[list[int], float | None]:
+        """A drafts.Text as ``decode`` returns a row."""
+        vals = np.asarray(text.lps, dtype=np.float32)
+        vals = vals[np.isfinite(vals)]
+        return text.ids, float(vals.mean()) if vals.size else None
+
+    def decode_drafted(self, generate, join, prompts: list[tuple[dict, object]], drafted: list[list[int]],
+                       *, max_new_tokens: int, says: list[Callable | None] | None = None,
+                       ) -> list[tuple[list[int], float | None] | None]:
+        """``decode`` of several prompts, each by its draft (a smaller model's tokens, module
+        ``drafts``), several in a pass; None for one whose text goes far past its draft. `join`
+        makes one batch of some of the prompts."""
+        from collections import deque
+
+        from audioanalizer.pipeline.stages import drafts
+
+        torch = _torch()
+        ends = set(self.eos)
+        lengths = [int(mask.shape[-1]) for _inputs, mask in prompts]
+        rooms = [drafts.room(d, max_new_tokens) for d in drafted]
+        needs = [n + m for n, m in zip(lengths, rooms, strict=True)]
+        results: list[tuple[list[int], float | None] | None] = [None] * len(prompts)
+        for rows, group in drafts.groups(needs, self._position_bytes(), lambda n: self._aligned(n + drafts.WIDTH)):
+            step = self._drafting(torch, max(needs[k] for k in group), rows)
+            waiting, ready, texts = deque(group), deque(), {}  # ready: their prompts read, not in a row
+            while waiting or ready or texts:
+                for r in range(step.rows):
+                    if r in texts:
+                        continue
+                    if waiting and not ready:
+                        some = self._joinable([lengths[k] for k in itertools.islice(waiting, drafts.TOGETHER)],
+                                              min(drafts.TOGETHER, rows))
+                        taken = [waiting.popleft() for _ in range(some)]
+                        inputs, mask = prompts[taken[0]] if some == 1 else join([prompts[k] for k in taken])
+                        firsts, first_lps, prefill = self._prefill(generate, inputs, mask)
+                        ready.extend((k, first, lp, prefill, j) for j, (k, first, lp) in enumerate(
+                            zip(taken, firsts.tolist(), first_lps.tolist(), strict=True)))
+                        del prefill
+                    if not ready:
+                        break
+                    k, first, lp, prefill, j = ready.popleft()
+                    step.load(r, prefill, lengths[k], j)
+                    texts[r] = (k, drafts.Text(first, lp, drafted[k], lengths[k], ends=ends, room=rooms[k],
+                                               say=says[k] if says else None))
+                    del prefill  # the last of those read together lets go of their cache
+                for r, (k, text) in list(texts.items()):
+                    if text.done:
+                        if text.ended or rooms[k] == max_new_tokens:
+                            results[k] = self._written(text)
+                        del texts[r]
+                if not texts:
+                    continue
+                asked = [texts[r][1].next() if r in texts else ([], 0, []) for r in range(step.rows)]
+                got = step.run(torch, *(list(part) for part in zip(*asked, strict=True)))
+                for r, (_k, text) in texts.items():
+                    text.take(*got[r])
+        return results
+
     def decode_rows(self, generate, prompts: list[tuple[dict, object]], *, max_new_tokens: int,
-                    longest_first: bool = False) -> list[tuple[list[int], float | None]]:
+                    longest_first: bool = False, join=None, together: int = 1,
+                    ) -> list[tuple[list[int], float | None]]:
         """``decode`` of several prompts ((generate's keyword arguments, 2-D attention mask)
         each, as ``decode`` takes one) at once, as ``decode`` returns them. Each prompt's
         prefill runs alone, as its own ``decode`` runs it (the same first token, log-probability
@@ -919,54 +1118,72 @@ class _GraphGreedy:
         `longest_first`, longest prompt first (stable; stt.llm_sort_rows): a group steps until
         its longest row ends, and a speech LLM's prompt holds its clip's audio, so clips of
         about the same length, which write about as many tokens, share their steps. The
-        results come back in the order given either way."""
+        results come back in the order given either way. With `join` (which makes one batch of
+        some of the prompts) the prefills of `together` prompts run together, and with ``FLOW`` the
+        texts begin and end each on its own (module ``flow``). With ``TOP`` each
+        result has two parts more: the log-probabilities and the ids of the likeliest tokens at
+        every one of its own ((tokens, TOP) each)."""
         lengths = [int(mask.shape[-1]) for _inputs, mask in prompts]
         order = list(range(len(prompts)))
         if longest_first:
             order.sort(key=lambda k: -lengths[k])
         results: list = [None] * len(prompts)
+        if join is not None and self.flows(len(prompts), max_new_tokens):
+            from audioanalizer.pipeline.stages import flow
+
+            return flow.decode(self, _torch(), generate, join, prompts,
+                               max_new_tokens=max_new_tokens, together=together)
         i = 0
         while i < len(order):
             r = self.next_group([lengths[k] for k in order[i:]], max_new_tokens)
             group = order[i:i + r]
-            rows = self._decode_group(generate, [prompts[k] for k in group], max_new_tokens=max_new_tokens)
+            rows = self._decode_group(generate, [prompts[k] for k in group], max_new_tokens=max_new_tokens,
+                                      **({"join": join, "together": together} if join is not None else {}))
             for k, row in zip(group, rows, strict=True):
                 results[k] = row
             i += r
         return results
 
-    def _decode_group(self, generate, prompts: list[tuple[dict, object]], *, max_new_tokens: int
-                      ) -> list[tuple[list[int], float | None]]:
+    def _decode_group(self, generate, prompts: list[tuple[dict, object]], *, max_new_tokens: int,
+                      join=None, together: int = 1) -> list[tuple]:
         torch = _torch()
         b = len(prompts)
         n = max(int(mask.shape[-1]) for _inputs, mask in prompts)
-        step = self._step(torch, b, n + max_new_tokens) if max_new_tokens > 1 else None
+        step = self._step(torch, b, n + max_new_tokens, n) if max_new_tokens > 1 else None
         if step is not None:
             step.begin_rows(n)
-        firsts, first_lps = [], []
-        for j, (inputs, mask) in enumerate(prompts):
-            first_steps = _StepLogprobs()
-            out = generate(**inputs, max_new_tokens=1, do_sample=False, num_beams=1,
-                           logits_processor=_processors([first_steps]), return_dict_in_generate=True)
-            first = out.sequences[:, -1]
-            prefill = out.past_key_values
-            if prefill is None or int(prefill.get_seq_length()) != int(mask.shape[-1]):
-                raise RuntimeError("the prefill cache does not hold the prompt")
+        firsts, first_lps, begun = [], [], []
+        lengths, at = [int(mask.shape[-1]) for _inputs, mask in prompts], 0
+        while at < b:
+            some = prompts[at: at + self._joinable(lengths[at:], together)]
+            inputs, mask = some[0] if len(some) == 1 else join(some)
+            scores = _StepLogprobs(self.TOP)
+            first, lp, prefill = self._prefill(generate, inputs, mask, scores)
+            begun.extend(scores.best)
             if step is not None:
-                step.load_row(j, prefill, mask, first, n)
-            del out, prefill
+                for k, (_inputs, own) in enumerate(some):
+                    step.load_row(at + k, prefill, own, first[k:k + 1], n, k)
+            del prefill
+            at += len(some)
             firsts.append(first)
-            first_lps.append(first_steps.steps[0])
+            first_lps.append(lp)
         toks, lps = [torch.cat(firsts)], [torch.cat(first_lps)]
+        best = [tuple(map(torch.cat, zip(*begun, strict=True)))] if begun else []
         if step is not None:
             step.fill_spare(b, n)
-            for _ in range(max_new_tokens - 1):
+            for k in range(max_new_tokens - 1):
                 if not bool(step.live[:b].any()):
                     break
-                step.graph.replay()
+                step.replay(n + k)
                 toks.append(step.nxt[:b].clone())
                 lps.append(step.lp[:b].clone())
-        return self._rows(torch, toks, lps)
+                if best:
+                    best.append((step.best[:b].clone(), step.best_ids[:b].clone()))
+        rows = self._rows(torch, toks, lps)
+        if best:
+            told = [torch.stack(part, dim=1).cpu().numpy() for part in zip(*best, strict=True)]
+            rows = [(*row, *(part[j, : len(row[0])] for part in told)) for j, row in enumerate(rows)]
+        return rows
 
     def _rows(self, torch, toks: list, lps: list) -> list[tuple[list[int], float | None]]:
         """Per row: its tokens up to and with its first end token, their mean log-probability
@@ -1193,9 +1410,111 @@ class QwenAsr(_GraphDecoding):
     # opt-llm-sweep, Granite 14 of 14), and on FLEURS Korean one such difference was a real error
     # (쓰여졌다 -> 수여졌다: 254 errors against 253 over the quick suite)
     BATCH_AHEAD = 1
+    # a small one with a CTC head (Rumble-2-Flash): how many chunks it is given together (those of
+    # an hour; the longest first), what the caches of those decoded together may hold
+    # (``_GraphGreedy.ROW_BUDGET``; it has the GPU to itself), and its steps' shorter graphs
+    SMALL_BATCH_AHEAD = 256
+    SMALL_ROW_BUDGET = 1000 * 2**20
+    SMALL_WINDOWS = (96, 224)
+    SMALL_TOGETHER = 8  # prompts read together
+    SMALL_FLOW = True  # its texts begin and end each on its own (module flow)
+    draft_weight = 0.0  # what a draft's model has to say weighs (stt.draft_weight, module ``drafts``)
+    ctc = None  # its CTC head (module ctc), which times its words
+    names = _QWEN_NAMES  # of the languages it can be told
+    _post: list | None = None  # what the head reads of the audio of the prompts being read
 
     def __init__(self, processor, model, device: str):
         self.processor, self.model, self.device = processor, model, device
+        self._bytes: dict[int, bytes] = {}  # ``_token_bytes``
+
+    def _listen(self, head) -> None:
+        """Let the CTC head `head` time the words this model writes."""
+        self.ctc, self.BATCH_AHEAD = head, self.SMALL_BATCH_AHEAD
+        post = next(m for n, m in self.model.named_modules() if n.endswith("audio_tower.ln_post"))
+        me = weakref.ref(self)
+
+        def keep(_module, _args, out):
+            if (own := me()) is not None and own._post is not None:
+                own._post.append(out.detach())  # some of the prompts' at a time (``_qwen_cu``)
+
+        post.register_forward_hook(keep)
+
+    def _greedy_decoder(self) -> _GraphGreedy | None:
+        greedy = super()._greedy_decoder()
+        if greedy is not None and self.ctc is not None:
+            greedy.ROW_BUDGET, greedy.WINDOWS = self.SMALL_ROW_BUDGET, self.SMALL_WINDOWS
+            greedy.FLOW = self.SMALL_FLOW
+        return greedy
+
+    def _padding(self) -> dict[str, tuple[str, float]]:
+        """How the processor pads a batch (``_pad_batch``)."""
+        tok = self.processor.tokenizer
+        pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+        return {"input_ids": ("left", pad_id), "attention_mask": ("left", 0),
+                "input_features": ("right", float(getattr(
+                    self.processor.feature_extractor, "padding_value", 0.0))),
+                "input_features_mask": ("right", 0)}
+
+    def _joined(self, prompts: list[tuple[dict, object]]) -> tuple[dict, object]:
+        """The inputs of several prompts as one batch's, padded as the processor pads a batch, and
+        its 2-D attention mask."""
+        batch = _pad_batch(_torch(), [inputs for inputs, _mask in prompts], self._padding())
+        there = {key: value.to(self.model.device) for key, value in batch.items()}
+        mask = batch.get("input_features_mask")
+        if mask is not None:
+            _qwen_cu.remember(self.model, mask.cpu(), there["input_features_mask"])
+        return there, there["attention_mask"]
+
+    def _heard(self) -> tuple[Callable, Callable, dict[int, np.ndarray]]:
+        """The model's generate, ``_joined``, and what its CTC head (if any) reads of the audio of
+        the prompts given to it, (frames, width) by the id() of their features."""
+        heard: dict[int, np.ndarray] = {}
+        if self.ctc is None:
+            return self.model.generate, self._joined, heard
+        members: dict[int, list[int]] = {}  # a batch's features -> its prompts'
+
+        def join(prompts):
+            inputs, mask = self._joined(prompts)
+            members[id(inputs.get("input_features"))] = [id(m.get("input_features")) for m, _ in prompts]
+            return inputs, mask
+
+        def generate(**inputs):
+            self._post = []
+            try:
+                out = self.model.generate(**inputs)
+            finally:
+                heads, self._post = self._post, None
+            if heads:
+                post = np.concatenate([h.float().reshape(-1, h.shape[-1]).cpu().numpy() for h in heads])
+                own = members.pop(id(inputs.get("input_features")), None)
+                if own is None:
+                    heard[id(inputs.get("input_features"))] = post
+                else:  # the encoder gives the prompts' frames one after the other
+                    frames = (inputs["input_ids"] == self.model.config.audio_token_id).sum(-1).tolist()
+                    if sum(frames) == len(post):
+                        heard.update(zip(own, np.split(post, np.cumsum(frames)[:-1]), strict=True))
+            return out
+
+        return generate, join, heard
+
+    def _timed(self, got: LlmTranscript, new, heard: np.ndarray | None) -> LlmTranscript:
+        """The transcript of the generated tokens `new`, its words timed by the CTC head where
+        that can be done."""
+        if self.ctc is None or heard is None or not got.text:
+            return got
+        from audioanalizer.pipeline.stages import ctc
+
+        tok = self.processor.tokenizer
+        ids = [int(t) for t in (new[0] if getattr(new, "ndim", 1) == 2 else new)]
+        special = set(tok.all_special_ids) | _eos_ids(self.model, tok)
+        begin = tok.convert_tokens_to_ids("<asr_text>")  # after the language, if it wrote that
+        if begin in ids:
+            ids = ids[len(ids) - ids[::-1].index(begin):]
+        ids = [t for t in ids if t not in special]
+        words = ctc.words(self.ctc, heard, ids, tok, unspaced=got.language in _UNSPACED_LANGUAGES)
+        if words and "".join(w.text for w in words).strip() == got.text:
+            got.words = as_units(words, got.language)
+        return got
 
     @classmethod
     def load(cls, repo: str, *, device: str, cache_dir: Path, offline: bool) -> QwenAsr:
@@ -1209,21 +1528,35 @@ class QwenAsr(_GraphDecoding):
         )
         _tokjson.install()  # tokenizer.json's added tokens read from its head (no added_tokens_decoder)
         _qwen_cu.install()  # its audio encoder's attention windows made on the CPU (audioanalizer._qwen_cu)
+        _qwen3_kernels.install()  # its language model's small steps as kernels of ours
         processor = transformers.AutoProcessor.from_pretrained(repo, **kw)
         model = _from_pretrained(model_cls, repo, device, dtype=dtype, **kw)
         model.eval()
-        return cls(processor, model, device)
+        made = cls(processor, model, device)
+        more = _MORE_NAMES.get(repo)
+        if more:
+            from transformers.models.qwen3_asr import processing_qwen3_asr
 
-    def _inputs(self, clip: np.ndarray, language: str | None, keywords: list[str]):
-        """The processor's inputs for one clip, and the language name it is forced to."""
+            processing_qwen3_asr.LANGUAGE_CODE_TO_NAME.update(more)  # it refuses other names
+            made.names = {**_QWEN_NAMES, **more}
+        from audioanalizer.pipeline.stages import ctc
+
+        head = ctc.Head.beside(repo, cache_dir)
+        if head is not None:
+            made._listen(head)
+        return made
+
+    def _inputs(self, clip: np.ndarray, language: str | None, keywords: list[str], placed: bool = True):
+        """The processor's inputs for one clip, where the model is (`placed`; else ``_joined`` puts
+        them there), and the language name it is forced to."""
         code = _CODE_ALIASES.get(language or "", language)
-        forced = _QWEN_NAMES.get(code or "")
+        forced = self.names.get(code or "")
         context = ("Vocabulary: " + ", ".join(keywords) + ".") if keywords else None
         inputs = self.processor.apply_transcription_request(
             audio=np.ascontiguousarray(clip, dtype=np.float32), language=forced, prompt=context
         )
         mask = inputs.get("input_features_mask")  # before the move: its windows made on the CPU
-        inputs = inputs.to(self.model.device, self.model.dtype)
+        inputs = inputs.to(self.model.device if placed else "cpu", self.model.dtype)
         _qwen_cu.remember(self.model, mask, inputs.get("input_features_mask"))
         return inputs, forced
 
@@ -1233,35 +1566,153 @@ class QwenAsr(_GraphDecoding):
         parsed = self.processor.decode(new, return_format="parsed")
         parsed = parsed[0] if isinstance(parsed, list) else parsed
         reported = parsed.get("language") or forced
-        lang = qwen_language_code(reported) if reported else None
+        lang = qwen_language_code(reported, self.names if forced else _QWEN_NAMES) if reported else None
         return LlmTranscript(str(parsed.get("transcription") or "").strip(), lang, avg_logprob,
                              n_new)
 
+    def timer(self):
+        """What times the words of a text by what this model heard (``ctc.Timer``); None without a
+        CTC head."""
+        from audioanalizer.pipeline.stages import ctc
+
+        return ctc.Timer(self.ctc, self.processor.tokenizer) if self.ctc is not None else None
+
+    def drafts(
+        self, clips: list[np.ndarray], sr: int, *, languages: list[str | None], told: list[bool],
+        max_new_tokens: int, hear: list[bool] | None = None, say: bool = False,
+    ) -> list[Drafted]:
+        """What this model writes for the clips, told their `languages`, as a larger one of its
+        kind would write it that is `told` the language or not (module ``drafts``; as text: the
+        two's tokens have other numbers), with what its CTC head hears of those `hear` asks for,
+        and with `say` what else it thought of (``drafts.Choices``); "" each without the graph
+        decoder."""
+        from audioanalizer.pipeline.stages import drafts, flow
+
+        torch, _dtype = _runtime(self.device)
+        greedy = self._greedy_decoder()
+        out = [Drafted("") for _ in clips]
+        if greedy is None:
+            return out
+        greedy.ROW_BUDGET, greedy.TOP = drafts.ROW_BUDGET, drafts.CHOICES if say else 0
+        wanted = hear is not None and any(hear) and self.ctc is not None
+        order = sorted(range(len(clips)), key=lambda k: -len(clips[k]))
+        many = flow.CLIPS if greedy.FLOW else drafts.CLIPS
+        for at in range(0, len(order), many):
+            group = order[at: at + many]
+            placed = not greedy.flows(len(group), max_new_tokens)
+            made = [self._inputs(clips[k], languages[k], [], placed) for k in group]
+            generate, join, heard = self._heard() if wanted else (self.model.generate, self._joined, {})
+            with torch.inference_mode():
+                rows = greedy.decode_rows(
+                    generate, [(dict(m), _prompt_mask(torch, m)) for m, _ in made],
+                    max_new_tokens=max_new_tokens, join=join, together=self.SMALL_TOGETHER)
+            for k, (new, _lp, *best), (m, forced) in zip(group, rows, made, strict=True):
+                name = "" if told[k] or forced is None else f"language {forced}<asr_text>"
+                frames = heard.get(id(m.get("input_features"))) if wanted and hear[k] else None
+                out[k] = Drafted(name + self.processor.tokenizer.decode(new, skip_special_tokens=True),
+                                 None if frames is None else frames.astype(np.float16),
+                                 self._choices(new, *best) if best and forced is not None else None)
+        return out
+
+    def _token_bytes(self, token: int) -> bytes:
+        """What a token writes; ``drafts.Choices.END`` for one that ends the text."""
+        from audioanalizer.pipeline.stages import drafts
+
+        got = self._bytes.get(token)
+        if got is None:
+            tok = self.processor.tokenizer
+            if token in _eos_ids(self.model, tok):
+                got = drafts.Choices.END
+            else:
+                alphabet = _char_bytes()
+                piece = str(tok.convert_ids_to_tokens(token) or "")
+                got = (bytes(alphabet[c] for c in piece) if all(c in alphabet for c in piece)
+                       else piece.encode("utf-8"))
+            self._bytes[token] = got
+        return got
+
+    def _choices(self, new: list[int], lps: np.ndarray, ids: np.ndarray):
+        """What this model thought of at each place of its text: the likeliest tokens there
+        (log-probabilities and ids, a row for each token of `new`)."""
+        from audioanalizer.pipeline.stages import drafts
+
+        said, at = b"", {}
+        for token, place_lps, place_ids in zip(new, lps.tolist(), ids.tolist(), strict=True):
+            at[len(said)] = ([self._token_bytes(i) for i in place_ids], place_lps)
+            wrote = self._token_bytes(token)
+            said += b"" if wrote == drafts.Choices.END else wrote
+        return drafts.Choices(said, at)
+
+    def _draft(self, drafted: Drafted) -> tuple[list[int], Callable | None]:
+        """A draft's tokens, and what its model has to say of others (``drafts.Choices.say``)."""
+        tok = self.processor.tokenizer
+        ids = tok.encode(drafted.text, add_special_tokens=False)
+        if drafted.choices is None or not self.draft_weight:
+            return ids, None
+        begins = tok.convert_tokens_to_ids("<asr_text>")
+        name = ids.index(begins) + 1 if begins in ids else 0
+        return ids, drafted.choices.say([self._token_bytes(i) for i in ids], name,
+                                        self.draft_weight, self._token_bytes)
+
     def transcribe(
         self, clip: np.ndarray, sr: int, *, language: str | None, keywords: list[str],
-        max_new_tokens: int,
+        max_new_tokens: int, draft: Drafted | None = None,
     ) -> LlmTranscript:
         torch, _dtype = _runtime(self.device)
         inputs, forced = self._inputs(clip, language, keywords)
         n_in = inputs["input_ids"].shape[-1]
         greedy = self._greedy_decoder()
+        generate, _join, heard = self._heard()
         if greedy is not None:
+            ahead, say = self._draft(draft) if draft is not None and draft.text else (None, None)
             try:
                 with torch.inference_mode():
                     ((new, lp),) = greedy.decode(
-                        self.model.generate, dict(inputs), _prompt_mask(torch, inputs),
-                        max_new_tokens=max_new_tokens)
-                return self._result(new, len(new), forced, lp)
+                        generate, dict(inputs), _prompt_mask(torch, inputs),
+                        max_new_tokens=max_new_tokens, draft=ahead, say=say)
+                return self._timed(self._result(new, len(new), forced, lp), new,
+                                   heard.get(id(inputs.get("input_features"))))
             except Exception as exc:  # noqa: BLE001 - decoded through generate instead
                 self._greedy_failed(exc)
         with torch.inference_mode():
-            out = self.model.generate(
+            out = generate(
                 **inputs, max_new_tokens=max_new_tokens, do_sample=False,
                 output_scores=True, return_dict_in_generate=True,
             )
         new = out.sequences[:, n_in:]
-        return self._result(new, int(new.shape[-1]), forced,
-                            _avg_logprob(self.model, out, new.shape[-1]))
+        got = self._result(new, int(new.shape[-1]), forced,
+                           _avg_logprob(self.model, out, new.shape[-1]))
+        return self._timed(got, new, heard.get(id(inputs.get("input_features"))))
+
+    def transcribe_drafted(
+        self, clips: list[np.ndarray], sr: int, *, languages: list[str | None],
+        keywords: list[str], max_new_tokens: int, drafted: list[Drafted],
+    ) -> list[LlmTranscript | None]:
+        """``transcribe`` of several clips, each by its draft, several in a pass (module
+        ``drafts``); None for one to be read alone: without a draft, or far longer than it."""
+        from audioanalizer.pipeline.stages import drafts
+
+        torch, _dtype = _runtime(self.device)
+        greedy = self._greedy_decoder()
+        out: list[LlmTranscript | None] = [None] * len(clips)
+        if greedy is None:
+            return out
+        order = sorted((k for k, d in enumerate(drafted) if d.text), key=lambda k: -len(clips[k]))
+        generate, join, heard = self._heard()
+        for at in range(0, len(order), drafts.CLIPS):
+            group = order[at: at + drafts.CLIPS]
+            made = [self._inputs(clips[k], languages[k], keywords) for k in group]
+            ahead, says = zip(*(self._draft(drafted[k]) for k in group), strict=True)
+            with torch.inference_mode():
+                rows = greedy.decode_drafted(
+                    generate, join, [(dict(m), _prompt_mask(torch, m)) for m, _ in made],
+                    list(ahead), max_new_tokens=max_new_tokens, says=list(says))
+            for k, row, (inputs, forced) in zip(group, rows, made, strict=True):
+                if row is not None:
+                    new, lp = row
+                    out[k] = self._timed(self._result(new, len(new), forced, lp), new,
+                                         heard.get(id(inputs.get("input_features"))))
+        return out
 
     def transcribe_many(
         self, clips: list[np.ndarray], sr: int, *, languages: list[str | None],
@@ -1283,26 +1734,29 @@ class QwenAsr(_GraphDecoding):
                     for c, lang in zip(clips, languages, strict=True)]
         torch, _dtype = _runtime(self.device)
         tok = self.processor.tokenizer
-        made = [self._inputs(c, lang, keywords) for c, lang in zip(clips, languages, strict=True)]
         greedy = self._greedy_decoder()
+        placed = greedy is None or not greedy.flows(len(clips), max_new_tokens)
+        made = [self._inputs(c, lang, keywords, placed) for c, lang in zip(clips, languages, strict=True)]
         if greedy is not None:  # each clip's prompt as its own decode makes it, decoded together
+            generate, join, heard = self._heard()
+            small = {"join": join, "together": self.SMALL_TOGETHER} if self.ctc is not None else {}
+            greedy.TOP = 0
             try:
                 with torch.inference_mode():
                     rows = greedy.decode_rows(
-                        self.model.generate, [(dict(m), _prompt_mask(torch, m)) for m, _ in made],
-                        max_new_tokens=max_new_tokens, longest_first=self.sort_rows)
-                results = [self._result(new, len(new), forced, lp)
-                           for (new, lp), (_inp, forced) in zip(rows, made, strict=True)]
+                        generate, [(dict(m), _prompt_mask(torch, m)) for m, _ in made],
+                        max_new_tokens=max_new_tokens,
+                        longest_first=self.sort_rows or self.ctc is not None, **small)
+                results = [self._timed(self._result(new, len(new), forced, lp), new,
+                                       heard.get(id(inp.get("input_features"))))
+                           for (new, lp), (inp, forced) in zip(rows, made, strict=True)]
                 _trim_cuda_cache(torch)
                 return results
             except Exception as exc:  # noqa: BLE001 - decoded through generate instead
                 self._greedy_failed(exc)
-        pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
-        feat_pad = float(getattr(self.processor.feature_extractor, "padding_value", 0.0))
-        batch = _pad_batch(torch, [m for m, _ in made], {
-            "input_ids": ("left", pad_id), "attention_mask": ("left", 0),
-            "input_features": ("right", feat_pad), "input_features_mask": ("right", 0),
-        })
+        batch = _pad_batch(torch, [m for m, _ in made], self._padding())
+        if not placed:
+            batch = {key: value.to(self.model.device) for key, value in batch.items()}
         n_in = batch["input_ids"].shape[-1]
         steps = _StepLogprobs()
         with torch.inference_mode():
@@ -1321,10 +1775,11 @@ class QwenAsr(_GraphDecoding):
         return results
 
 
-def qwen_language_code(name: str) -> str | None:
+def qwen_language_code(name: str, names: dict[str, str] = _QWEN_NAMES) -> str | None:
     """Canonical code for a Qwen3-ASR language name ('Korean' -> 'ko'; 'Filipino' -> 'tl')."""
     first = name.split(",")[0].strip().lower()
-    code = _QWEN_NAME_TO_CODE.get(first) or (first if first in _QWEN_NAMES else None)
+    code = _QWEN_NAME_TO_CODE.get(first) or next(
+        (c for c, n in names.items() if first in (c, n.lower())), None)
     return {v: k for k, v in _CODE_ALIASES.items()}.get(code, code) if code else None
 
 
@@ -1360,6 +1815,7 @@ _WHISPER_MAX_PROMPT = 223  # prompt tokens kept after <|startofprev|> (n_text_ct
 # Languages whose words are not separated by spaces: tokens are grouped at character
 # boundaries instead (openai-whisper's Tokenizer.split_to_word_tokens).
 _UNSPACED_LANGUAGES = frozenset({"zh", "ja", "th", "lo", "my", "yue"})
+SEGMENTED_LANGUAGES = frozenset({"ja", "th"})  # the ones whose words a segmenter finds (``word_units``)
 _PREPEND_PUNCTUATION = "\"'“¿([{-"
 _APPEND_PUNCTUATION = "\"'.。,，!！?？:：”)]}、"
 _SENTENCE_END_MARKS = ".。!！?？"
@@ -1370,7 +1826,7 @@ class WhisperWord:
     text: str  # as decoded, its leading space kept (none in zh / ja / th ...)
     start: float  # seconds from the start of the clip
     end: float
-    probability: float  # mean probability of its tokens
+    probability: float | None  # mean probability of its tokens; None: not known
 
 
 @dataclass
@@ -1388,8 +1844,11 @@ class WhisperTranscript:
 # writes over a pause, a noise or speech it does not make out, in the middle of real text
 # too ("同じように男性はご視聴ありがとうございました本を履く"; 8 of 650 FLEURS Japanese
 # utterances on Whisper, "Grazie per la visione!" inside an Italian sentence, "MBC 뉴스
-# 김성현입니다" for a breath before a Korean one). Each is a thanks-for-watching, a
-# broadcast sign-off or a captioning credit, which nobody says in a meeting.
+# 김성현입니다" for a breath before a Korean one; YouTube channel outros, "Hãy subscribe
+# cho kênh Ghiền Mì Gõ Để không bỏ lỡ những video hấp dẫn" and four more, in 15 of 400
+# FLEURS Vietnamese utterances through the pipeline, 2026-11-23). Each is a
+# thanks-for-watching, a broadcast sign-off or a captioning credit, which nobody says in a
+# meeting.
 WHISPER_FILLERS = re.compile(
     r"(?:ご視聴(?:いただき)?(?:誠に)?ありがとうございま(?:した|す)"
     r"|시청해\s?주셔서\s?감사합니다"
@@ -1397,6 +1856,9 @@ WHISPER_FILLERS = re.compile(
     r"|thanks? (?:you )?(?:so much |very much )?for watching"
     r"|grazie per la visione|gracias por ver(?:nos)?|obrigad[oa] por assistir"
     r"|merci d'avoir regardé(?: cette vidéo)?"
+    r"|hãy subscribe cho kênh ghiền mì gõ|hãy đăng ký kênh để ủng hộ kênh của mình nhé"
+    r"|cảm ơn các bạn đã theo dõi và (?:hẹn gặp lại|ủng hộ cho kênh lalaschool)"
+    r"|để không bỏ lỡ những video hấp dẫn|hẹn gặp lại các bạn trong những video tiếp theo"
     r"|请不吝点赞 ?订阅 ?转发 ?打赏支持明镜与点点栏目|請不吝點贊 ?訂閱 ?轉發 ?打賞支持明鏡與點點欄目"
     r"|(?:subtitles by the |sottotitoli creati dalla comunità |subtítulos realizados por la "
     r"comunidad de |sous-titres réalisés par la communauté d'|untertitel der |legendas pela "
@@ -1443,18 +1905,37 @@ def whisper_digits(out: WhisperTranscript, threshold: float = 3.0) -> WhisperTra
     groups = numbers.digit_groups(tokens, lang, threshold) if all(tokens) else []
     if text == out.text and not groups:
         return out
-    words: list[WhisperWord] = []
+    return WhisperTranscript(text, out.language, out.language_probability, out.avg_logprob,
+                             out.no_speech_prob, _as_one(out.words, groups), out.fillers)
+
+
+def large_numbers(out: LlmTranscript, lang: str) -> LlmTranscript:
+    """A Parakeet's `out` in `lang` (or Qwen3-ASR's Korean or Chinese) with the large numbers it
+    spelled out as digits (``text.numbers.large_groups``), its words merged as ``whisper_digits``
+    does; `out` itself when nothing changes."""
+    from audioanalizer.text import numbers
+
+    tokens = [w.text if lang == "th" else w.text.strip() for w in out.words or []]
+    text = numbers.to_digits(out.text, lang, large=True)
+    if text == out.text:
+        return out
+    groups = numbers.large_groups(tokens, lang) if all(tokens) else []
+    return replace(out, text=text, words=_as_one(out.words or [], groups) or out.words)
+
+
+def _as_one(words: list[WhisperWord], groups: list[tuple[int, int, str]]) -> list[WhisperWord]:
+    """`words` with each group (i, j, text) as one word from the first's start to the last's
+    end, with their mean probability."""
+    out: list[WhisperWord] = []
     i = 0
     for a, b, t in groups:
-        words.extend(out.words[i:a])
-        span = out.words[a:b]
+        out.extend(words[i:a])
+        span = words[a:b]
         lead = span[0].text[: len(span[0].text) - len(span[0].text.lstrip())]
-        words.append(WhisperWord(lead + t, span[0].start, span[-1].end,
-                                 float(np.mean([w.probability for w in span]))))
+        out.append(WhisperWord(t if t[:1].isspace() else lead + t, span[0].start, span[-1].end,
+                               float(np.mean([w.probability for w in span]))))
         i = b
-    words.extend(out.words[i:])
-    return WhisperTranscript(text, out.language, out.language_probability, out.avg_logprob,
-                             out.no_speech_prob, words, out.fillers)
+    return out + list(words[i:])
 
 
 @dataclass
@@ -1476,6 +1957,27 @@ def _torch():
     import torch
 
     return torch
+
+
+@functools.lru_cache(maxsize=1)
+def _byte_chars() -> dict[int, str]:
+    """Byte-level BPE's alphabet (GPT-2's, Whisper's tokenizer): each byte -> the character
+    its token strings write it as (printable bytes as themselves, the rest from U+0100 on)."""
+    keep = [*range(ord("!"), ord("~") + 1), *range(ord("¡"), ord("¬") + 1),
+            *range(ord("®"), ord("ÿ") + 1)]
+    chars = {b: chr(b) for b in keep}
+    n = 0
+    for b in range(256):
+        if b not in chars:
+            chars[b] = chr(256 + n)
+            n += 1
+    return chars
+
+
+@functools.lru_cache(maxsize=1)
+def _char_bytes() -> dict[str, int]:
+    """The byte each character of that alphabet stands for."""
+    return {c: b for b, c in _byte_chars().items()}
 
 
 _FEATURE_POOL: concurrent.futures.ThreadPoolExecutor | None = None
@@ -1769,7 +2271,7 @@ class _WhisperStep:
 
         n = self._reset_mask()
         dev = self.ids.device
-        side = torch.cuda.Stream(device=dev)
+        side = _side_stream(torch, dev)
         side.wait_stream(torch.cuda.current_stream(dev))
         with torch.cuda.stream(side):
             for _ in range(2):
@@ -1996,6 +2498,45 @@ class Whisper:
     loop_ended = False
     _lag: _LaggedStop | None = None
     _lag_off = False
+    # stt.whisper_script_suppress, set at every load: a decode forced to an Indic language
+    # (orthography.INDIC_SCRIPTS) suppresses the tokens that start a letter of another Indic
+    # script (``_script_suppressed``)
+    script_suppress = False
+    _script_tokens: dict[str, list[int] | None] | None = None
+
+    def _script_suppressed(self, language: str) -> list[int] | None:
+        """generate's suppress_tokens for a decode forced to `language`: the generation
+        config's, with the tokens that hold the start of a letter of another Indic script
+        (``orthography.foreign_indic_bytes``) put in before its last two (transformers reads
+        the second-to-last as <|startofprev|> when the config names none); None (the config's
+        own) when `language` is not an Indic one or no token is left out. Base Whisper writes
+        Bengali or Tamil words in Devanagari, Kannada or Telugu now and then (FLEURS bn 9 of
+        100 utterances, ta 7). generate applies the suppression after its log-softmax, so the
+        scores of the tokens left in are the same; a beam differs only where one of the
+        suppressed tokens would have been among its candidates."""
+        from audioanalizer.text import orthography
+
+        if not self.script_suppress or language not in orthography.INDIC_SCRIPTS:
+            return None
+        if self._script_tokens is None:
+            self._script_tokens = {}
+        if language not in self._script_tokens:
+            own = list(getattr(self.model.generation_config, "suppress_tokens", None) or [])
+            have = set(own)
+            byte_of = {ch: b for b, ch in _byte_chars().items()}
+            extra = []
+            for tok, i in self.processor.tokenizer.get_vocab().items():
+                if int(i) >= self._eot or int(i) in have:
+                    continue
+                data = bytes(byte_of[ch] for ch in tok if ch in byte_of)
+                if len(data) == len(tok) and orthography.foreign_indic_bytes(data, language):
+                    extra.append(int(i))
+            got = None
+            if extra:
+                extra.sort()
+                got = own[:-2] + extra + own[-2:] if len(own) >= 2 else own + extra
+            self._script_tokens[language] = got
+        return self._script_tokens[language]
 
     def _lagged(self) -> _LaggedStop | None:
         if not self.lagged_stop or self._lag_off:
@@ -2180,6 +2721,81 @@ class Whisper:
         del enc, hidden
         _trim_cuda_cache(torch)
         return outs
+
+    def align(self, clip: np.ndarray, sr: int, text: str, language: str) -> list[WhisperWord]:
+        """Word timings for `text`, another model's transcript of `clip` (<= 30 s at 16 kHz)
+        in `language` (a Whisper language code): step 3 alone, one teacher-forced decoder
+        pass over the text's tokens after the start tokens of `language`, its alignment
+        heads' cross-attention timed by DTW (``align_words``). The words joined give `text`
+        with a space before it, as Whisper writes its own (none in a language written without
+        spaces; in Japanese and Thai they are those of ``as_units``, not characters); empty when the model lacks the language or the alignment heads, the clip is
+        longer than one window, the text is empty, longer than the decoder's positions or
+        does not come back from its tokens unchanged."""
+        plan = self._align_plan(clip, sr, text, language)
+        if plan is None:
+            return []
+        torch = _torch()
+        with torch.inference_mode():
+            return self._align_encoded(self._encode(clip, sr), len(clip), language, *plan)
+
+    def align_many(
+        self, items: list[tuple[np.ndarray, str, str]], sr: int, *, batch: int = 1,
+        sdpa: bool = False,
+    ) -> list[list[WhisperWord]]:
+        """``align`` of each (clip, text, language) of `items`, the encoder on `batch` clips per call, in sdpa
+        attention when `sdpa` (the encoder's output feeds only the teacher-forced pass, whose alignment heads'
+        weights are taken in eager as ``align`` takes them); 1 and False: each clip encoded as ``align`` encodes
+        it. Batched and sdpa kernels round the encoder's floats otherwise, so a word boundary may move by a
+        frame. The last encoding kept (``_encode``) goes: these are encoded once each."""
+        plans = [self._align_plan(clip, sr, text, language) for clip, text, language in items]
+        out: list[list[WhisperWord]] = [[] for _ in items]
+        todo = [i for i, plan in enumerate(plans) if plan is not None]
+        if not todo:
+            return out
+        self._last_encoding = None
+        size = max(1, int(batch))
+        torch = _torch()
+        with torch.inference_mode():
+            for k in range(0, len(todo), size):
+                group = todo[k:k + size]
+                with self._sdpa_if(sdpa):
+                    enc = self._encode_many([items[i][0] for i in group], sr)
+                hidden = enc.last_hidden_state
+                for j, i in enumerate(group):
+                    one = type(enc)(last_hidden_state=hidden[j:j + 1])
+                    out[i] = self._align_encoded(one, len(items[i][0]), items[i][2], *plans[i])
+                enc = hidden = one = None
+        return out
+
+    def _align_plan(
+        self, clip: np.ndarray, sr: int, text: str, language: str
+    ) -> tuple[list[int], list[int]] | None:
+        """``align``'s guards: (the text's tokens, the start tokens), or None when it gives no words."""
+        text = text.strip()
+        if (language not in self._languages or not self._heads or not text
+                or len(clip) > _WHISPER_MAX_MEL_FRAMES * _WHISPER_HOP * sr // _WHISPER_SR):
+            return None
+        if language not in _UNSPACED_LANGUAGES:
+            text = " " + text
+        tokens = list(self.processor.tokenizer.encode(text, add_special_tokens=False))
+        init = [self._sot, self._languages[language], self._transcribe, self._no_timestamps]
+        if not tokens or len(tokens) > self._max_tokens - len(init) - 1:
+            return None
+        if self._decode(tokens) != text:
+            return None
+        return tokens, init
+
+    def _align_encoded(
+        self, enc, n_samples: int, language: str, tokens: list[int], init: list[int]
+    ) -> list[WhisperWord]:
+        """``align``'s pass on one clip's encoder output (under inference_mode)."""
+        n_frames = min(_WHISPER_MAX_MEL_FRAMES, n_samples // _WHISPER_HOP)
+        score = self._score(enc, [], init, tokens, n_frames, attention=True)
+        return as_units(align_words(
+            tokens, score.weights, n_init=len(init), token_probs=score.token_probs,
+            decode=self._decode, language=language, eot=self._eot,
+            medfilt_width=self._medfilt, device=self._median_device(),
+        ), language)
 
     def _finish(
         self, enc, n_samples: int, language: str, probability: float | None, beam_size: int,
@@ -2446,6 +3062,9 @@ class Whisper:
         kwargs: dict[str, object] = {}
         if prompt:
             kwargs["prompt_ids"] = torch.tensor(prompt, device=self.model.device)
+        suppressed = self._script_suppressed(language)
+        if suppressed is not None:
+            kwargs["suppress_tokens"] = suppressed
         if temperature > 0:  # Whisper's generate samples when the temperature is above 0
             kwargs.update(num_beams=1, top_k=0)
         else:
@@ -2739,28 +3358,34 @@ class Whisper:
                 h.remove()
 
 
-# Scripts written with a small alphabet of three-byte UTF-8 letters: Indic (Devanagari to
-# Sinhala), Thai, Lao, Tibetan, Myanmar, Georgian, Ethiopic, Khmer.
-_SMALL_ALPHABET_3_BYTES = re.compile("[ऀ-ჿሀ-᎟ក-៿]")
+# Scripts written with a small alphabet of multi-byte UTF-8 letters: two bytes, Greek,
+# Cyrillic, Armenian, Hebrew, Arabic, Syriac, Thaana, N'Ko (U+0370-U+07FF); three bytes,
+# Indic (Devanagari to Sinhala), Thai, Lao, Tibetan, Myanmar, Georgian, Ethiopic, Khmer.
+_SMALL_ALPHABET = re.compile("[Ͱ-߿ऀ-ჿሀ-᎟ក-៿]")
 
 
 def compression_ratio(text: str) -> float:
     """openai-whisper's repetition measure: UTF-8 length over its zlib-compressed length.
 
-    In a script of _SMALL_ALPHABET_3_BYTES the UTF-8 bytes of natural text repeat as
-    English said twice does (every letter's lead bytes are the same few), so the ratio is
-    the lower of that and the same measure over the text with each of its characters as one
-    byte (2026-11-19: 3 to 6 sentences, 10-35 s of speech, of FLEURS and Common Voice Tamil
-    and Georgian are 2.5-3.0 in UTF-8, every one of them over WHISPER_MAX_COMPRESSION and
-    some over REPEAT_KEEP_MAX_COMPRESSION, so every Tamil chunk was decoded at every
-    temperature and some were dropped as loops; with a byte per character they are 1.5-1.6,
-    as English and German are, while a loop stays past 20). Other text is measured as
-    before, to the bit."""
+    In a script of _SMALL_ALPHABET the UTF-8 bytes of natural text repeat more than
+    English's do (every letter's lead bytes are the same few), so the ratio is the lower of
+    that and the same measure over the text with each of its characters as one byte
+    (2026-11-19: 3 to 6 sentences, 10-35 s of speech, of FLEURS and Common Voice Tamil and
+    Georgian are 2.5-3.0 in UTF-8, every one of them over WHISPER_MAX_COMPRESSION and some
+    over REPEAT_KEEP_MAX_COMPRESSION, so every Tamil chunk was decoded at every temperature
+    and some were dropped as loops; with a byte per character they are 1.5-1.6, as English
+    and German are, while a loop stays past 20). Two-byte letters do it less (2026-11-23:
+    five distinct FLEURS sentences of Greek and Macedonian, median 2.2 in UTF-8 and 1.6-1.7
+    with a byte per character; a paragraph said twice 3.6-4.0, at LOOP_STOP_RATIO, against
+    2.8-3.0), so a sentence a speaker says again crosses WHISPER_MAX_COMPRESSION where the
+    same in English would not: 37 of 176 30-second windows of base Whisper's FLEURS el
+    output, 31 of 202 of mk, each holding a sentence two speakers read. Other text is
+    measured as before, to the bit."""
     data = text.encode("utf-8")
     if not data:
         return 0.0
     ratio = len(data) / len(zlib.compress(data))
-    if _SMALL_ALPHABET_3_BYTES.search(text):
+    if _SMALL_ALPHABET.search(text):
         chars = sorted(set(text))
         if len(chars) <= 256:
             one = text.translate({ord(c): i for i, c in enumerate(chars)}).encode("latin-1")
@@ -3173,6 +3798,8 @@ def _merge_punctuations(timed: list[_Timing]) -> None:
 class QwenAligner:
     """Qwen3-ForcedAligner (``-hf`` checkpoint): word timings for a known transcript."""
 
+    BATCH = 8  # texts ``align_many`` is given together, of clips of about one length
+
     def __init__(self, processor, model, device: str):
         self.processor, self.model, self.device = processor, model, device
 
@@ -3188,6 +3815,7 @@ class QwenAligner:
         )
         _tokjson.install()  # tokenizer.json's added tokens read from its head (no added_tokens_decoder)
         _qwen_cu.install()  # its audio encoder's attention windows made on the CPU (audioanalizer._qwen_cu)
+        _qwen3_kernels.install()  # its language model's small steps as kernels of ours
         processor = transformers.AutoProcessor.from_pretrained(repo, **kw)
         model = _from_pretrained(model_cls, repo, device, dtype=dtype, **kw)
         model.eval()
@@ -3201,15 +3829,10 @@ class QwenAligner:
         words space-separated (`japanese_units`) and the aligner's pieces of each word (its
         kanji one by one, its kana together) are merged back into it."""
         torch, _dtype = _runtime(self.device)
-        units = japanese_units(text) if language == "ja" else None
-        if units is not None and not units:
+        prepared = self._prepared(clip, text, language)
+        if prepared is None:
             return []
-        inputs, word_lists = self.processor.prepare_forced_aligner_inputs(
-            audio=np.ascontiguousarray(clip, dtype=np.float32),
-            transcript=" ".join(units) if units else text, language=None,
-        )
-        if not word_lists or not word_lists[0]:
-            return []
+        inputs, word_lists, units = prepared
         mask = inputs.get("input_features_mask")  # before the move: its windows made on the CPU
         inputs = inputs.to(self.model.device, self.model.dtype)
         _qwen_cu.remember(self.model, mask, inputs.get("input_features_mask"))
@@ -3224,6 +3847,50 @@ class QwenAligner:
         items = list(result[0]) if result else []
         return merge_into_units(units, items) if units else items
 
+    def _prepared(self, clip: np.ndarray, text: str, language: str):
+        """The processor's inputs for a clip and its text, the words it aligns, and the units
+        those are merged into (Japanese); None without a word."""
+        units = japanese_units(text) if language == "ja" else None
+        if units is not None and not units:
+            return None
+        inputs, word_lists = self.processor.prepare_forced_aligner_inputs(
+            audio=np.ascontiguousarray(clip, dtype=np.float32),
+            transcript=" ".join(units) if units else text, language=None,
+        )
+        return (inputs, word_lists, units) if word_lists and word_lists[0] else None
+
+    def align_many(self, items: list[tuple[np.ndarray, str, str]], sr: int) -> list[list[dict]]:
+        """``align`` of several (clip, text, language) in one pass: each one's inputs as its own
+        call makes them, padded on the right, which what comes before it does not attend to (the
+        model is causal, and the audio encoder packs each clip's frames on their own), so without
+        a mask. The same times up to the rounding of batched kernels."""
+        torch, _dtype = _runtime(self.device)
+        out: list[list[dict]] = [[] for _ in items]
+        made = [(k, p) for k, item in enumerate(items) if (p := self._prepared(*item)) is not None]
+        if not made:
+            return out
+        tok = self.processor.tokenizer
+        pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+        batch = _pad_batch(torch, [{k: p[0][k] for k in ("input_ids", "input_features", "input_features_mask")}
+                                   for _k, p in made],
+                           {"input_ids": ("right", pad_id), "input_features": ("right", float(getattr(
+                               self.processor.feature_extractor, "padding_value", 0.0))),
+                            "input_features_mask": ("right", 0)})
+        mask = batch["input_features_mask"]  # before the move: its windows made on the CPU
+        dev, dtype = self.model.device, self.model.dtype
+        batch = {k: v.to(dev, dtype) if v.is_floating_point() else v.to(dev) for k, v in batch.items()}
+        _qwen_cu.remember(self.model, mask, batch["input_features_mask"])
+        with torch.inference_mode():
+            outputs = self.model(**batch, use_cache=False)
+        got = self.processor.decode_forced_alignment(
+            logits=outputs.logits, input_ids=batch["input_ids"],
+            word_lists=[p[1][0] for _k, p in made],
+            timestamp_token_id=self.model.config.timestamp_token_id,
+        )
+        for (k, (_inputs, _words, units)), found in zip(made, got, strict=True):
+            out[k] = merge_into_units(units, list(found)) if units else list(found)
+        return out
+
 
 def japanese_units(text: str) -> list[str]:
     """Japanese `text` as the words the aligner times: fugashi + UniDic words (the unit
@@ -3236,6 +3903,16 @@ def japanese_units(text: str) -> list[str]:
     from audioanalizer.text import tokenize as tk
 
     return tk.tokenize(text, "ja")
+
+
+def word_units(text: str, language: str) -> list[str]:
+    """The words of `text` in one of SEGMENTED_LANGUAGES: ``japanese_units``, Thai's by the dictionary
+    (its characters with their marks, where the word list is not there)."""
+    if language == "ja":
+        return japanese_units(text)
+    from audioanalizer.text import tokenize as tk
+
+    return tk.tokenize(text, language)
 
 
 def merge_into_units(units: list[str], items: list[dict]) -> list[dict]:
@@ -3263,6 +3940,58 @@ def merge_into_units(units: list[str], items: list[dict]) -> list[dict]:
         for unit, g in zip(units, groups)
         if g
     ]
+
+
+_UNDER = ("\u17d2", "\u1039")  # Khmer's coeng, Burmese's virama: the next letter stands under this one
+
+
+def goes_on(before: str, piece: str) -> bool:
+    """Whether a token of a language without spaces goes on from what is written before it: Latin letters
+    and digits, a vowel sign or tone mark of the letter there, or the letter under it (Khmer's and
+    Burmese's, after the sign that says so)."""
+    return bool(piece) and (before[-1:].isascii() and before[-1:].isalnum() and piece[0].isascii() and piece[0].isalnum()
+                            or unicodedata.category(piece[0])[0] == "M" or before[-1:] in _UNDER)
+
+
+def as_units(words: list[WhisperWord], language: str | None) -> list[WhisperWord]:
+    """`words`, timed pieces of a text of one of SEGMENTED_LANGUAGES, as its words; those of another
+    as they are."""
+    if language not in SEGMENTED_LANGUAGES or not words:
+        return words
+    return words_by_units(words, word_units("".join(w.text for w in words), language))
+
+
+def words_by_units(words: list[WhisperWord], units: list[str]) -> list[WhisperWord]:
+    """A transducer's timed pieces (their texts one after the other are the text) as `units`, the
+    text's words: a piece two units share is cut where they meet, its time spread over its letters.
+    What comes after a unit (punctuation) stays with it, what comes before the first with that."""
+    text = "".join(w.text for w in words)
+    found: list[tuple[int, int]] = []  # each unit's place in the text
+    cursor = 0
+    for unit in units:
+        at = text.find(unit, cursor)
+        if at >= 0 and unit:
+            cursor = at + len(unit)
+            found.append((at, cursor))
+    letters: list[tuple[int, float, float, float | None]] = []  # place, start, end, the piece's probability
+    at = 0
+    for w in words:
+        own = [k for k, ch in enumerate(w.text) if ch.isalnum()]
+        each = (w.end - w.start) / len(own) if own else 0.0
+        letters += [(at + k, w.start + each * n, w.start + each * (n + 1), w.probability) for n, k in enumerate(own)]
+        at += len(w.text)
+    out: list[WhisperWord] = []
+    for k, (a, b) in enumerate(found):
+        mine = [x for x in letters if a <= x[0] < b]
+        begin = 0 if not out else a
+        until = found[k + 1][0] if k + 1 < len(found) else len(text)
+        if not mine:  # no letter: with the word before it
+            if out:
+                out[-1].text += text[a:until]
+            continue
+        probs = [p for *_, p in mine if p is not None]
+        out.append(WhisperWord(text[begin:until], mine[0][1], mine[-1][2], float(np.mean(probs)) if probs else None))
+    return out or words
 
 
 def _subsequence_end(s: str, sub: str, start: int) -> int | None:

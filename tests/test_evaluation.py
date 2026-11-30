@@ -113,6 +113,10 @@ def test_basic_normalize_drops_punctuation_and_brackets_keeps_letters():
     assert basic_normalize("ＡＢＣ　ｄｅｆ") == "abc def"
 
 
+def test_basic_normalize_takes_every_apostrophe_for_a_mark():
+    assert {basic_normalize(f"O{c}zbek") for c in "'\u2018\u2019\u02bb\u02bc`"} == {"o zbek"}
+
+
 def test_basic_normalize_keeps_combining_marks_in_the_word():
     # x + combining tilde has no precomposed form: the mark stays on its letter, one word
     assert basic_normalize("ax\u0303a") == "ax\u0303a"
@@ -131,6 +135,12 @@ def test_basic_normalize_keeps_combining_marks_in_the_word():
         ("हिन्दी भाषा।", "hi", ["हिन्दी", "भाषा"]),
         ("ภาษาไทย", "th", list("ภาษาไทย")),
         ("e\u0301te\u0301", "fr", ["\u00e9t\u00e9"]),  # decomposed accents: NFKC composes them
+        # Arabic-script vowel marks are optional: FLEURS Urdu "بچّے" (shadda),
+        # "جِن" (kasra) are scored as the bare words models write
+        ("\u0628\u0686\u0651\u06d2 \u062c\u0650\u0646", "ur", ["\u0628\u0686\u06d2", "\u062c\u0646"]),
+        ("\u0643\u064e\u062a\u064e\u0628\u064e", "ar", ["\u0643\u062a\u0628"]),
+        # hamza above stays: NFKC joins heh goal and hamza above into one letter (U+06C2)
+        ("\u06c1\u0654", "ur", ["\u06c2"]),
     ],
 )
 def test_scoring_units_by_language(text, lang, units):

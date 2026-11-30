@@ -318,6 +318,308 @@ def test_the_cli_s_run_is_single(tmp_path, monkeypatch):
     assert seen.get("single") is True
 
 
+class _Late:
+    """A late stage holding models from the file before."""
+
+    name, requires, provides = "late_model", ("audio",), ()
+
+    def __init__(self, events):
+        self.events = events
+
+    def release_late(self):
+        self.events.append("release")
+
+    def __call__(self, ctx):
+        self.events.append("late")
+
+
+def _fake_cuda(free_mb, reserved_mb=0, allocated_mb=0, calls=None):
+    from types import SimpleNamespace
+
+    def empty_cache():
+        if calls is not None:
+            calls.append("empty")
+
+    return SimpleNamespace(cuda=SimpleNamespace(
+        is_available=lambda: True, empty_cache=empty_cache, mem_get_info=lambda: (free_mb * 2**20, 8192 * 2**20),
+        memory_reserved=lambda: reserved_mb * 2**20, memory_allocated=lambda: allocated_mb * 2**20))
+
+
+@pytest.mark.parametrize("free,reserved,allocated,gone", [
+    (1860, 3178, 1639, True),  # multi-mem2's second file on 6 GB: 3,399 MB
+    (3960, 3178, 1639, True),  # 5,499
+    (3961, 3178, 1639, False),  # 5,500: room
+    (22000, 3178, 1639, False),
+])
+def test_room_for_the_stt_is_made_where_the_card_is_short(monkeypatch, free, reserved, allocated, gone):
+    import sys
+
+    from audioanalizer.pipeline import runner
+
+    events = []
+    monkeypatch.setitem(sys.modules, "torch", _fake_cuda(free, reserved, allocated, events))
+    ctx = Context(config=Config(), input_path=Path("x.wav"))
+    ctx.device = "cuda"
+    assert runner._make_room([_Late(events)], ctx) is gone
+    assert events == (["release", "empty"] if gone else [])
+    ctx.device = "cpu"
+    assert runner._make_room([_Late(events)], ctx) is False
+    assert len(events) == (2 if gone else 0)
+
+
+def test_no_room_is_made_without_torch_or_figures(monkeypatch):
+    import sys
+
+    from audioanalizer.pipeline import runner
+
+    events = []
+    ctx = Context(config=Config(), input_path=Path("x.wav"))
+    ctx.device = "cuda"
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    assert runner._make_room([_Late(events)], ctx) is False
+    fake = _fake_cuda(100)
+
+    def broken():
+        raise RuntimeError("no driver")
+
+    fake.cuda.mem_get_info = broken
+    monkeypatch.setitem(sys.modules, "torch", fake)
+    assert runner._make_room([_Late(events)], ctx) is False
+    assert events == []
+
+
+@pytest.mark.parametrize("single", [True, False])
+def test_room_is_made_at_the_stt_stage_s_start_of_a_process_with_several_files(monkeypatch, single):
+    from audioanalizer.pipeline import runner
+
+    audio, _, _ = natural_conversation()
+    events = []
+    monkeypatch.setattr(runner, "_make_room", lambda stages, ctx: events.append("room"))
+    rest = [_LoggedStt(s, events) if s.name == "stt" else s for s in DEFAULT_STAGES[1:]]
+    stages = [_ArrayIngest(audio, 16000), *rest, _Late(events)]
+    run(Path("synthetic.wav"), Config.model_free(), stages, single=single)
+    assert events == (["stt", "late"] if single else ["room", "stt", "late"])
+
+
+# ------------------------------------------------- the device found beside ingest (_torchahead)
+
+class _SlowDevice:
+    """``_resolve_device`` that answers once it is let go."""
+
+    def __init__(self, error=None):
+        import threading
+
+        self.go, self.threads, self.error = threading.Event(), [], error
+
+    def __call__(self, cfg):
+        import threading
+
+        self.threads.append(threading.current_thread().name)
+        assert self.go.wait(30)
+        if self.error is not None:
+            raise self.error
+        return "cpu"
+
+
+_HALF_TORCH = """
+import sys, types
+from audioanalizer import _torchahead
+_torchahead.settle_array_api_checks()
+sys.modules["torch"] = types.ModuleType("torch")  # half imported: no Tensor yet
+import numpy as np
+from audioanalizer.config import Config
+from audioanalizer.media import MediaError
+from audioanalizer.pipeline import run
+from audioanalizer import dsp
+from scipy import signal, stats
+assert len(signal.resample_poly(np.r_[1.0, np.zeros(63)], 4, 1)) == 256
+assert len(signal.resample_poly(np.ones(160, dtype=np.float32), 3, 1)) == 480
+assert dsp._true_peak_gain_bound(4) > 1
+print("ok")
+"""
+
+
+def test_scipy_does_not_read_a_half_imported_torch_during_ingest():
+    """test_cli's first analyze failed with "partially initialized module 'torch' has no attribute
+    'Tensor'": scipy's array-API checks (scipy.stats' import, resample_poly's window) read torch
+    while the thread was importing it. The thread settles them first; a fresh process, as the
+    answers are cached for the rest of one (without the settling this fails at scipy's import)."""
+    import os
+    import subprocess
+    import sys
+
+    import audioanalizer
+
+    src = str(Path(audioanalizer.__file__).resolve().parents[1])
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([src, os.environ.get("PYTHONPATH", "")])}
+    r = subprocess.run([sys.executable, "-c", _HALF_TORCH], capture_output=True, text=True, env=env,
+                       timeout=300, check=False)
+    assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stderr[-3000:]
+
+
+def _ahead(monkeypatch, device):
+    from audioanalizer import _torchahead
+    from audioanalizer.pipeline import runner
+
+    monkeypatch.setattr(_torchahead, "importing", lambda: True)
+    monkeypatch.setattr(runner, "_resolve_device", device)
+
+
+def _auto():
+    cfg = Config.model_free()
+    cfg.device = "auto"
+    return cfg
+
+
+def test_ingest_reads_the_audio_while_torch_is_imported(monkeypatch):
+    audio, _, _ = natural_conversation()
+    events, device = [], _SlowDevice()
+    _ahead(monkeypatch, device)
+
+    class Ingest(_ArrayIngest):
+        def __call__(self, ctx):
+            super().__call__(ctx)
+            events.append("ingest")
+            device.go.set()
+
+    class After(_Prefetching):
+        def prefetch(self, ctx):
+            self.events.append(("prefetch", ctx.device))
+
+        def __call__(self, ctx):
+            self.events.append(("call", ctx.device))
+
+    out = run(Path("synthetic.wav"), _auto(), [Ingest(audio, 16000), *DEFAULT_STAGES[1:], After(events)])
+    assert device.threads == ["audioanalizer-device"]
+    assert events == ["ingest", ("prefetch", "cpu"), ("call", "cpu")]
+    assert out.analysis.device == "cpu"
+
+
+def test_ingest_s_seconds_are_its_own(monkeypatch):
+    """Not those the run waits after it for the device."""
+    import threading
+    import time
+
+    audio, _, _ = natural_conversation()
+    device = _SlowDevice()
+    _ahead(monkeypatch, device)
+
+    class Ingest(_ArrayIngest):
+        def __call__(self, ctx):
+            super().__call__(ctx)
+            threading.Timer(0.5, device.go.set).start()
+
+    t = time.perf_counter()
+    out = run(Path("synthetic.wav"), _auto(), [Ingest(audio, 16000), *DEFAULT_STAGES[1:]])
+    assert time.perf_counter() - t >= 0.5
+    assert out.analysis.stage_times_sec["ingest"] < 0.4
+
+
+def test_prefetches_start_beside_the_decoding_once_the_device_is_known(tmp_path, monkeypatch):
+    """The probe has found the stream before the device is known: they start as soon as it is."""
+    import threading
+
+    from audioanalizer.pipeline.stages.ingest import Ingest
+
+    audio, _, _ = natural_conversation()
+    events, device, started = [], _SlowDevice(), threading.Event()
+    _ahead(monkeypatch, device)
+    real = Ingest._read
+
+    def read(self, *args, **kwargs):  # the decoding, after the probe
+        assert events == []
+        device.go.set()
+        assert started.wait(30)  # the prefetch runs beside it
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Ingest, "_read", read)
+
+    class After(_Prefetching):
+        def prefetch(self, ctx):
+            self.events.append(("prefetch", ctx.device, ctx.audio is not None))
+            started.set()
+
+    run(_wav(tmp_path / "talk.wav", audio), _auto(), [*DEFAULT_STAGES, After(events)])
+    assert events == [("prefetch", "cpu", False), ("call", True)]
+
+
+def test_prefetches_start_from_the_probe_where_the_device_is_known_by_then(tmp_path, monkeypatch):
+    from audioanalizer.pipeline import runner
+    from audioanalizer.pipeline.stages.ingest import Ingest
+
+    audio, _, _ = natural_conversation()
+    events, device = [], _SlowDevice()
+    device.go.set()
+    _ahead(monkeypatch, device)
+    real_init, real_call = runner._Device.__init__, Ingest.__call__
+
+    def init(self, cfg, ctx):
+        real_init(self, cfg, ctx)
+        self._thread.join(30)  # found before ingest starts
+
+    monkeypatch.setattr(runner._Device, "__init__", init)
+    monkeypatch.setattr(Ingest, "__call__", real_call)
+    run(_wav(tmp_path / "talk.wav", audio), _auto(), [*DEFAULT_STAGES, _Prefetching(events)])
+    assert events == [("prefetch", False), ("call", True)]
+
+
+def test_a_device_that_cannot_be_found_ends_the_run_as_before(monkeypatch):
+    audio, _, _ = natural_conversation()
+    events, device = [], _SlowDevice(error=OSError("a broken torch"))
+    device.go.set()
+    _ahead(monkeypatch, device)
+    with pytest.raises(OSError, match="a broken torch"):
+        run(Path("synthetic.wav"), _auto(), [_ArrayIngest(audio, 16000), *DEFAULT_STAGES[1:], _Prefetching(events)])
+    assert events == []
+
+
+def test_an_ingest_that_fails_waits_for_the_device_and_settles_what_it_started(tmp_path, monkeypatch):
+    from audioanalizer import media
+    from audioanalizer.pipeline import runner
+    from audioanalizer.pipeline.stages.ingest import Ingest
+
+    audio, _, _ = natural_conversation()
+    for before in (True, False):  # the device known before the decoding fails, or not
+        events, device = [], _SlowDevice()
+        _ahead(monkeypatch, device)
+        devices = []
+        real_init = runner._Device.__init__
+
+        def init(self, cfg, ctx, real_init=real_init, devices=devices):
+            real_init(self, cfg, ctx)
+            devices.append(self)
+
+        monkeypatch.setattr(runner._Device, "__init__", init)
+
+        def broken(self, *args, before=before, devices=devices, device=device):
+            if before:
+                device.go.set()
+                devices[0]._thread.join(30)
+            else:
+                import threading
+
+                threading.Timer(0.2, device.go.set).start()
+            raise media.MediaError("could not decode talk.wav: broken")
+
+        monkeypatch.setattr(Ingest, "_read", broken)
+        with pytest.raises(media.MediaError, match="broken"):
+            run(_wav(tmp_path / "talk.wav", audio), _auto(), [*DEFAULT_STAGES, _Prefetching(events)])
+        assert events == ([("prefetch", False), ("settle", True)] if before else [])
+        assert not devices[0]._thread.is_alive()
+        monkeypatch.setattr(runner._Device, "__init__", real_init)
+
+
+def test_a_device_said_in_the_config_is_not_looked_for_on_a_thread(monkeypatch):
+    audio, _, _ = natural_conversation()
+    device = _SlowDevice()
+    device.go.set()
+    _ahead(monkeypatch, device)
+    cfg = Config.model_free()
+    cfg.device = "cpu"
+    run(Path("synthetic.wav"), cfg, [_ArrayIngest(audio, 16000), *DEFAULT_STAGES[1:]])
+    assert device.threads and "audioanalizer-device" not in device.threads
+
+
 def test_a_file_without_audio_starts_no_prefetch(tmp_path):
     from audioanalizer import media
 
@@ -410,12 +712,14 @@ def _comparable(out) -> dict:
     return d
 
 
-def test_prosody_beside_the_tail_gives_what_it_gives_in_its_own_place(monkeypatch):
+@pytest.mark.parametrize("name", ["prosody", "audio_quality"])
+def test_a_stage_beside_others_gives_what_it_gives_in_its_own_place(monkeypatch, name):
     from audioanalizer.pipeline import runner as R
 
     audio, _, _ = natural_conversation()
     stages = [_ArrayIngest(audio, 16000), *DEFAULT_STAGES[1:]]
-    assert R._runs_beside(stages, [st.name for st in stages].index("prosody"))
+    monkeypatch.setattr(R, "_BESIDE", (name,))
+    assert R._runs_beside(stages, [st.name for st in stages].index(name))
     beside = run(Path("synthetic.wav"), Config.model_free(), stages)
     monkeypatch.setattr(R, "_BESIDE", ())
     inline = run(Path("synthetic.wav"), Config.model_free(), stages)
@@ -486,6 +790,61 @@ def test_a_beside_stage_runs_on_its_thread_and_comes_back_in_its_own_place(monke
     assert ("middle sees", 0.5) not in events and ("joiner sees", 0.5) in events
     assert codes == ["FAKE_BESIDE", "FAKE_MIDDLE", "FAKE_JOINER"]  # the given order
     assert list(out.analysis.stage_times_sec) == [st.name for st in stages]
+
+
+class _At:
+    """A stage that records whether it finds audio_quality, and lets `gate` go at diarization."""
+
+    def __init__(self, st, seen, gate):
+        self.st, self.seen, self.gate = st, seen, gate
+        self.name, self.requires, self.provides = st.name, st.requires, st.provides
+        if hasattr(st, "child_reads"):
+            self.child_reads = st.child_reads
+
+    def __call__(self, ctx):
+        self.seen.append((self.name, ctx.audio_quality is not None))
+        if self.name == "diarization":
+            self.gate.set()
+        self.st(ctx)
+
+
+@pytest.mark.parametrize("names", [[st.name for st in DEFAULT_STAGES[1:]],
+                                   ["vad", "audio_quality", "diarization", "prosody"]])
+def test_audio_quality_is_back_before_prosody_s_child_is_given_it(names):
+    """Taken back at the start of the stage from whose start prosody's child runs (its child reads
+    the mains hum), not only where a stage requires it (none does); and before prosody itself
+    where that stage is not run."""
+    import threading
+
+    audio, _, _ = natural_conversation()
+    by_name = {st.name: st for st in DEFAULT_STAGES}
+    gate, seen = threading.Event(), []
+
+    def late(ctx):
+        gate.wait(10)  # ends only once diarization has begun
+        by_name["audio_quality"](ctx)
+
+    quality = by_name["audio_quality"]
+    stages = [_ArrayIngest(audio, 16000)]
+    for n in names:
+        stages.append(_Fake(n, quality.requires, quality.provides, [], late) if n == "audio_quality"
+                      else _At(by_name[n], seen, gate))
+    out = run(Path("synthetic.wav"), Config.model_free(), stages)
+    at = dict(seen)
+    assert at["diarization"] is False  # still running beside it
+    assert at["prosody"] is True and at.get("stt", True) is True
+    assert out.audio_quality.integrated_loudness_lufs is not None
+
+
+def test_the_stages_beside_can_be_named_for_a_measurement(monkeypatch):
+    from audioanalizer.pipeline import runner as R
+
+    monkeypatch.delenv(R.BESIDE_ENV, raising=False)
+    assert R._beside_names() == R._BESIDE == ("audio_quality", "prosody")
+    monkeypatch.setenv(R.BESIDE_ENV, "prosody, ")
+    assert R._beside_names() == ("prosody",)
+    monkeypatch.setenv(R.BESIDE_ENV, "")
+    assert R._beside_names() == ()
 
 
 def test_a_beside_stage_that_fails_is_reported_in_its_own_place(monkeypatch):

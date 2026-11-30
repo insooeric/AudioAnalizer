@@ -1293,6 +1293,7 @@ class EcapaClassifier:
         self.hparams = SimpleNamespace(**ns)
         # the snapshot's calibration.json (temperature, abstain_below), or None
         self.calibration: dict[str, Any] | None = None
+        self._many: Any = None  # classify_windows' form of the embedding model; False: none
 
     @property
     def labels(self) -> list[Any]:
@@ -1357,129 +1358,171 @@ class EcapaClassifier:
             return 1 + n_samples // stft.hop_length
         return 1 + (n_samples - stft.n_fft) // stft.hop_length
 
-    def frame_graphs(self, lengths: Any, min_count: int) -> FrameGraphs | None:
-        """classify_batch for the waveforms of these sample counts, one at a time, with CUDA
-        graphs for the frame counts at least `min_count` of them share (``FrameGraphs``); None
-        off CUDA or with `min_count` 0 (classify_batch then)."""
-        if min_count <= 0 or self.device.type != "cuda":
-            return None
-        return FrameGraphs(self, [self.frames(int(n)) for n in lengths], min_count)
-
-
-class FrameGraphs:
-    """classify_batch for one [1, time] waveform at a time on a CUDA device, the same numbers in
-    less time (2026-11-20). The features are computed eagerly as classify_batch computes them
-    (their sample count differs from window to window). For a frame count that `min_count` or
-    more of the expected windows share, the rest (``EcapaClassifier._head``: about 300 kernel
-    launches, launch-bound at 14 ms of host time a window) is captured as one CUDA graph at that
-    count's second window and replayed for it and every later one: the same kernels on the same
-    shapes, so the same numbers. The count's first window runs eagerly and picks the kernels
-    (cuDNN, cuBLAS) the capture then records; one eager run on the capture stream before the first
-    capture sets that stream up (cuBLAS's workspace).
-
-    The graphs go into _cudagraph's one pool per device and keep nothing there between replays
-    (each one's input and outputs are buffers made before its capture). The capture is
-    thread-local (another thread's CUDA work, as the diarization prefetch's load, is not
-    affected) and does not empty torch's cache as ``torch.cuda.graph`` does. A capture that fails
-    turns the graphs off for the rest (``failed`` says why): those windows run eagerly.
-    ``close`` frees the graphs."""
-
-    def __init__(self, clf: EcapaClassifier, frames: list[int], min_count: int):
-        counts: dict[int, int] = {}
-        for f in frames:
-            counts[f] = counts.get(f, 0) + 1
-        self._clf = clf
-        self._wanted = {f for f, c in counts.items() if c >= min_count}
-        self._seen: set[int] = set()
-        self._heads: dict[int, _FrameHead] = {}
-        self._side = None
-        self.failed: str | None = None
-
-    @property
-    def captured(self) -> int:
-        """How many frame counts have a graph."""
-        return len(self._heads)
-
-    def classify(self, wavs: Any) -> tuple[Any, Any, Any, list]:
-        """classify_batch(wavs) for one waveform [1, time] (or [time])."""
-        clf = self._clf
-        with torch.no_grad():
-            wavs, wav_lens = clf._batch(wavs, None)
-            if wavs.shape[0] != 1:
-                raise ValueError(f"FrameGraphs classifies one waveform at a time, got {wavs.shape[0]}")
-            feats = clf.mods["compute_features"](wavs)
-            f = int(feats.shape[1])
-            head = self._heads.get(f)
-            if head is None and f in self._seen and f in self._wanted and self.failed is None:
-                head = self._capture(f, feats, wav_lens)
-            self._seen.add(f)
-            if head is not None:
-                out_prob, score, index = head.run(feats)
-            else:
-                out_prob, score, index = clf._head(feats, wav_lens)
-        text_lab = clf.hparams.label_encoder.decode_torch(index)
-        return out_prob, score, index, text_lab
-
-    def _capture(self, f: int, feats: Any, wav_lens: Any) -> _FrameHead | None:
-        from audioanalizer import _cudagraph
-
-        try:
-            warm = self._side is None
-            if warm:
-                self._side = torch.cuda.Stream(device=self._clf.device)
-            head = _FrameHead(self._clf, feats, wav_lens, self._side,
-                              _cudagraph.graph_pool(torch, self._clf.device), warm=warm)
-        except Exception as exc:  # noqa: BLE001 - any capture failure: eager from here on
-            self.failed = f"frame count {f}: {type(exc).__name__}: {exc}"
-            return None
-        self._heads[f] = head
-        return head
-
-    def close(self) -> None:
-        """Free the graphs (their blocks go back to the shared pool) and their buffers."""
-        self._heads.clear()
-        self._side = None
-
-
-class _FrameHead:
-    """EcapaClassifier._head for one feature shape as a CUDA graph: ``run`` copies the features
-    into its input buffer, replays, and returns copies of its output buffers."""
-
-    def __init__(self, clf: EcapaClassifier, feats: Any, wav_lens: Any, side: Any, pool: Any,
-                 warm: bool):
-        cur = torch.cuda.current_stream(clf.device)
-        self.inp = feats.clone()
-        self.lens = wav_lens.clone()
-        if warm:  # once per capture stream, outside any capture (cuBLAS's workspace)
-            side.wait_stream(cur)
-            with torch.cuda.stream(side):
-                clf._head(self.inp, self.lens)
-            cur.wait_stream(side)
-        n_out = clf.mods["classifier"].n_outputs
-        self.out = (torch.empty((1, n_out), dtype=torch.float32, device=clf.device),
-                    torch.empty((1,), dtype=torch.float32, device=clf.device),
-                    torch.empty((1,), dtype=torch.long, device=clf.device))
-        graph = torch.cuda.CUDAGraph()
-        side.wait_stream(cur)
-        with torch.cuda.stream(side):
-            graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+    def classify_windows(self, wavs: list, batch: int = 32) -> tuple[Any, Any, Any, list]:
+        """classify_batch of each of these waveforms ([time] arrays of any lengths) alone, as one
+        (out_prob, score, index, text_lab) on the CPU in their order, up to rounding: `batch` of
+        them at once (half as many where the GPU has no memory for them), those of nearest length
+        together (``_ManyWindows``). A window alone is 14 ms of kernel launches for 2 ms of work."""
+        if self._many is None:
             try:
-                res = clf._head(self.inp, self.lens)
-                for buf, r in zip(self.out, res, strict=True):
-                    if buf.shape != r.shape or buf.dtype != r.dtype:
-                        raise RuntimeError(f"head output {tuple(r.shape)} {r.dtype} is not "
-                                           f"{tuple(buf.shape)} {buf.dtype}")
-                    buf.copy_(r)
-                del res
-            finally:
-                graph.capture_end()
-        cur.wait_stream(side)
-        self.graph = graph
+                self._many = _ManyWindows(self.mods)
+            except (AttributeError, ValueError):  # other modules than those it is written for
+                self._many = False
+        n_out = self.mods["classifier"].n_outputs
+        out_prob = torch.empty((len(wavs), n_out), dtype=torch.float32)
+        # the longest first: a batch's blocks are then there for the next (shortest first, every
+        # batch's would be new ones, until the GPU has no more and the cache is emptied)
+        order = sorted(range(len(wavs)), key=lambda i: -len(wavs[i]))
+        with torch.no_grad():
+            a = 0
+            while a < len(order):
+                rows = order[a : a + (batch if self._many else 1)]
+                wav = torch.zeros((len(rows), len(wavs[rows[0]])), dtype=torch.float32)
+                for k, i in enumerate(rows):
+                    x = torch.as_tensor(wavs[i])
+                    wav[k, : len(x)] = x
+                try:
+                    if self._many:
+                        counts = [self.frames(len(wavs[i])) for i in rows]
+                        emb = self._many(wav.to(self.device), counts)
+                        got = self.mods["classifier"](emb).squeeze(1)
+                    else:
+                        got = self.classify_batch(wav)[0]
+                    out_prob[rows] = got.cpu()
+                except torch.cuda.OutOfMemoryError:
+                    if len(rows) == 1:
+                        raise
+                    batch = len(rows) // 2
+                    continue
+                a += len(rows)
+        score, index = torch.max(out_prob, dim=-1)
+        return out_prob, score, index, self.hparams.label_encoder.decode_torch(index)
 
-    def run(self, feats: Any) -> tuple[Any, Any, Any]:
-        self.inp.copy_(feats)
-        self.graph.replay()
-        return tuple(b.clone() for b in self.out)
+
+class _ManyWindows:
+    """The embedding model over many waveforms at once, zero-padded to the longest: each row's
+    embedding is the one it has alone, up to rounding. The padding is kept out of sight of the dB
+    clip, the means and the pooling, a convolution's reflection is taken at a row's own end, and
+    each convolution is a matrix product over the frames it sees, gathered by their indices (the
+    states lie frame by frame: cuDNN's kernel-1 convolutions channel by channel take the GPU three
+    times as long). ValueError or AttributeError for modules it is not written for."""
+
+    def __init__(self, mods: Any):
+        self._stft = mods["compute_features"].compute_STFT
+        self._fbank = mods["compute_features"].compute_fbanks
+        self._norm = mods["mean_var_norm"]
+        net = mods["embedding_model"]
+        if self._stft.pad_mode != "constant" or not self._fbank.log_mel or not net.asp.global_context:
+            raise ValueError("not the features or the pooling this is written for")
+        self._first, *blocks = net.blocks
+        self._first = self._tdnn(self._first)
+        self._blocks = [
+            (
+                None if b.shortcut is None else self._linear(b.shortcut),
+                self._tdnn(b.tdnn1),
+                b.res2net_block.scale,
+                [self._tdnn(t) for t in b.res2net_block.blocks],
+                self._tdnn(b.tdnn2),
+                (self._linear(b.se_block.conv1), self._linear(b.se_block.conv2)),
+            )
+            for b in blocks
+        ]
+        self._mfa = self._tdnn(net.mfa)
+        self._asp, self._asp_out = self._tdnn(net.asp.tdnn), self._linear(net.asp.conv)
+        self._eps = net.asp.eps
+        self._pooled, self._fc = self._affine(net.asp_bn), self._linear(net.fc)
+
+    @staticmethod
+    def _linear(conv: Any) -> tuple[Any, Any]:
+        """(weight, bias) of a kernel-1 Conv1d as a linear map."""
+        c = conv.conv
+        if c.kernel_size != (1,) or c.stride != (1,) or c.groups != 1:
+            raise ValueError("not a kernel-1 convolution")
+        return c.weight[:, :, 0], c.bias
+
+    @staticmethod
+    def _affine(norm: Any) -> tuple[Any, Any]:
+        """(scale, shift) of a BatchNorm1d at inference."""
+        n = norm.norm
+        scale = n.weight / torch.sqrt(n.running_var + n.eps)
+        return scale, n.bias - n.running_mean * scale
+
+    def _tdnn(self, block: Any) -> tuple[Any, ...]:
+        """(weight over the frames it sees, bias, (reach, dilation), activation, scale, shift) of a
+        TDNNBlock."""
+        conv, c = block.conv, block.conv.conv
+        k = c.kernel_size[0]
+        if (conv.padding, conv.padding_mode) != ("same", "reflect") or c.stride != (1,) or c.groups != 1 or not k % 2:
+            raise ValueError("not a convolution this is written for")
+        w = c.weight.permute(0, 2, 1).reshape(c.out_channels, -1)  # (out, kernel * in)
+        return w, c.bias, (k // 2, c.dilation[0]), block.activation, *self._affine(block.norm)
+
+    def __call__(self, wav: Any, counts: list[int]) -> Any:
+        """[batch, 1, embedding] of waveforms [batch, samples] with these frame counts."""
+        n = torch.tensor(counts, device=wav.device)[:, None]
+        batch, time = len(counts), max(counts)
+        t = torch.arange(time, device=wav.device)[None]
+        row = torch.arange(batch, device=wav.device)[:, None, None] * time
+        own = (t < n)[:, :, None]
+        seen: dict[tuple[int, int], Any] = {}
+
+        def frames(x: Any, reach: int, dilation: int) -> Any:
+            if not reach:
+                return x
+            if (reach, dilation) not in seen:
+                off = torch.arange(-reach, reach + 1, device=x.device) * dilation
+                i = (t[:, :, None] + off).abs()  # reflected at the start, then at the row's end
+                i = torch.where(i < n[:, :, None], i, 2 * (n[:, :, None] - 1) - i)
+                seen[reach, dilation] = (i.clamp(0, time - 1) + row).flatten()  # past the end: any frame
+            return x[seen[reach, dilation]].reshape(len(x), -1)
+
+        def tdnn(x: Any, block: tuple[Any, ...]) -> Any:
+            w, b, sees, act, scale, shift = block
+            return torch.addcmul(shift, act(F.linear(frames(x, *sees), w, b)), scale)
+
+        x = self._features(wav, own).reshape(batch * time, -1)
+        x = tdnn(x, self._first)
+        kept = []
+        for shortcut, tdnn1, scale, inner, tdnn2, (se1, se2) in self._blocks:
+            residual = x if shortcut is None else F.linear(x, *shortcut)
+            parts = tdnn(x, tdnn1).chunk(scale, dim=1)
+            ys = [parts[0]]
+            for part, block in zip(parts[1:], inner, strict=True):
+                ys.append(tdnn(part if len(ys) == 1 else part + ys[-1], block))
+            y = tdnn(torch.cat(ys, dim=1), tdnn2).view(batch, time, -1)
+            s = F.linear((y * own).sum(1) / n, *se1)
+            s = torch.sigmoid(F.linear(F.relu(s), *se2))
+            x = torch.addcmul(residual.view(batch, time, -1), y, s[:, None]).view(batch * time, -1)
+            kept.append(x)
+        x = tdnn(torch.cat(kept, dim=1), self._mfa).view(batch, time, -1)
+        return self._pool(x, own, n)[:, None]
+
+    def _features(self, wav: Any, own: Any) -> Any:
+        """Fbank and InputNormalization over each row's own frames."""
+        fb, norm = self._fbank, self._norm
+        x = torch.matmul(spectral_magnitude(self._stft(wav)), fb.fbank_matrix)
+        x = fb.multiplier * torch.log10(torch.clamp(x, min=fb.amin)) - fb.multiplier * fb.db_multiplier
+        x = torch.max(x, x.masked_fill(~own, -math.inf).amax(dim=(1, 2), keepdim=True) - fb.top_db)
+        mean, std = norm._compute_current_stats(x, own, 1)
+        return (x - mean[:, None]) / std[:, None].clamp(min=norm.epsilon)
+
+    def _pool(self, x: Any, own: Any, n: Any) -> Any:
+        """AttentiveStatisticsPooling over each row's own frames, its BatchNorm and the last layer."""
+
+        def stats(weight: Any) -> Any:
+            mean = (weight * x).sum(1)
+            var = (weight * (x - mean[:, None]).pow(2)).sum(1)
+            return torch.cat((mean, torch.sqrt(var.clamp(self._eps))), dim=1)
+
+        # the attention sees each frame beside the row's mean and deviation: their part of its
+        # first layer is one vector a row
+        w, b, _, act, scale, shift = self._asp
+        c = x.shape[2]
+        h = F.linear(x, w[:, :c], b) + F.linear(stats(own / n[:, :, None]), w[:, c:])[:, None]
+        h = F.linear(torch.tanh(torch.addcmul(shift, act(h), scale)), *self._asp_out)
+        h = torch.softmax(h.masked_fill(~own, -math.inf), dim=1)
+        scale, shift = self._pooled
+        return F.linear(torch.addcmul(shift, stats(h), scale), *self._fc)
 
 
 def load_from_snapshot(snapshot: str | Path, device: Any = "cpu") -> EcapaClassifier:

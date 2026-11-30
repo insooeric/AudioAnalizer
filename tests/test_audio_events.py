@@ -55,6 +55,13 @@ def _stage(tagger):
     return stage
 
 
+def test_release_late_lets_the_loaded_models_go():
+    stage = _stage(object())
+    stage._laughter, stage._laughter_device = object(), "cuda"
+    stage.release_late()
+    assert (stage._tagger, stage._key, stage._laughter, stage._laughter_device) == (None, None, None, None)
+
+
 def test_grid_covers_the_file_with_windows_one_hop_apart():
     assert A.grid(60.0, 10.24, 2.0) == (30, 5, 26)
     assert A.grid(61.0, 10.0, 2.0) == (31, 5, 27)  # the last cell is a part cell
