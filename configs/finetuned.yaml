@@ -95,13 +95,20 @@ emotion:
   # of the mean log-probability. On human-labelled test clips of 39 languages (emo_sel_lang.py): tier A mean top-1
   # 74.6 % (v2 70.9 %), tier B 76.1 % (v2 62.9 %); per-language thresholds for 95 % / 85 % precision in the model's
   # selective_thresholds.json.
-  # emo-voice-v5 (2026-11-29 19:54, in use): v2 plus three speaker heads trained after five English sets with
+  # emo-voice-v5 (2026-11-29 19:54, in use until 2026-12-01 03:30): v2 plus three speaker heads trained after five English sets with
   # commercial-use licences were added (CREMA-D, eNTERFACE, JL-Corpus, EMNS, MESS) and with the demo's seven languages
   # (en zh es ja ko de fr) weighing three times in training (emo_heads.py --lang-focus; runs s1f5, s3f5, b3f5,
   # emo_build_v3.ps1 -Runs D:\aa-opt\runs\emo_v5build). Every clip labelled, top-1 on the test clips v3 was also scored
   # on (emo_cmp_v5.py): the seven's lowest, English, 52.3 -> 52.8 %, their mean 76.9 -> 78.0 %; with the new English
   # test clips the seven's lowest is Chinese 64.7 % (English 65.4 %), mean 79.8 %. emo-voice-v3 stays on the E: drive.
-  voice_model: E:/aa-emo/models/emo-voice-v5
+  # emo-voice-v8b (2026-12-01 03:20, in use; the user chose it for the demo): v2 plus three speaker heads trained as
+  # v5's with Basis Global Emotions added, one set per language (runs s1g8, s3g8, b3g8; emo_build_v3.ps1 -Runs
+  # D:\aa-opt\runs\emo_v8bbuild; its attribution is in NOTICE.md). On Basis's held-out speakers, where every emotion
+  # reads the same lines so only the voice tells, the seven's mean is 74.1 % against v5's 64.5 % (fused with v2 as
+  # here). On the older test sets the seven's lowest is Chinese 62.0 % against v5's 64.7 %, mean 78.0 against 79.8 %
+  # (some of those sets give the label away in the words, which v5 leans on). Thresholds fitted without the acted
+  # English tests and the Basis tests. emo-voice-v5 stays on the E: drive.
+  voice_model: E:/aa-emo/models/emo-voice-v8b
   speaker_norm: auto
   # Voice only (the user, 2026-11-26 23:58: drop the text emotion model; the voice model, "EMO", replaces it).
   # So there is no combined distribution and no fifteen fine labels (both split the voice's seven by the text

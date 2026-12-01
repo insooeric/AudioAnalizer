@@ -6,6 +6,12 @@
       "runtimeExecutable": "python",
       "runtimeArgs": ["-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "C:/Users/insoo/OneDrive/Documents/Projects/AudioAnalizer/demo"],
       "port": 8765
+    },
+    {
+      "name": "analyzer-ui",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-I", "-X", "utf8", "C:/Users/insoo/OneDrive/Documents/Projects/AudioAnalizer/ops/remote_ui/laptop_ui.py", "--port", "8766"],
+      "port": 8766
     }
   ]
 }

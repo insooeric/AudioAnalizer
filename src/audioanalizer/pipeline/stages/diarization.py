@@ -405,7 +405,8 @@ def _torch_threads(n: int | None) -> int | None:
 
 def _run_args(cfg: DiarizationConfig) -> tuple:
     """The settings _run_pyannote reads."""
-    return (cfg.min_speakers, cfg.max_speakers, cfg.segmentation_fp16, cfg.embedding_fp16, cfg.embedding_shared)
+    return (cfg.min_speakers, cfg.max_speakers, cfg.segmentation_fp16, cfg.embedding_fp16, cfg.embedding_shared,
+            cfg.short_split_max_sec, cfg.short_split_distance, cfg.short_split_min_rows)
 
 
 def _run_early(job: _Prefetch) -> None:
@@ -1083,6 +1084,9 @@ def _run_pyannote(
     if hasattr(pipeline, "_aa_half"):
         pipeline._aa_half = bool(cfg.embedding_fp16 and pipeline._aa_half_ok)
         pipeline._aa_share = bool(cfg.embedding_shared and getattr(pipeline, "_aa_share_ok", False))
+    if hasattr(pipeline, "_aa_split"):  # audioanalizer.community: the speaker count on short recordings
+        pipeline._aa_split = ((cfg.short_split_max_sec, cfg.short_split_distance, cfg.short_split_min_rows)
+                              if cfg.short_split_max_sec > 0 else None)
     if hasattr(pipeline, "_aa_seg_half"):
         pipeline._aa_seg_half = cfg.segmentation_fp16 and getattr(pipeline, "device", None) is not None and (
             pipeline.device.type == "cuda")

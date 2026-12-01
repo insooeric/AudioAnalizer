@@ -449,9 +449,35 @@ def _assign(scores: np.ndarray) -> np.ndarray:
     return out
 
 
+def _more_by_split(train: np.ndarray, unit: np.ndarray, labels: np.ndarray, distance: float, fewest: int) -> int:
+    """How many of VBx's clusters hold two voices: each cluster's training rows in two by k-means on their unit
+    vectors; one that has at least `fewest` rows in each half and whose halves' mean embeddings are further apart
+    (cosine distance) than `distance` counts once."""
+    from scipy.spatial.distance import cosine
+    from sklearn.cluster import KMeans
+
+    more = 0
+    for c in np.unique(labels):
+        m = labels == c
+        if m.sum() < 2 * fewest:
+            continue
+        by = KMeans(n_clusters=2, n_init=3, random_state=42).fit_predict(unit[m])
+        if min(int(np.sum(by == 0)), int(np.sum(by == 1))) < fewest:
+            continue
+        rows = train[m]
+        if cosine(rows[by == 0].mean(axis=0), rows[by == 1].mean(axis=0)) > distance:
+            more += 1
+    return more
+
+
 def cluster(embeddings: np.ndarray, segmentations: np.ndarray, plda: Plda, num_clusters: int | None = None,
-            min_clusters: int = 1, max_clusters: float = math.inf) -> np.ndarray:
-    """(chunks, speakers) clusters: pyannote.audio 4.0's VBxClustering."""
+            min_clusters: int = 1, max_clusters: float = math.inf,
+            split: tuple[float, int] | None = None) -> np.ndarray:
+    """(chunks, speakers) clusters: pyannote.audio 4.0's VBxClustering.
+
+    split: (distance, fewest rows a half), for short recordings (Pipeline.__call__, DiarizationConfig.short_split_*;
+    not pyannote's): with no number of clusters given, each of VBx's clusters that _more_by_split finds two voices in
+    counts as two, and the clusters are made again with that count (the k-means path a given count takes)."""
     from scipy.cluster.hierarchy import fcluster, linkage
     from scipy.spatial.distance import cdist
     from scipy.special import softmax
@@ -473,10 +499,13 @@ def cluster(embeddings: np.ndarray, segmentations: np.ndarray, plda: Plda, num_c
     kept = gamma[:, pi > 1e-7]
     centroids = kept.T @ train / kept.sum(0, keepdims=True).T
     found = len(centroids)
-    if found < min_clusters:
+    want = found + (_more_by_split(train, unit, kept.argmax(axis=1), *split) if split and not num_clusters else 0)
+    if want < min_clusters:
         num_clusters = min_clusters
-    elif found > max_clusters:
+    elif want > max_clusters:
         num_clusters = int(max_clusters)
+    elif want != found:
+        num_clusters = want
     forced = bool(num_clusters) and num_clusters != found
     if forced:
         from sklearn.cluster import KMeans
@@ -591,6 +620,9 @@ class Pipeline:
         self._aa_half_ok = self._aa_share_ok = True
         self._aa_half = self._aa_share = self._aa_seg_half = False
         self._aa_seg_batch = self.segmentation_batch_size
+        # (longest recording in seconds, distance, fewest rows a half): cluster's split on short recordings, or None
+        # (DiarizationConfig.short_split_*, set by _run_pyannote per call)
+        self._aa_split: tuple[float, float, int] | None = None
         # scipy's parts, which the clustering needs after the networks' seconds: imported beside them
         self._ready = threading.Thread(target=self._prepare, name="community-imports", daemon=True)
         self._ready.start()
@@ -671,7 +703,10 @@ class Pipeline:
             return Turns([])
         embeddings = D._embeddings_per_chunk(self, file, Chunks(active, chunks), exclude_overlap=True)
         self._ready.join()
-        hard = cluster(embeddings, active, self.plda, num_speakers, int(low), high)
+        split = None
+        if self._aa_split is not None and not num_speakers and waveform.shape[1] <= self._aa_split[0] * SAMPLE_RATE:
+            split = (float(self._aa_split[1]), int(self._aa_split[2]))
+        hard = cluster(embeddings, active, self.plda, num_speakers, int(low), high, split=split)
         count = np.minimum(count, high).astype(np.int8)
         hard[np.sum(active, axis=1) == 0] = -2
         return Turns(turns(active, hard, count, at, frames))

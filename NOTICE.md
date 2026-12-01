@@ -147,6 +147,12 @@ mapping their labels to Ekman's six emotions and neutral):
 
 None of the data is redistributed here.
 
+**`emo-voice-v8b`** (the voice emotion model in use from 2026-12-01) adds speaker heads that were also trained on
+Basis Global Emotions. Developed using Basis Global Emotions, published by Basis:
+<https://huggingface.co/datasets/basis-ai/basis-global-emotions>, revision 57f26ff90a6240e54df94a2fabaf0f744df02575.
+Used under the Basis Data License (free for commercial use; no resale or redistribution): the recordings and anything
+made from them (clips, features) stay on the training machine and are not redistributed here.
+
 **jrgillick/laughter-detection** — the `resnet_with_augmentation` laughter detector by
 Jon Gillick, Wesley Deng, Kimiko Ryokai and David Bamman ("Robust Laughter Detection in
 Noisy Environments", Interspeech 2021), <https://github.com/jrgillick/laughter-detection>,

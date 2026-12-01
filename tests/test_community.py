@@ -167,6 +167,31 @@ def test_a_number_of_speakers_that_vbx_does_not_find_is_made():
     assert np.array_equal(plain, same)
 
 
+def test_two_voices_in_one_cluster_count_as_two():
+    pytest.importorskip("sklearn")
+    rng = np.random.default_rng(1)
+    a, b = np.eye(8)[0], np.eye(8)[1] * 0.6 + np.eye(8)[0] * 0.8  # cosine distance 0.2 between the voices
+    train = np.vstack([a + 0.01 * rng.normal(size=(10, 8)), b + 0.01 * rng.normal(size=(10, 8))])
+    unit = train / np.linalg.norm(train, axis=1, keepdims=True)
+    one = np.zeros(20, dtype=int)
+    assert C._more_by_split(train, unit, one, 0.1, 6) == 1
+    assert C._more_by_split(train, unit, one, 0.3, 6) == 0  # not that far apart
+    assert C._more_by_split(train, unit, one, 0.1, 11) == 0  # too few rows for two halves of 11
+    assert C._more_by_split(train, unit, np.r_[np.zeros(10, int), np.ones(10, int)], 0.1, 3) == 0  # each one voice
+
+
+def test_the_split_raises_the_count_unless_a_count_is_given():
+    pytest.importorskip("sklearn")
+    emb, active, _ = _voices(40)
+    plain = C.cluster(emb, active, _NoPlda())
+    assert np.array_equal(C.cluster(emb, active, _NoPlda(), split=(1.9, 6)), plain)  # no halves that far apart
+    more = C.cluster(emb, active, _NoPlda(), split=(1e-9, 6))  # every cluster's halves differ a little
+    assert len(np.unique(more)) > len(np.unique(plain))
+    assert len(np.unique(C.cluster(emb, active, _NoPlda(), max_clusters=5, split=(1e-9, 6)))) == 5
+    given = C.cluster(emb, active, _NoPlda(), num_clusters=4, min_clusters=4, max_clusters=4, split=(1e-9, 6))
+    assert np.array_equal(given, plain)
+
+
 def test_another_model_revision_or_setting_is_left_to_pyannote(tmp_path, monkeypatch):
     config = SimpleNamespace(models_dir=tmp_path)
     cfg = Config().diarization

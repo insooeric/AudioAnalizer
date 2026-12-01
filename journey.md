@@ -7299,3 +7299,233 @@ on Common Voice.
 - Emolia English: 29 of 80 shards read (B000028 at 00:39), about 4.3 min a shard, parts up to emolia_en__m38; about 3.7 h left (ends ~04:25). The other builder: zh done to its last shards, ko at B000011, ja B000010, fr B000009 (2.6-3.6 min a shard).
 - Haiku keeps up (emolia_ja__m6, 1,894 rows in 22 s at 00:35); the gate followed at 00:37; the feature runner is on w2vbert for emolia_en__m28 / ko__m6 / zh__m6 (about 16 clips/s). Fuse cycle last ran 23:45, next ~01:15.
 - v6 chain still waits for the English builder's exit line. Disks D: 232 GB, E: 268 GB free. Nothing stuck, nothing changed. Nothing committed.
+### 2026-11-30 02:42 - heartbeat
+
+- Emolia English: 56 of 80 shards read (B000055 at 02:41), parts up to emolia_en__m70; about 1.8 h left (~04:30). The other builder: fr at B000018, ko at B000020 (near its 20), ja and de still going.
+- Haiku on emolia_en__m70 (m69: 5,000 rows in 48 s); gated to emolia_en__m66 (02:34); features: w2vbert on emolia_en__m58 / fr__m12 (about 16 clips/s). Fuse cycle ran 01:15 (emolia_zh__m7-m9 fused), next ~02:46.
+- v6 chain still waits for the English builder's exit line. D: 232 GB, E: 255 GB free. Basis Global Emotions: still awaiting review. Nothing stuck, nothing changed. Nothing committed.
+### 2026-11-30 04:42 - heartbeat; both Emolia builders done; fuse cycle every 20 min
+
+- **Emolia builders ended:** zh ko ja de fr at 03:35 (exit 0, last part emolia_ja__m15), English at 04:08 (exit 0, 80 shards, parts to emolia_en__m100). Haiku labelled the last English part at 04:15; the gate is through emolia_en__m100.
+- **v6 chain:** both exit lines seen at 04:16; now waits for 25 sets (11,918 pool clips) to have both features and fused rows. Features: w2vbert on emolia_en__m88-m92 and the last de parts (about 16 clips/s).
+- **Fuse cycle restarted (04:43):** the old emo_cycle.ps1 (pid 23464, from 11-28 15:45, `-MaxHours 40`) would have fused only at 05:47 and 07:17 and then ended at 07:46, so sets finishing features after 07:17 would never reach pcmtrain before the chain's 09:00 deadline. Stopped it while it slept (no fuse running) and launched `emo_cycle.ps1 -EveryMin 20 -MaxHours 8` (pid 24792); its first fuse began 04:43. The chain should start training about 20-30 min after the feature runner finishes the emolia parts.
+- D: 232 GB, E: 250 GB free. Basis Global Emotions: still awaiting review. Nothing committed.
+### 2026-11-30 06:42-07:01 - heartbeat; one Emolia part held the v6 chain
+
+- **Found:** the v6 chain had waited since 05:46 on "1 set (0 clips)": emolia_en__m3 was never gated. Haiku answered 4,945 of its 5,000 rows on 11-29 22:46-23:00 (835 s, 107 calls); the rest failed as call errors, so they were neither labelled nor written to the missing file, and the gate's 99 % rule held the part. All other 179 Emolia parts were gated; every Emolia part had both features by then (the feature runner was on synthetic voxgcp_el sets).
+- **Fix:** removed out/emolia_en__m3.claude.done so the loop retried the 55: Haiku refused all four calls ("API Error: Haiku 5.5 can't help with this", 06:46-06:59), so they will not be labelled by retrying. Wrote the 55 ids to emolia_en__m3.claude.missing.jsonl (scratchpad mark_refused.py; `"why": "refused"`) and copied it to E:\aa-emo\claude. Gated 07:01:17: kept 922 of 5,000 (785 emotional, 55 unanswered, 82 neutral sample).
+- **Next:** the feature runner takes emolia_en__m3 in its next pass, the 20-min fuse cycle fuses it, then the chain starts s1f6 and b1f6 (by 09:00 at the latest in any case). Fuse cycle ran 06:27 (10 sets rewritten of 1,037).
+- Basis Global Emotions: still awaiting review. Nothing committed.
+### 2026-11-30 08:42-09:00 - heartbeat; v6 training started; s1f6 compared
+
+- **v6 chain:** emolia_en__m3 had both features and fused rows at 07:56; s1f6 (whisper, pseudo weight 1, focus x3) trained 07:56-08:39 (43 min); b1f6 (w2v-BERT) started 08:39.
+- **cmp_v5.ps1** gained `v6 = D:\aa-opt\runs\emo_v6` in its run folders (copied to the MSI). Same-clip comparison, run with `-Out D:\aa-opt\runs\emo_v6` (v5 = v5b\whisper-s1f5 + v5\whisper-s3f5 + v5\w2vbert-b3f5). The test clips now come from the current pcmtrain rows, so the numbers differ from 11-29's (English 4,813 clips, all its tests, so English is no longer the lowest); A and B are always scored on the same clips.
+  - v5 itself: lowest zh 64.7, mean of the seven 79.8.
+  - v5 with s1f6 instead of s1f5: lowest zh 64.6 (-0.1, 1-2 of 1,698 clips), mean 80.0; en 65.4 -> 65.8, ja +0.3, ko +1.0, de +0.4, es -0.7 (151 clips), fr -0.1.
+  - s1f6 alone against s1f5 alone: lowest zh 61.1 -> 62.0, mean 77.8 -> 78.1.
+  - Not adopted on this alone (the lowest did not rise). Mixes with b1f6 follow when it is done.
+- Nothing committed.
+### 2026-11-30 09:21-09:30 - v6 not adopted; Chinese is the lowest; v7 focuses on zh and en
+
+- **b1f6 done 09:20** (41 min). Same-clip comparisons against v5 (lowest of the seven zh 64.7, mean 79.8; D:\aa-opt\runs\emo_v6\cmp-*.md):
+  - s1f6 + s3f5 + b3f5: zh 64.6, mean 80.0 (the best mean)
+  - s1f5 + s3f5 + b1f6: zh 63.5, mean 79.1
+  - s1f6 + s3f5 + b1f6: zh 63.8, mean 79.4
+  - s1f6 + s3f5 + b3f5 + b1f6: zh 64.2, mean 79.5
+  - all five: zh 63.9, mean 79.5
+  - b1f6 alone against b1f5 alone: lowest en 60.0 -> 60.3, mean 75.9 -> 76.8
+  - **Not adopted:** no mix raises the lowest language. EMO v5 stays in the config and the demo arm. Emolia (mostly English; Chinese had only 9 shards) helped English (+0.4) but not Chinese.
+- **Why Chinese is low** (D:\aa-opt\emo_confuse.py, v5 mix): zh = csemotions (698 test clips, 90.5 %) + HESD (1,000 test clips, 46.7 %; Henan dialect, elderly, 2 test speakers of 8; raw labels anxious / calm / happy / help_seeking / irritable / low_mood, help_seeking unmapped). HESD recall: anger (irritable) 71.5 %, neutral (calm) 70.5 %, sadness (low mood) 52.5 %, happiness 32.0 % (45 to anger, 73 to neutral), fear (anxious) 7.0 % (73 to neutral, 60 to sadness). csemotions: surprise 45.5 % (33 of 66 to anger).
+- **v7** (D:\aa-opt\runs\emo_v7, chain_v4.ps1 with new `-LangFocus`, passed to emo_grid.ps1): s1z7 (whisper) and b1z7 (w2v-BERT), v6's recipe but `-LangFocus en,zh` x6 (the two lowest of the seven, zh 64.7 and en 65.4; the other five are at 81.8 or more). Started 09:24. In a mix it would replace s1f5 / b3f5 while s3f5 (focus on all seven) stays. Adopt only if the lowest of the seven rises.
+- Nothing committed.
+### 2026-11-30 10:42-10:55 - heartbeat; v7 (pseudo weight 1, focus zh+en) not adopted; v7b queued
+
+- **v7 done:** s1z7 09:24-10:05, b1z7 10:05-10:46. Same-clip comparisons against v5 (zh 64.7 lowest, mean 79.8; D:\aa-opt\runs\emo_v7\cmp-*.md; cmp_v5.ps1 now knows v7 and v7b):
+  - s1z7 alone against s1f5 alone: zh 61.1 -> 62.8, en 62.5 -> 64.5
+  - b1z7 alone against b1f5 alone: lowest en 60.0 -> 61.6, mean 75.9 -> 76.3
+  - s1z7 + s3f5 + b3f5: zh 64.4, mean 80.2 (HESD 46.7 -> 46.0, csemotions 90.5 -> 90.8)
+  - s1z7 + s1f5 + s3f5 + b3f5: zh 64.1
+  - s1z7 + s1f6 + s3f5 + b3f5: zh 64.0
+  - s1f5 + s3f5 + b1z7: zh 63.7
+  - s1z7 + s3f5 + b1z7: zh 64.2
+  - v5 + b1z7: zh 64.3
+  - s1z7 + s3f5 + b3f5 + b1z7: zh 64.4
+  - Not adopted: no mix raises the lowest.
+- **Reading:** the single teacher-data heads (s1, b1) reach only 41-44 % on HESD; the v5 mix's 46.7 % comes mostly from the human-labels-only heads (s3f5, b3f5; pseudo weight 0). Focus on those next.
+- **v7b queued** (D:\aa-opt\runs\emo_v7b; chain_v4.ps1 `-After D:\aa-opt\runs\emo_v7\chain.log`): s3z7 (whisper) and b3z7 (w2v-BERT), pseudo weight 0, `-LangFocus en,zh` x6. To be mixed as s1f5 + s3z7 + b3z7, or s3z7 / b3z7 in place of s3f5 / b3f5, against v5.
+- Label loop idle (nothing new for the seven). D: 231 GB, E: 244 GB free. Nothing committed.
+### 2026-11-30 12:40-12:55 - heartbeat; v7b (human labels only, focus zh+en) not adopted; v5 stays for the demo
+
+- **v7b done:** s3z7 10:53-11:35, b3z7 11:35-12:15 (D:\aa-opt\runs\emo_v7b). Same-clip comparisons against v5 (zh 64.7 lowest, mean 79.8; cmp-*.md there):
+  - s3z7 alone against s3f5 alone: zh 65.0 -> 64.5 (worse)
+  - b3z7 alone against b3f5 alone: lowest en 62.6 -> 63.1, mean 77.8 -> 77.4
+  - m1 s1f5 + s3z7 + b3f5: zh 64.8, mean 79.8 (en 66.1, es 91.4 = -2.0, HESD 46.5)
+  - m2 s1f5 + s3f5 + b3z7: zh 64.7, mean 79.8
+  - m3 s1f5 + s3z7 + b3z7: zh 64.0
+  - m4 s1z7 + s3z7 + b3z7: zh 64.7, mean 80.0 (en 66.8, de 89.4, es 90.7)
+  - m5 s1f5 + s3f5 + s3z7 + b3f5 + b3z7: zh 64.8, mean 79.9 (HESD 46.6, es -2.0)
+- **Not adopted:** the best rise of the lowest is +0.1 (about 2 of 1,698 Chinese clips), it comes from csemotions while HESD itself drops (46.7 -> 46.5/46.6), and Spanish loses 2.0 (3 of 151 clips). A rebuild two days before the demo is not worth noise.
+- **Reading:** weighting Chinese six times, with or without teacher data, does not move HESD. Its two test speakers (elderly, Henan dialect) are a domain gap the current training data cannot close. v5 stays as the demo model; no more zh-focus runs.
+- Basis Global Emotions: still awaiting review (12:45). Label loop, gate, features and fuse cycle idle with nothing new (fuse 12:39, 0 sets rewritten). GPU idle. D: 230 GB, E: 243 GB free. Nothing committed.
+### 2026-11-30 13:40-14:20 - upload UI: analysis server on the MSI, page on the laptop
+
+- The user asked for a localhost to try recordings themself, with the server on the MSI and the UI on the laptop. New in ops/remote_ui/ (nothing committed):
+  - msi_server.py (copied to D:\aa-opt\ui, kept running by msi_server.ps1, started detached 14:11): standard-library HTTP server on 127.0.0.1:8770 only; one job at a time through D:\aa-opt\demo1 with its configs\finetuned.yaml (emo-voice-v5); waits for the GPU under 1,500 MiB and sets TIMING_BUSY while a job runs, like demo_run.ps1; jobs in D:\aa-opt\ui\jobs\<id>, log D:\aa-opt\ui\server.log. Stop: create D:\aa-opt\ui\STOP_UI.txt, then end its python.
+  - laptop_ui.py + ui.html (launch.json "analyzer-ui", http://127.0.0.1:8766): drop a file, it goes through an SSH tunnel the script keeps open (local 8770 -> MSI 127.0.0.1:8770, so no MSI firewall change), progress while queued / waiting for the GPU / analysing, then the emotion view rendered on the laptop with src/audioanalizer/viewer.py beside a copy of the audio (C:\Users\insoo\aa-ui-runs\<id>); earlier runs listed.
+- Tested end to end: mix_en.wav by curl (2:29 of audio, 25 s on the MSI, same 31 segments as the v5 demo page, voice emo-voice-v5) and again from the page with a Korean file name (20.6 s, opened the view by itself; seeking works). Busy flag cleared after each job.
+### 2026-11-30 14:42 - heartbeat; Basis access granted, its licence read, waiting for the user's call
+
+- **Basis Global Emotions: access granted** (seen 14:43; the dataset page says "You have been granted access"). Nothing downloaded.
+- **LICENSE read in full** ("Basis Data License - Free for Commercial Use, No Resale/Redistribution", v1.0, Luvu, Inc. operating as Basis; adapted from the Montreal Data License):
+  - Allowed: training, fine-tuning and evaluation for research and commercial use, royalty-free and perpetual; models and results are ours to sell or run as a service; weights and code need not be published.
+  - Duties: the recordings and anything that holds them (clips, features, embeddings) never leave our machines. Public docs (model card or notices page) carry attribution: "Developed using Basis Global Emotions, published by Basis" plus the repository URL and revision. Storage needs access control and encryption in transit and at rest. Any leak is reported to data@withbasis.co within 72 hours. No identifying or contacting speakers, no voice clone of a participant, no sharing of HF tokens.
+  - It is a contract under California law between Basis and the requester (the user's HF account), not a standard open licence such as MIT or Apache.
+- **Held for the user:** the training-data rule asks for commercial-use data (this qualifies), but the user also said only MIT/Apache-style licences with no licence problems at all, and this is a custom contract with duties (encryption at rest on the MSI is not yet checked). Asked the user.
+- **What it holds for the seven:** English about 19 h (US 8.5, CA 4.6, GB 4.1, AU 1, NZ 1), Spanish about 60 h over 11 countries, Japanese 8.8 h, French 6.5 h, Korean 6.2 h, German 4.2 h, but Mandarin only 1.3 h (337 recordings, Taiwan). It is unlikely to lift Chinese, the lowest, before the demo; English and the languages after the demo would gain most.
+- Runners idle (label loop, gate, features, fuse cycle; nothing new). The UI servers are up (MSI 8770 through the tunnel, laptop 8766). GPU idle. D: 230 GB, E: 243 GB free. Nothing committed.
+### 2026-11-30 14:45-15:55 - Basis approved by the user: whole download, the seven's sets built, v8 queued
+
+- **The user approved Basis for training** after reading the licence summary ("오 야 써", then "일단 전부 하나도 빠짐없이 다운받아 그리고 써"; 168 GB on E: is fine). Duties kept: the recordings and their features stay on the MSI; attribution goes into the docs when a model trained on it ships.
+- **Download** (basis_fetch.py, revision 57f26ff9, to E:\basis\raw): the xet path hung (0 bytes in 12 min), so it was restarted at 14:50 over plain HTTP (HF_HUB_DISABLE_XET=1), about 12 MB/s. The seven's locales were in by about 15:35; all 168 GB is due about 18:50. CHECKSUMS.sha256 lists only six top-level files, so basis_manifest.py wrote SHARDS.sha256 (sha256 and size of all 449 files, from the Hub's LFS metadata).
+- **Pool sets** (emo_pool_basis.py, one set per locale, basis_<locale>):
+  - Labels are the speakers' own steers. Every neutral reading becomes neutral. angry, disgusted, afraid, happy, sad and surprised become the six emotions (medium and full readings). frustrated, excited, amused, laughing, relieved, proud, disappointed, crying and confused go to their F15 family, full readings only. The other steers' readings stay out of the pool (no honest L7 label).
+  - Split by speaker: test 10 %, validation 5 %.
+  - 17 of the 20 locales were built 15:01-15:39 (about 15,100 clips, roughly 60 % neutral; zh-TW 221, yue-HK 283). de-DE, en-AU and en-CA waited behind empty .incomplete files the hung xet run left in the hub cache; that test was dropped (full size plus sha256 decide) and the builder restarted 15:52.
+- **Features** started on the Basis sets at once (feats_priority.txt now lists basis_* first; whisper about 6 clips/s). Fuse cycle restarted 14:53 (every 20 min, 30 h).
+- **v8 chain** (D:\aa-opt\runs\emo_v8): the v5 recipe plus Basis. s3b8 (whisper, pseudo weight 0), b3b8 (w2v-BERT, 0) and s1b8 (whisper, 1), all `::3`. It waits for basis_pool.done.log (written only once every asked locale is built), then for the sets' features and fused rows. A first launch at 14:53 read the builder's empty run as ready and started s3b8 without Basis; it was killed within seconds and relaunched behind the done file.
+- Comparison against v5 on the same clips when s3b8 / b3b8 / s1b8 are done (Basis test sets reported apart). Nothing committed.
+### 2026-11-30 16:43 - heartbeat; Basis fused, v8 about to train; a "Korean" upload was English audio
+
+- The user's upload (a Korean-titled LoL clip, mp3) came back as English 100 % with an English transcript. There is no translation step in the pipeline. lid_probe.py (Whisper large-v3 on the MSI CPU, three 30 s windows) also heard English at 0.992-0.999 in every window, so both language classifiers agreed. The user then found that their downloader had saved the English dubbed track (translated audio). Nothing to fix in the pipeline.
+- Basis: all 20 seven-language sets have features (16:27) and fused rows (16:37). The v8 chain checks every 10 min and starts s3b8 next; if an upload is analysing at that moment, the training start yields to TIMING_BUSY and retries 10 min later. Download 76 of 168 GB (E: 162 GB free).
+- Label loop idle; gate idle. Nothing committed.
+### 2026-11-30 18:42-19:00 - heartbeat; the MSI is offline
+
+- The MSI dropped off Tailscale at about 18:30 (ssh times out, ping lost, "offline, last seen" 12 min at 18:42 and 29 min at 18:59). It did not come back within 15 min, so it is off, asleep, stuck in a restart or off the network. Nothing can be checked or fixed from here until it is back; the v8 chain (s3b8 / b3b8 / s1b8, started about 17:00), the Basis download (76 of 168 GB at 16:43) and the UI server were running on it. Asked the user to look at the machine.
+- Laptop label loop idle since 06:59 (all sets done). Nothing committed.
+- 20:03: still offline (last seen 1 h 30 min ago). The next heartbeat checks again. Nothing committed.
+
+### 2026-11-30 20:42 - heartbeat; the MSI is still offline
+
+- Offline since about 18:30 (Tailscale "last seen 2h ago", ping lost). Nothing on it can be checked; waiting for the user to look at the machine. Nothing committed.
+
+### 2026-11-30 22:42 - heartbeat; the MSI is still offline
+
+- Offline since about 18:30 (Tailscale "last seen 4h ago"). v5 stays the demo model unless the MSI comes back in time for v8. Nothing committed.
+
+### 2026-11-30 22:48-23:00 - the MSI is back (a Windows update restart); v8 so far is below v5
+
+- The outage was a Windows update: the MSI restarted at 18:30 and was off Tailscale until about 22:45 (the user switched it back on). Every detached job died with it.
+- v8 had finished s3b8 (17:30) and b3b8 (18:14); s1b8 was 15 min in. Relaunched s1b8 alone (emo_grid.ps1 -Out D:\aa-opt\runs\emo_v8 -Runs s1b8:whisper:1:2:voxtts_+voxgcp_::3, 22:49, about 45 min). Basis download relaunched (resumes; 146.7 GB of 168 here). UI server relaunched; the laptop tunnel reconnected by itself (health ok). Feature runner and fuse cycle left off until s1b8 is done (nothing for the seven is waiting on them).
+- Compared on the same clips (cmp_v5.ps1, now with v8; Basis test clips are not in v5's files, so they are left out): the mix v5b s1f5 + v8 s3b8 + v8 b3b8 has the seven's lowest 62.1 (zh) against v5's 64.7, mean 77.9 against 79.8 (en -2.7, zh -2.6, es -4.6, de -2.0; ko equal). Singles also lower: s3b8 61.4 vs s3f5 65.0, b3b8 59.7 vs b3f5 62.6. Not adopted; v5 stays. The full v8 mix gets the same test when s1b8 is done.
+- Nothing committed.
+
+### 2026-11-30 22:50-22:56 - why v8 (with Basis) fell below v5, and v8b
+
+- The user asked why Basis, cleaner than the teacher-labelled data, made the model worse. Cause found in emo_heads.py's weighting: every set weighs alike (a set's rows share one set's weight), and Basis came in as 20 pool sets, one per locale. So Basis counted as 20 corpora: Spanish 9 (against mesd's 1), English 5. With the x3 focus on the seven, their share of the labelled weight went from 0.51 (v5 s3f5) to 0.68 (v8), so Basis's scripted read lines took about half of the seven's labelled weight and every other language lost a third of its weight. That fits the result: the drops were broad (en -2.7, es -4.6, enterface -22.7, and kn -17.1, id -14.6, pa -10.3, languages Basis does not have). The quality of Basis was not the problem.
+- Fix: emo_heads.py groups basis_<lang>_<region> into one set per language (basis_en, basis_es, ...), like the other multilingual corpora. Stopped s1b8 (same weighting) and started v8b at 22:53 (D:\aa-opt\runs\emo_v8b: s3g8, b3g8, s1g8, the v5 recipe; about 45 min each, done about 01:10). Compared against v5 on the same clips when done; adopted only if the seven's lowest rises. Nothing committed.
+- v8b check: the seven's share of the labelled weight is 0.588 now (v5 0.510, v8 0.680), so Basis weighs like 8 corpora (one per language, yue included) instead of 20.
+
+### 2026-11-30 23:25-23:32 - progress check; v8b restarted once, Basis download complete
+
+- Basis download finished at 23:20 (fetch.log "exit 0"): 440 data shards, 156.653 GiB, the same count and bytes as SHARDS.sha256. Each shard's sha256 is checked when its locale is pooled.
+- v8b's train.log had no "on the GPU" line 30 min after its 22:54 start, with the GPU at 5,981 MiB and P8, so it looked stuck in CUDA start-up and was stopped (logs kept as train-stuck-2254.log, grid-stuck-2254.log) and started again at 23:28. The new run logged that line at once and then showed the same GPU picture (about 6 GB, P8 / P3, 10-30 %), which is how these small heads train on this GPU. So the first run was most likely training, and its line was lost: the trainer's output reaches train.log through Add-Content line by line, and my polling read the file every 20 s then (a sharing clash drops the line). About 35 min lost; v8b now ends about 01:45. Next time: judge a run by the GPU and the process, not by a missing log line, and poll less often. gpudiag.ps1 (driver events, a fresh CUDA start) showed the driver fine (no display-driver events since the restart; CUDA starts in 0.2 s).
+- Nothing committed.
+
+### 2026-12-01 00:20-00:40 - outage cause; first v8b head; Basis and word cues
+
+- The user: the MSI was offline because the internet went down (the Windows update restart was at 18:30; the connection came back about 22:45). Now direct over the LAN again.
+- s3g8 (v8b whisper, pseudo weight 0, Basis one set per language) finished 00:11. Against v5's s3f5 on the same clips: the seven's lowest 61.9 (zh) against 65.0, mean 77.4 against 79.2. v8's s3b8 had 61.4, so the weighting fix moved it only half a point: the weighting was not the main cause. In the v5 mix in place of s3f5: lowest 63.3 against 64.7, mean 79.1 against 79.8.
+- Where it falls (emo_pred_shift.py, per-label recall, heads alone): enterface 97.1 -> 74.9, every label down; emovoice_en 73.0 -> 66.0; oreau 85.7 -> 73.2; hesd 43.1 -> 41.4 (neutral 63.5 -> 40.0, and disgust / surprise now predicted 58 / 55 times though HESD has neither). It learned Basis (Basis test clips 62-86 % against v2's 31-75 %).
+- Likely reason: in eNTERFACE every emotion has its own five sentences, and EmoVoice's texts match their emotion, so v5 can read the label off the words, which the whisper encoder carries. Basis reads the same line in every emotion, which teaches the heads that words do not decide the label; that is right for real speech but costs on test sets whose words give the label away. Natural-speech sets did not rise either (meld_dev 35.5 -> 35.4, berst 44.2 -> 42.9), so there is no sign yet that v8b is better on real recordings.
+- b3g8 and s1g8 still train (done about 01:45); the full v8b mix is compared then. v5 stays unless the seven's lowest rises. Nothing committed.
+
+### 2026-12-01 00:42 - heartbeat
+
+- v8b: s3g8 done (00:11), b3g8 training (done about 00:56), then s1g8 (about 01:40). Feature runner, fuse cycle and gate stay off since the restart (nothing for the seven waits on them; the Emolia builders finished earlier). Label loop idle. Nothing committed.
+
+### 2026-12-01 00:56-01:00 - second v8b head, still below v5
+
+- b3g8 (v8b w2v-BERT) done 00:55. Against v5 on the same clips: b3g8 alone lowest 59.2 (en) against b3f5's 62.6, mean 76.0 against 77.8. Mixes: v5b s1f5 + s3g8 + b3g8 lowest 62.1 (zh), mean 77.8; v5 with only b3g8 swapped in 64.3 (zh), mean 79.2; v5 64.7 / 79.8. Not adopted.
+- s1g8 trains until about 01:40; compared then. v5 stays the demo model unless that changes it. Nothing committed.
+
+### 2026-12-01 01:46-01:55 - v8b done; not adopted, v5 stays
+
+- s1g8 (v8b whisper, pseudo weight 1) done 01:39. Alone it is above v5b's s1f5 (lowest 62.1 zh against 61.1, mean 78.4 against 77.8), the only v8b head that is.
+- Mixes against v5 (lowest 64.7 zh, mean 79.8): full v8b (s1g8 + s3g8 + b3g8) 62.0 / 78.0; v5 with s1g8 in place of s1f5 64.4 / 79.8; v5 plus s1g8 as a fourth head 64.2 / 79.8. None raises the lowest, so v5 stays the demo model (configs/finetuned.yaml and the demo1 arm unchanged).
+- Training queue empty. Feature runner and fuse cycle stay off. Nothing committed.
+
+### 2026-12-01 01:50-01:58 - speaker count: two men heard as one
+
+- The user: on YouTube clips the transcripts are good, but a talk of two men and a woman came out as one man and one woman, though the two men sound clearly different. Asked whether a fix fits before the demo.
+- diar_probe.py / .ps1 (new; the arm's community-1 pipeline on one file with other VBx settings or a forced count, per speaker seconds, turns and median pitch) on their Korean clip (73.5 s, job 20261130-164604-aaa77a):
+  - default (threshold 0.6, Fa 0.07, Fb 0.8): 2 speakers, 36.3 s at 176 Hz and 23.1 s at 223 Hz. AHC threshold 0.5 or 0.4: still 2 (VBx merges again). Fa 0.2: 6; Fb 0.4: 4; both: 12 (over-split).
+  - forced 3: the 176 Hz speaker splits into 0-13 s plus 40-43 s (168 Hz) and 15-35 s (183 Hz); the 223 Hz speaker stays. So the voices do separate in the embeddings; the automatic count merges them.
+- Options put to the user: a speaker-count box on the upload page (passes num_speakers; automatic stays the default), about an hour; and/or a gentler VBx setting checked on the AMI / ICSI meetings so it does not over-split there, a few hours. Nothing committed.
+
+### 2026-12-01 01:58-02:20 - automatic speaker count on short recordings
+
+- The user: no speaker-count box ("화자 수 칸 추가는 절대로 안됨"); fix the automatic count.
+- diar_sweep.py (community-1 VBx settings on the same networks; 9 AMI / ICSI meetings whole and 96 windows of 75 s): default meetings DER 15.87, count off 0.2; windows count right 51.0 %, too few 46.9 %, too many 2.1 %, DER 19.17. So short recordings are counted low as a rule, long meetings are fine. No global Fa / Fb / threshold fixes windows without over-splitting meetings (Fb 0.5: windows right 60.4 % but meetings off 1.2; Fa 0.1: meetings off 2.7). The Korean clip stays at 2 under every setting except Fa >= 0.1 (4-5).
+- diar_count.py (cached networks in D:\aa-opt\diar_cache): split test after VBx (each cluster in two by k-means on community-1 embeddings, split above a cosine distance) or an AHC count, then the forced count. Applied to every recording up to 900 s it changes IS1009a (meeting DER 15.87 -> 17.48 at 0.35-0.45) and over-splits 300 s windows (too many 4.5 -> 15-30 %).
+- diar_ecapa.py with SpeechBrain spkrec-ecapa-voxceleb (Apache-2.0, 85 MB, downloaded to D:\aa-models\hub): on 75 s windows its split distance tells merged from pure speakers better (AUC 0.81-0.85 against 0.66-0.78; above 0.4 it splits 13 of 21 merged, 0 of 58 pure), on 300 s windows weakly (0.59-0.70). But on the Korean clip the woman's cluster is the most varied (0.82, against 0.58 for the men's), and its halves of the men's cluster are mixed in time, so it does not find the two men there.
+- Best candidate: split test on community-1 embeddings at 0.38, only for recordings up to 120 s (diar_count --short 120): meetings and 300 s windows unchanged; 75 s windows right 51.0 -> 57.3 %, too few 46.9 -> 38.5 %, too many 2.1 -> 4.2 %, DER 19.17 -> 19.08; the Korean clip 2 -> 3 (right). But the user's "Sensitivity Training" short (60 s) goes 3 -> 5 (its clusters split at 0.41 and 0.513), and no threshold splits the Korean men (0.392) without it. Asked the user how many people that clip has before wiring anything in. Nothing changed in the pipeline; nothing committed.
+
+### 2026-12-01 02:20-02:40 - short-recording speaker split in the pipeline
+
+- The user: the Sensitivity Training short has 6 people, 5 told apart by ear; the trained model should tell them apart (not all 6). So the 0.38 split's 3 -> 5 is right, like the Korean clip's 2 -> 3.
+- Code (repo src, copied into the demo arm D:\aa-opt\demo1\src by split_stage.ps1 -Deploy; old files in D:\aa-opt\splitold):
+  - community.py: _more_by_split (each VBx cluster's training rows in two by k-means on their unit vectors; counts once when each half has at least `fewest` rows and the halves' mean embeddings are further apart than `distance`, cosine) and cluster(split=...) (with no count given, the VBx count plus those, then the k-means path a given count takes; clamped to the speaker bounds). Pipeline.__call__ passes the split for recordings up to the limit with no num_speakers.
+  - config.py: DiarizationConfig.short_split_max_sec 120 (0 off), short_split_distance 0.38, short_split_min_rows 6, with the evidence.
+  - diarization.py: _run_pyannote sets the pipeline's _aa_split from the config; _run_args includes the three (the early run is reused only with the same).
+  - tests/test_community.py: two tests (a merged pair counts as two; the split raises the count, keeps the max bound, leaves a given count alone). On the MSI copy all 20 community tests pass (the laptop venv has no sklearn, so they skip there).
+- Whole analyses with the new code (stage_analyze.ps1): the Korean clip 3 speakers (14.6 / 24.5 / 20.2 s), Sensitivity Training 5. The demo recordings are all longer than 120 s (149-300 s), so the demo pages are unchanged.
+- 150 s windows checked too (limit 200, distance 0.38): count right 57.9 -> 63.2 %, too few 40.0 -> 28.4 %, too many 2.1 -> 8.4 %, but DER 16.01 -> 16.94, so the limit stays at 120 s (75 s windows: DER 19.17 -> 19.08).
+- The UI server runs the arm per job, so new uploads get it now. Nothing committed.
+
+### 2026-12-01 02:42 - heartbeat
+
+- UI server healthy (MSI 8770 through the tunnel), GPU idle, nothing training (v8b done, not adopted; v5 stays). The short-recording speaker split is live in the demo arm. The clock times of the speaker-count entries above and of the new scripts' headers were first written as guesses (up to 04:55) and are corrected here to the files' times (01:50-02:40). Nothing committed.
+
+### 2026-12-01 03:00 - the user: train EMO from scratch?
+
+- The user asked whether Basis's failure to lift the score means the model must be trained from scratch. Answered from the existing results: every head run already trains from zero on the frozen encoders (only the fixed layer mix from 11-26, wh-none-tv.pt / b-none-tv.pt, is shared, and v5 uses it too); human-label-only heads (pseudo weight 0) lost with Basis too (s3g8 61.9 vs s3f5 65.0), so the soft labels are not the cause; training the encoders from zero is not possible with our data. Where it fell (cmp-m8full.md): enterface 81.2 -> 61.4 (word cues), hesd 46.7 -> 42.4 (Basis's disgust / surprise, which HESD lacks; it sets zh, the lowest), berst 45.3 -> 40.8, meld_dev 39.2 -> 38.3. Basis's own held-out speakers rose against v2 (for example en_gb 73.9 -> 84.5, es_mx 71.1 -> 83.2), but v5 has not been scored on them yet. Proposed: score v5 on the Basis test clips (voice-only test, no training) to see whether Basis taught the voice better; after the demo, encoder fine-tuning of the top layers as the real step beyond frozen heads. v5 stays. Nothing committed.
+
+### 2026-12-01 03:03-03:08 - v5 against v8b on Basis's held-out speakers
+
+- The user said run it. emo_score_saved.py (new; CPU) scores a saved head (.pt) on sets it never saw, building the test vectors from the head's own saved args. Checked on the three v8b heads against their training-run probabilities: same rows, 100 % top-1 agreement, largest probability gap 0.0000 on all 20 Basis sets. basis_v5.ps1 then scored v5's three demo heads and compared (emo_cmp_v5.py; D:\aa-opt\runs\emo_basis_v5\cmp-basis-w0.33.md and -w0.md).
+- On Basis's held-out speakers (every emotion reads the same lines, so only the voice tells): fused with v2 as the pipeline does, v5 mean 64.5 against v8b 74.1 (en 67.1 -> 75.5, es 63.2 -> 73.8, ja 60.8 -> 73.9, ko 69.0 -> 81.0, de 67.7 -> 79.5, fr 68.3 = 68.3; zh has only 9 clips). Heads alone: 66.5 against 81.4. v2 pulls v8b down here (81.4 -> 74.1).
+- So Basis did teach the voice: v5 reads emotion from the voice alone much worse. Part of the gap is home ground (v8b trained on other Basis speakers, same setup and lines). On the old test sets v5 stays ahead (lowest 64.7 against 62.0, zh / HESD), and on the natural-speech sets v8b is not better (berst 45.3 -> 40.8, meld_dev 39.2 -> 38.3). Counting the Basis tests in the old ones changes no language's lowest (zh still HESD). By the agreed rule v5 stays for the demo. Nothing committed.
+
+### 2026-12-01 03:15-03:27 - EMO v8b put in the demo (the user's choice)
+
+- The user, shown both sides (Basis voice-only test: v8b ahead; older tests: v5 ahead, lowest zh 64.7 against 62.0), chose "Switch to v8b".
+- **Built 03:20:** E:\aa-emo\models\emo-voice-v8b = v2 plus head_spk_s1g8, head_spk_s3g8 (whisper), head_spk_b3g8 (w2v-BERT), -Weight 2.6667 -MemberWeights whisper=11,w2vbert=7, as v5 (v8b_build.ps1, new: v5build_prep.ps1 into D:\aa-opt\runs\emo_v8bbuild, emo_build_v3.ps1). SOURCE.txt gets the Basis attribution (name, repository URL, revision 57f26ff9...) and the licence duties.
+- **Packing checked** (emo_member_only.py, new: a member copy with only the new heads; emo_fuse_ref.py + emo_check_model.py, demo arm code): EmoDB 92 clips max difference 0.0007 (whisper) / 0.0001 (w2v-BERT), every top label the same. Basis ko-KR 94 % / 93 % agreement: 5 of its 10 test speakers have under 6 clips (17 clips), which training scored regrouped (--regroup-min 6) and the check centres alone; EmoDB has no regrouping and matches exactly.
+- **Thresholds** (emo_sel_lang.py, v2 at 0.33) without the acted English tests (as v5's) and without the Basis tests (v8b trained on Basis's other speakers): selective_thresholds.json; the all-tests version beside it. Cross-fitted 95 % precision: en 0.83 (v5 0.92), zh 0.90 (0.95), es 0.95, ja 0.95, ko 0.93, de 0.96, fr 0.95.
+- **Config:** configs/finetuned.yaml voice_model emo-voice-v8b (comment with both comparisons), copied to the arm D:\aa-opt\demo1\configs (the v5 one kept as finetuned.yaml.v5-20261201). NOTICE.md: the Basis attribution. emo-voice-v5 stays on E:; going back is one line in both configs.
+- **Checked end to end:** mix_en.wav through the upload server (20 s, voice emo-voice-v8b, 31 segments, 26 the same label as v5, neutral 21 -> 16). Demo rerun (demo_run.ps1 -Tag v8bvoice, 03:25-03:27, all exit 0, busy flag removed): EN2002b-5m 136 of 148 labels the same, sure 5 -> 5; mix_ko 12 of 18, sure 7 -> 14; mix_de 20 of 22, sure 22 -> 21. Laptop demo\<name>-v8bvoice.json / .html; mix_ko page checked in the built-in browser (names emo-voice-v8b, audio plays from mix_ko.wav, 213 words, ko trust row 200 clips 81.5 %, no console errors). Nothing committed.
+
+### 2026-12-01 04:44 - heartbeat
+
+- UI server healthy (MSI 8770, arm demo1, config with emo-voice-v8b), GPU idle, no busy flag, nothing queued or training. The Emolia builders, label loop, gate, feature and fuse runners are all finished from earlier; the v6 chain is not running (v8b replaced it). Nothing to fix. Nothing committed.
+
+### 2026-12-01 09:12 - heartbeat
+
+- The 06:17 and 08:17 heartbeats were missed (usage limit). UI server healthy (MSI 8770, arm demo1, emo-voice-v8b), GPU idle, no busy flag, nothing queued or training. Nothing to fix. Nothing committed.
+
+### 2026-12-01 10:42 - heartbeat
+
+- UI server healthy (MSI 8770, arm demo1, emo-voice-v8b), GPU idle, no busy flag, nothing queued or training. Nothing to fix. Nothing committed.
+
+### 2026-12-01 12:42 - heartbeat
+
+- UI server healthy (MSI 8770, arm demo1, emo-voice-v8b), GPU idle, no busy flag, nothing queued or training. Nothing to fix. Nothing committed.
+
+### 2026-12-01 14:42 - heartbeat
+
+- UI server healthy (MSI 8770, arm demo1, emo-voice-v8b), GPU idle, no busy flag, nothing queued or training. Nothing to fix. Nothing committed.
+
+### 2026-12-01 16:42 - heartbeat
+
+- UI server healthy (MSI 8770, arm demo1, emo-voice-v8b), GPU idle, no busy flag, nothing queued or training. Nothing to fix. Nothing committed.

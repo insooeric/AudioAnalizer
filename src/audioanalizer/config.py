@@ -883,6 +883,20 @@ class DiarizationConfig(_Cfg):
     # stage runs it as before). TensorFloat-32 is off for that run as pyannote leaves it. False:
     # pyannote runs in the stage. 2026-11-21 speed work (RUN-01).
     early_run: bool = True
+    # Short recordings (2026-12-01; the user's YouTube clips: two men heard as one, a sketch with 6 people as 3).
+    # community-1's VBx count is right on whole meetings (9 AMI / ICSI, off by 0.2) but low on short recordings: 96
+    # windows of 75 s of those meetings, count right 51.0 %, too few 46.9 % (no Fa / Fb / threshold fixes that without
+    # over-splitting the meetings). Up to short_split_max_sec seconds, each VBx speaker's embeddings are cut in two
+    # (k-means) and the speaker counts as two where the halves' mean embeddings are further apart (cosine) than
+    # short_split_distance, each half with at least short_split_min_rows embeddings; then the speakers are found again
+    # with that count. The 75 s windows: right 57.3 %, too few 38.5 %, too many 2.1 -> 4.2 %, DER 19.17 -> 19.08; the
+    # user's clips 2 -> 3 (right) and 3 -> 5 (6 people, 5 told apart by ear). Applied to every recording up to 900 s it
+    # over-split 300 s windows (too many 4.5 -> 15-30 %), so the limit is 120 s. Recordings with a given number of
+    # speakers are left alone. 0: off. audioanalizer.community's run only (own_code), not pyannote.audio's.
+    # (ops/msi/tests/opt/diar_sweep.py, diar_count.py, diar_ecapa.py)
+    short_split_max_sec: float = Field(120.0, ge=0)
+    short_split_distance: float = Field(0.38, gt=0, lt=2)
+    short_split_min_rows: int = Field(6, ge=1)
 
     @model_validator(mode="after")
     def _speaker_bounds(self) -> DiarizationConfig:
