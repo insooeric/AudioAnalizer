@@ -449,35 +449,9 @@ def _assign(scores: np.ndarray) -> np.ndarray:
     return out
 
 
-def _more_by_split(train: np.ndarray, unit: np.ndarray, labels: np.ndarray, distance: float, fewest: int) -> int:
-    """How many of VBx's clusters hold two voices: each cluster's training rows in two by k-means on their unit
-    vectors; one that has at least `fewest` rows in each half and whose halves' mean embeddings are further apart
-    (cosine distance) than `distance` counts once."""
-    from scipy.spatial.distance import cosine
-    from sklearn.cluster import KMeans
-
-    more = 0
-    for c in np.unique(labels):
-        m = labels == c
-        if m.sum() < 2 * fewest:
-            continue
-        by = KMeans(n_clusters=2, n_init=3, random_state=42).fit_predict(unit[m])
-        if min(int(np.sum(by == 0)), int(np.sum(by == 1))) < fewest:
-            continue
-        rows = train[m]
-        if cosine(rows[by == 0].mean(axis=0), rows[by == 1].mean(axis=0)) > distance:
-            more += 1
-    return more
-
-
 def cluster(embeddings: np.ndarray, segmentations: np.ndarray, plda: Plda, num_clusters: int | None = None,
-            min_clusters: int = 1, max_clusters: float = math.inf,
-            split: tuple[float, int] | None = None) -> np.ndarray:
-    """(chunks, speakers) clusters: pyannote.audio 4.0's VBxClustering.
-
-    split: (distance, fewest rows a half), for short recordings (Pipeline.__call__, DiarizationConfig.short_split_*;
-    not pyannote's): with no number of clusters given, each of VBx's clusters that _more_by_split finds two voices in
-    counts as two, and the clusters are made again with that count (the k-means path a given count takes)."""
+            min_clusters: int = 1, max_clusters: float = math.inf, fb: float = _FB) -> np.ndarray:
+    """(chunks, speakers) clusters: pyannote.audio 4.0's VBxClustering (fb: VBx's Fb, DiarizationConfig.vbx_fb)."""
     from scipy.cluster.hierarchy import fcluster, linkage
     from scipy.spatial.distance import cdist
     from scipy.special import softmax
@@ -495,17 +469,14 @@ def cluster(embeddings: np.ndarray, segmentations: np.ndarray, plda: Plda, num_c
     _, first = np.unique(first, return_inverse=True)
     start = np.zeros((len(first), first.max() + 1))
     start[range(len(first)), first.astype(int)] = 1.0
-    gamma, pi = vbx(plda(train), plda.phi, softmax(start * 7.0, axis=1), _FA, _FB)
+    gamma, pi = vbx(plda(train), plda.phi, softmax(start * 7.0, axis=1), _FA, fb)
     kept = gamma[:, pi > 1e-7]
     centroids = kept.T @ train / kept.sum(0, keepdims=True).T
     found = len(centroids)
-    want = found + (_more_by_split(train, unit, kept.argmax(axis=1), *split) if split and not num_clusters else 0)
-    if want < min_clusters:
+    if found < min_clusters:
         num_clusters = min_clusters
-    elif want > max_clusters:
+    elif found > max_clusters:
         num_clusters = int(max_clusters)
-    elif want != found:
-        num_clusters = want
     forced = bool(num_clusters) and num_clusters != found
     if forced:
         from sklearn.cluster import KMeans
@@ -620,9 +591,10 @@ class Pipeline:
         self._aa_half_ok = self._aa_share_ok = True
         self._aa_half = self._aa_share = self._aa_seg_half = False
         self._aa_seg_batch = self.segmentation_batch_size
-        # (longest recording in seconds, distance, fewest rows a half): cluster's split on short recordings, or None
-        # (DiarizationConfig.short_split_*, set by _run_pyannote per call)
-        self._aa_split: tuple[float, float, int] | None = None
+        # the fine-tuned files DiarizationConfig names that were not found (load; the stage warns)
+        self._aa_missing: list[str] = []
+        # VBx's Fb (DiarizationConfig.vbx_fb, set by the stage per call)
+        self._aa_fb = _FB
         # scipy's parts, which the clustering needs after the networks' seconds: imported beside them
         self._ready = threading.Thread(target=self._prepare, name="community-imports", daemon=True)
         self._ready.start()
@@ -703,10 +675,7 @@ class Pipeline:
             return Turns([])
         embeddings = D._embeddings_per_chunk(self, file, Chunks(active, chunks), exclude_overlap=True)
         self._ready.join()
-        split = None
-        if self._aa_split is not None and not num_speakers and waveform.shape[1] <= self._aa_split[0] * SAMPLE_RATE:
-            split = (float(self._aa_split[1]), int(self._aa_split[2]))
-        hard = cluster(embeddings, active, self.plda, num_speakers, int(low), high, split=split)
+        hard = cluster(embeddings, active, self.plda, num_speakers, int(low), high, fb=self._aa_fb)
         count = np.minimum(count, high).astype(np.int8)
         hard[np.sum(active, axis=1) == 0] = -2
         return Turns(turns(active, hard, count, at, frames))
@@ -727,7 +696,34 @@ def load(config: Any, cfg: Any) -> Pipeline | None:
     files = _files(path) if path is not None else None
     if files is None:
         return None
+    files, missing = _tuned(config, cfg, files)
     try:
-        return Pipeline(files)
+        pipeline = Pipeline(files)
     except (RuntimeError, KeyError, TypeError, ValueError, pickle.UnpicklingError):
         return None  # another torch: pyannote's own
+    if missing:
+        pipeline._aa_missing = missing
+    return pipeline
+
+
+def _tuned(config: Any, cfg: Any, files: dict[str, bytes]) -> tuple[dict[str, bytes], list[str]]:
+    """community-1's files with the fine-tuned ones DiarizationConfig names in their place (embedding_weights: the
+    embedding network's checkpoint; plda_dir: a folder with xvec_transform.npz and plda.npz; both under
+    config.models_dir), and the named ones that could not be read (community-1's own stay in their place)."""
+    out, missing = dict(files), []
+    root = Path(config.models_dir)
+    groups = []  # files that only go together
+    if getattr(cfg, "embedding_weights", ""):
+        groups.append([("embedding/pytorch_model.bin", root / cfg.embedding_weights)])
+    if getattr(cfg, "plda_dir", ""):
+        groups.append([(f"plda/{n}", root / cfg.plda_dir / n) for n in ("xvec_transform.npz", "plda.npz")])
+    for group in groups:
+        found = {}
+        for key, path in group:
+            try:
+                found[key] = path.read_bytes()
+            except OSError:
+                missing.append(str(path))
+        if len(found) == len(group):
+            out.update(found)
+    return out, missing

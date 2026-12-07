@@ -11,7 +11,11 @@ contributors), <https://huggingface.co/pyannote/speaker-diarization-community-1>
 licensed under the Creative Commons Attribution 4.0 International License (CC-BY-4.0),
 <https://creativecommons.org/licenses/by/4.0/>. Used unmodified (`src/audioanalizer/community.py`
 or pyannote.audio runs them); the weights are downloaded by the user from the gated repository and
-are not redistributed here.
+are not redistributed here. Changed in `configs/finetuned.yaml` (from 2026-12-02): its speaker-embedding
+network is replaced by `finetuned/spk-ft1/embedding.bin`, the same network fine-tuned by this project
+(`ops/msi/tests/opt/spk_train.py`) on the AMI Meeting Corpus's training meetings and the acted emotion sets
+credited below, and the VBx clustering's Fb is 0.6 instead of 0.8; the segmentation and PLDA models are
+unchanged. The fine-tuned weights stay on the machine that made them and are not redistributed here.
 
 **BUT-FIT/Pandemonium** — long-form target-speaker speech recognition with cross-speaker
 interactions, by Brno University of Technology, Speech@FIT,

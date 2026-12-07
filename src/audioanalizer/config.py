@@ -883,20 +883,19 @@ class DiarizationConfig(_Cfg):
     # stage runs it as before). TensorFloat-32 is off for that run as pyannote leaves it. False:
     # pyannote runs in the stage. 2026-11-21 speed work (RUN-01).
     early_run: bool = True
-    # Short recordings (2026-12-01; the user's YouTube clips: two men heard as one, a sketch with 6 people as 3).
-    # community-1's VBx count is right on whole meetings (9 AMI / ICSI, off by 0.2) but low on short recordings: 96
-    # windows of 75 s of those meetings, count right 51.0 %, too few 46.9 % (no Fa / Fb / threshold fixes that without
-    # over-splitting the meetings). Up to short_split_max_sec seconds, each VBx speaker's embeddings are cut in two
-    # (k-means) and the speaker counts as two where the halves' mean embeddings are further apart (cosine) than
-    # short_split_distance, each half with at least short_split_min_rows embeddings; then the speakers are found again
-    # with that count. The 75 s windows: right 57.3 %, too few 38.5 %, too many 2.1 -> 4.2 %, DER 19.17 -> 19.08; the
-    # user's clips 2 -> 3 (right) and 3 -> 5 (6 people, 5 told apart by ear). Applied to every recording up to 900 s it
-    # over-split 300 s windows (too many 4.5 -> 15-30 %), so the limit is 120 s. Recordings with a given number of
-    # speakers are left alone. 0: off. audioanalizer.community's run only (own_code), not pyannote.audio's.
-    # (ops/msi/tests/opt/diar_sweep.py, diar_count.py, diar_ecapa.py)
-    short_split_max_sec: float = Field(120.0, ge=0)
-    short_split_distance: float = Field(0.38, gt=0, lt=2)
-    short_split_min_rows: int = Field(6, ge=1)
+    # Fine-tuned speaker embeddings (2026-12-01). community-1's VBx count is right on whole meetings but low on short
+    # recordings (the user's clips: two men heard as one, five people as three); a split of each speaker on recordings
+    # up to 120 s helped, but the user wants nothing that depends on the recording's length, so instead its
+    # speaker-embedding network is fine-tuned here to tell speakers apart (ops/msi/tests/opt/spk_data.py,
+    # spk_train.py, spk_plda.py, spk_eval.py). embedding_weights: a checkpoint under models_dir in place of
+    # community-1's embedding/pytorch_model.bin (the same network); plda_dir: a folder under models_dir with
+    # xvec_transform.npz and plda.npz fitted for it. "": community-1's own. A named file that is missing: community-1's
+    # own, with a warning. audioanalizer.community's run only (own_code), not pyannote.audio's.
+    embedding_weights: str = ""
+    plda_dir: str = ""
+    # VBx's Fb in the clustering (community-1: 0.8); lower keeps more voices apart, on recordings of any length.
+    # audioanalizer.community's run only.
+    vbx_fb: float = Field(0.8, gt=0.0)
 
     @model_validator(mode="after")
     def _speaker_bounds(self) -> DiarizationConfig:

@@ -45,6 +45,9 @@ stt:
 diarization:
   backend: pyannote
   model: pyannote/speaker-diarization-community-1
+  # speaker-embedding network fine-tuned on AMI + acted emotion sets (run 1, 2026-12-01); VBx Fb 0.6
+  embedding_weights: finetuned/spk-ft1/embedding.bin
+  vbx_fb: 0.6
 
 vad:
   backend: silero
